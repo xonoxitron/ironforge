@@ -21,8 +21,8 @@ use serde_yaml::Value as YamlValue;
 use walkdir::WalkDir;
 
 use crate::error::{
-    normalize_rel_path, read_to_string_checked, should_skip_dir, CleanroomError, Severity,
-    MAX_CLEANROOM_WALK_FILES,
+    ensure_repo_dir, normalize_rel_path, read_to_string_checked, should_skip_dir, CleanroomError,
+    Severity, MAX_CLEANROOM_FILE_BYTES, MAX_CLEANROOM_WALK_FILES,
 };
 
 /// Specific Two-Plane CI Quarantine audit rule identifier.
@@ -109,14 +109,19 @@ const UNTRUSTED_GHA_EXPRESSIONS: &[&str] = &[
     "github.event.pull_request.body",
     "github.event.pull_request.head.ref",
     "github.event.pull_request.head.label",
+    "github.event.pull_request.head.repo",
     "github.event.comment.body",
     "github.event.review.body",
     "github.event.review_comment.body",
     "github.event.discussion.title",
     "github.event.discussion.body",
     "github.event.head_commit.message",
+    "github.event.head_commit.author",
     "github.event.commits",
     "github.event.pages",
+    "github.event.workflow_run.head_branch",
+    "github.event.workflow_run.head_commit.message",
+    "github.event.workflow_run.head_commit.author",
     "github.head_ref",
 ];
 
@@ -183,8 +188,10 @@ fn ai_agent_regex() -> Option<&'static Regex> {
 
 fn pipe_to_shell_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|da|z|k)?sh\b").ok())
-        .as_ref()
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(curl|wget)\b(?:[^|\n]|\\\r?\n)*\|\s*(sudo\s+)?(ba|da|z|k)?sh\b").ok()
+    })
+    .as_ref()
 }
 
 fn dockerfile_secret_regex() -> Option<&'static Regex> {
@@ -236,6 +243,54 @@ fn find_job_line(lines: &[&str], job_name: &str) -> usize {
 
 fn is_ai_agent_text(text: &str) -> bool {
     ai_agent_regex().is_some_and(|re| re.is_match(text))
+}
+
+fn expr_references_env_var(expr_lower: &str, var_lower: &str) -> bool {
+    let dot_needle = format!("env.{var_lower}");
+    let bytes = expr_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = expr_lower.get(offset..).and_then(|s| s.find(&dot_needle)) {
+        let pos = offset + rel;
+        let before_ok = pos == 0
+            || !bytes
+                .get(pos - 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.');
+        let after_pos = pos + dot_needle.len();
+        let after_ok = after_pos >= bytes.len()
+            || !bytes
+                .get(after_pos)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = pos + 1;
+    }
+
+    let sq_needle = format!("env['{var_lower}']");
+    let dq_needle = format!("env[\"{var_lower}\"]");
+    expr_lower.contains(&sq_needle) || expr_lower.contains(&dq_needle)
+}
+
+fn find_tainted_env_expressions(text: &str, tainted_env: &BTreeSet<String>) -> Vec<String> {
+    if tainted_env.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    if let Some(re) = gha_expr_regex() {
+        for caps in re.captures_iter(text) {
+            if let Some(expr_m) = caps.get(1) {
+                let expr = expr_m.as_str().trim();
+                let lower = expr.to_ascii_lowercase();
+                for var in tainted_env {
+                    if expr_references_env_var(&lower, &var.to_ascii_lowercase()) {
+                        matches.push(expr.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    matches
 }
 
 fn find_untrusted_expressions(text: &str) -> Vec<String> {
@@ -323,23 +378,26 @@ fn check_broad_permissions(perm_val: &YamlValue) -> Option<String> {
     None
 }
 
-fn collect_yaml_strings(val: &YamlValue, out: &mut Vec<String>) {
-    match val {
-        YamlValue::String(s) => out.push(s.clone()),
-        YamlValue::Sequence(seq) => {
-            for item in seq {
-                collect_yaml_strings(item, out);
-            }
-        }
-        YamlValue::Mapping(map) => {
-            for (k, v) in map {
-                if let Some(ks) = k.as_str() {
-                    out.push(ks.to_string());
+fn collect_yaml_strings(root: &YamlValue, out: &mut Vec<String>) {
+    let mut stack = vec![root];
+    while let Some(val) = stack.pop() {
+        match val {
+            YamlValue::String(s) => out.push(s.clone()),
+            YamlValue::Sequence(seq) => {
+                for item in seq.iter().rev() {
+                    stack.push(item);
                 }
-                collect_yaml_strings(v, out);
             }
+            YamlValue::Mapping(map) => {
+                for (k, v) in map {
+                    if let Some(ks) = k.as_str() {
+                        out.push(ks.to_string());
+                    }
+                    stack.push(v);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -349,7 +407,23 @@ pub fn audit_workflow_yaml(
     file: &str,
     content: &str,
 ) -> Result<Vec<QuarantineFinding>, CleanroomError> {
-    let doc: YamlValue = serde_yaml::from_str(content).map_err(|source| CleanroomError::Yaml {
+    if (content.len() as u64) > MAX_CLEANROOM_FILE_BYTES {
+        return Err(CleanroomError::Io {
+            path: PathBuf::from(file),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "workflow YAML exceeds cleanroom byte limit ({MAX_CLEANROOM_FILE_BYTES} bytes)"
+                ),
+            ),
+        });
+    }
+    let mut doc: YamlValue =
+        serde_yaml::from_str(content).map_err(|source| CleanroomError::Yaml {
+            context: file.to_string(),
+            source,
+        })?;
+    doc.apply_merge().map_err(|source| CleanroomError::Yaml {
         context: file.to_string(),
         source,
     })?;
@@ -358,11 +432,26 @@ pub fn audit_workflow_yaml(
 
     let triggers = extract_workflow_triggers(&doc);
     let has_pr_target = triggers.contains("pull_request_target");
+    let has_workflow_run = triggers.contains("workflow_run");
     let has_untrusted_trigger = triggers
         .iter()
         .any(|t| UNTRUSTED_WORKFLOW_TRIGGERS.contains(&t.as_str()));
 
     let root_map = doc.as_mapping();
+    let mut wf_tainted_env: BTreeSet<String> = BTreeSet::new();
+    let mut wf_env_strings: Vec<String> = Vec::new();
+    if let Some(wf_env) = root_map.and_then(|m| m.get(YamlValue::String("env".to_string()))) {
+        collect_yaml_strings(wf_env, &mut wf_env_strings);
+        if let Some(env_map) = wf_env.as_mapping() {
+            for (ek, ev) in env_map {
+                if let (Some(k), Some(v)) = (ek.as_str(), ev.as_str()) {
+                    if !find_untrusted_expressions(v).is_empty() {
+                        wf_tainted_env.insert(k.to_string());
+                    }
+                }
+            }
+        }
+    }
     let wf_broad_perms = root_map
         .and_then(|m| m.get(YamlValue::String("permissions".to_string())))
         .and_then(check_broad_permissions);
@@ -407,8 +496,8 @@ pub fn audit_workflow_yaml(
                 is_ai_agent_text(&job_name) || all_job_strings.iter().any(|s| is_ai_agent_text(s));
             let is_plane_a_untrusted = has_untrusted_trigger || job_is_ai;
 
-            // Track env vars bound to untrusted GitHub event expressions.
-            let mut tainted_env_vars: BTreeSet<String> = BTreeSet::new();
+            // Track env vars bound to untrusted GitHub event expressions (workflow + job scope).
+            let mut tainted_env_vars: BTreeSet<String> = wf_tainted_env.clone();
             if let Some(env_map) = job_map
                 .get(YamlValue::String("env".to_string()))
                 .and_then(YamlValue::as_mapping)
@@ -450,11 +539,31 @@ pub fn audit_workflow_yaml(
                 }
             }
 
-            // Job-level secret leakage check in Plane-A / untrusted jobs.
+            // Job-level (plus inherited workflow-level `env:`) secret leakage check in Plane-A / untrusted jobs.
             let has_write_perms = wf_broad_perms.is_some() || job_broad_perms.is_some();
             if is_plane_a_untrusted {
+                if job_map
+                    .get(YamlValue::String("secrets".to_string()))
+                    .and_then(YamlValue::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("inherit"))
+                {
+                    let line = find_line_containing(&lines, "secrets:", job_line);
+                    findings.push(QuarantineFinding {
+                        rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                        severity: Severity::Critical,
+                        file: file.to_string(),
+                        line,
+                        job_name: Some(job_name.clone()),
+                        message: format!(
+                            "Plane-A/untrusted job `{job_name}` forwards all repository secrets via `secrets: inherit`"
+                        ),
+                        evidence: "secrets: inherit".to_string(),
+                        remediation: "Never use `secrets: inherit` in Plane-A/untrusted workflows; isolate secret-bearing steps in Plane B".to_string(),
+                    });
+                }
+
                 let mut seen_secrets = BTreeSet::new();
-                for s in &all_job_strings {
+                for s in wf_env_strings.iter().chain(all_job_strings.iter()) {
                     if let Some(re) = secrets_expr_regex() {
                         for caps in re.captures_iter(s) {
                             if let Some(sec_name) = caps.get(1).map(|m| m.as_str()) {
@@ -543,8 +652,8 @@ pub fn audit_workflow_yaml(
 
                 let step_is_ai = is_ai_agent_text(uses) || is_ai_agent_text(run_cmd);
 
-                // A. `pull_request_target` checking out untrusted PR head!
-                if (has_pr_target || triggers.contains("issue_comment"))
+                // A. `pull_request_target` / `issue_comment` / `workflow_run` checking out untrusted PR/fork head!
+                if (has_pr_target || has_workflow_run || triggers.contains("issue_comment"))
                     && uses.to_ascii_lowercase().starts_with("actions/checkout")
                 {
                     if let Some(ref_val) = with_map
@@ -555,6 +664,10 @@ pub fn audit_workflow_yaml(
                         if ref_lower.contains("pull_request.head")
                             || ref_lower.contains("github.head_ref")
                             || ref_lower.contains("refs/pull/")
+                            || ref_lower.contains("workflow_run.head_sha")
+                            || ref_lower.contains("workflow_run.head_branch")
+                            || ref_lower.contains("github.event.pull_request.number")
+                            || ref_lower.contains("github.event.issue.number")
                         {
                             let line = find_line_containing(&lines, ref_val, job_line);
                             findings.push(QuarantineFinding {
@@ -564,7 +677,7 @@ pub fn audit_workflow_yaml(
                                 line,
                                 job_name: Some(job_name.clone()),
                                 message: format!(
-                                    "Workflow checks out untrusted PR head (`{ref_val}`) under privileged `pull_request_target` / `issue_comment` trigger"
+                                    "Workflow checks out untrusted PR/fork head (`{ref_val}`) under privileged `pull_request_target` / `issue_comment` / `workflow_run` trigger"
                                 ),
                                 evidence: format!("uses: {uses} / ref: {ref_val}"),
                                 remediation: "Use `pull_request` for untrusted code execution or never execute checked-out PR code/scripts with write tokens or secrets".to_string(),
@@ -583,9 +696,21 @@ pub fn audit_workflow_yaml(
                         || uses_lower.contains("gradle/actions/setup-gradle");
                     let has_setup_cache = with_map.is_some_and(|w| {
                         w.get(YamlValue::String("cache".to_string()))
-                            .and_then(YamlValue::as_str)
-                            .is_some_and(|v| !v.is_empty())
-                            || w.get(YamlValue::String("cache-to".to_string())).is_some()
+                            .is_some_and(|v| match v {
+                                YamlValue::Bool(b) => *b,
+                                YamlValue::String(s) => {
+                                    let t = s.trim();
+                                    !t.is_empty() && !t.eq_ignore_ascii_case("false")
+                                }
+                                _ => false,
+                            })
+                            || w.get(YamlValue::String("cache-to".to_string()))
+                                .is_some_and(|v| match v {
+                                    YamlValue::Null => false,
+                                    YamlValue::Bool(b) => *b,
+                                    YamlValue::String(s) => !s.trim().is_empty(),
+                                    _ => true,
+                                })
                     });
                     if is_cache_write_action || has_setup_cache {
                         let needle = if !uses.is_empty() { uses } else { "cache" };
@@ -611,7 +736,9 @@ pub fn audit_workflow_yaml(
 
                 // C. Untrusted expression interpolation in `run:` blocks or AI coding agent invocations.
                 if !run_cmd.is_empty() {
-                    let untrusted_exprs = find_untrusted_expressions(run_cmd);
+                    let mut untrusted_exprs = find_untrusted_expressions(run_cmd);
+                    untrusted_exprs
+                        .extend(find_tainted_env_expressions(run_cmd, &step_tainted_env));
                     for expr in &untrusted_exprs {
                         let line = find_line_containing(&lines, expr, job_line);
                         if step_is_ai || job_is_ai {
@@ -691,7 +818,9 @@ pub fn audit_workflow_yaml(
                             continue;
                         };
                         let key_lower = key.to_ascii_lowercase();
-                        let untrusted_exprs = find_untrusted_expressions(val);
+                        let mut untrusted_exprs = find_untrusted_expressions(val);
+                        untrusted_exprs
+                            .extend(find_tainted_env_expressions(val, &step_tainted_env));
                         for expr in untrusted_exprs {
                             let line = find_line_containing(&lines, &expr, job_line);
                             if step_is_ai || key_lower.contains("prompt") {
@@ -922,12 +1051,7 @@ fn sort_findings(findings: &mut [QuarantineFinding]) {
 /// Walks `repo_root` and audits all GitHub Actions workflows, Dockerfiles, Makefiles,
 /// and CI shell scripts for Two-Plane Quarantine violations.
 pub fn audit_repo_ci(repo_root: &Path) -> Result<QuarantineReport, CleanroomError> {
-    if !repo_root.exists() {
-        return Err(CleanroomError::InvalidPath(format!(
-            "repository path does not exist: {}",
-            repo_root.display()
-        )));
-    }
+    ensure_repo_dir(repo_root)?;
 
     let mut targets: Vec<(String, PathBuf, CiFileKind)> = Vec::new();
     let mut visited_files: usize = 0;

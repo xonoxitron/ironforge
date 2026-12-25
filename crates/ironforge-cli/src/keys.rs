@@ -50,6 +50,15 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
         }
     }
 
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write secret key material through symlink `{}`",
+                path.display()
+            );
+        }
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -60,7 +69,7 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("failed to create secret file `{}`", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to chmod 0600 on `{}`", path.display()))?;
         file.write_all(content.as_bytes())
             .with_context(|| format!("failed to write secret file `{}`", path.display()))?;

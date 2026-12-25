@@ -7,7 +7,7 @@
 //!
 //! Outputs a verified [`ProofLockRef`] ready for [`ironforge_protocol::BuildTrustBundlePredicate::proof_lock`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::SigningKey;
 use ironforge_protocol::{
@@ -19,8 +19,8 @@ use ironforge_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
-    sign_domain_jcs, sign_ed25519_bytes, verify_domain_jcs, verify_ed25519_sig_bytes,
-    TrustedKeyStore,
+    decode_ed25519_sig, sign_domain_jcs, sign_ed25519_bytes, verify_domain_jcs,
+    verify_ed25519_sig_bytes, TrustedKeyStore,
 };
 use crate::error::ProofLockError;
 use crate::magic_audit::MagicAuditReport;
@@ -168,6 +168,35 @@ impl FormalCertificateV1 {
             }
         }
 
+        if let Some(rekor) = self.spec_origin.intentseal_rekor_uuid.as_deref() {
+            if rekor.trim().is_empty() {
+                return Err(ProofLockError::InvalidFormalCertificate {
+                    target_id: self.target_id.clone(),
+                    reason: "spec_origin.intentseal_rekor_uuid must not be empty when present"
+                        .to_string(),
+                });
+            }
+        }
+
+        if self.verifier_key_id.is_some() != self.sig.is_some() {
+            return Err(ProofLockError::InvalidFormalCertificate {
+                target_id: self.target_id.clone(),
+                reason: "verifier_key_id and sig must either both be present or both be absent"
+                    .to_string(),
+            });
+        }
+        if let Some(kid) = self.verifier_key_id.as_deref() {
+            if !is_valid_prefixed_digest(kid, BLAKE3_PREFIX) {
+                return Err(ProofLockError::InvalidFormalCertificate {
+                    target_id: self.target_id.clone(),
+                    reason: format!("invalid `verifier_key_id` digest format: `{kid}`"),
+                });
+            }
+        }
+        if let Some(sig) = self.sig.as_deref() {
+            let _ = decode_ed25519_sig(sig)?;
+        }
+
         if let Some(allowed_digests) = trusted_verifier_digests {
             if !allowed_digests.contains(&self.verifier_version_digest) {
                 return Err(ProofLockError::InvalidFormalCertificate {
@@ -292,16 +321,49 @@ impl ProofLockBuilder {
         let target_id = target_id.into();
         let target_ast_digest = target_ast_digest.into();
 
+        if target_id.trim().is_empty() {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id,
+                reason: "target_id must not be empty".to_string(),
+            });
+        }
         if spec_authority.spec_origin.kind == SpecOriginKind::AiAuthored {
             return Err(ProofLockError::ForbiddenAiAuthoredSpec {
                 target_id,
                 reason: "Tier-1 entry cannot use an AI-authored specification".to_string(),
             });
         }
+        if spec_authority.target_id != target_id {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id,
+                reason: format!(
+                    "spec authority receipt is bound to `{}`, not this target",
+                    spec_authority.target_id
+                ),
+            });
+        }
+        if mutant_report.target_id != target_id {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id,
+                reason: format!(
+                    "mutant-PoC oracle report is bound to `{}`, not this target",
+                    mutant_report.target_id
+                ),
+            });
+        }
         if !is_valid_prefixed_digest(&target_ast_digest, BLAKE3_PREFIX) {
             return Err(ProofLockError::ProofLockVerificationFailed {
                 target_id,
                 reason: format!("invalid target_ast_digest format: `{target_ast_digest}`"),
+            });
+        }
+        if !is_valid_prefixed_digest(&spec_authority.spec_origin.spec_digest, BLAKE3_PREFIX) {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id,
+                reason: format!(
+                    "invalid spec_origin.spec_digest format: `{}`",
+                    spec_authority.spec_origin.spec_digest
+                ),
             });
         }
         if magic_audit.status != MagicLiteralAuditStatus::Clean {
@@ -314,17 +376,24 @@ impl ProofLockBuilder {
                 ),
             });
         }
-        if !mutant_report.passed || !mutant_report.bypass_witnesses.is_empty() {
+        if !mutant_report.passed
+            || !mutant_report.bypass_witnesses.is_empty()
+            || !mutant_report.benign_failures.is_empty()
+            || !mutant_report.benign_differential_divergence.is_finite()
+            || mutant_report.benign_differential_divergence != 0.0
+            || mutant_report.total_mutants_run == 0
+        {
             return Err(ProofLockError::ProofLockVerificationFailed {
                 target_id,
                 reason: format!(
-                    "mutant-PoC oracle failed ({} bypass(es), {} benign failure(s))",
+                    "mutant-PoC oracle failed ({} runs, {} bypass(es), {} benign failure(s))",
+                    mutant_report.total_mutants_run,
                     mutant_report.bypass_witnesses.len(),
                     mutant_report.benign_failures.len()
                 ),
             });
         }
-        if !vacuity_report.passed {
+        if !vacuity_report.passed || !is_perfect_vacuity_ratio(&vacuity_report.vacuity_kill_ratio) {
             return Err(ProofLockError::ProofLockVerificationFailed {
                 target_id,
                 reason: format!(
@@ -413,7 +482,53 @@ pub fn verify_proof_lock(proof_lock: &ProofLockV1) -> Result<ProofLockRef, Proof
     proof_lock.validate()?;
 
     // Additional Gate-3 strict checks beyond basic protocol validation.
+    let mut seen_target_tiers: BTreeSet<(&str, u8)> = BTreeSet::new();
+    let mut target_ast_digests: BTreeMap<&str, &str> = BTreeMap::new();
+
     for entry in &proof_lock.entries {
+        if entry.target_id.trim().is_empty() {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id: entry.target_id.clone(),
+                reason: "proof.lock entry target_id must not be empty".to_string(),
+            });
+        }
+        let tier_key = match entry.tier {
+            ProofTier::Tier1BehavioralAndMutantPoc => 1,
+            ProofTier::Tier2OptionalPluginAutoverus => 2,
+            ProofTier::Tier3OptionalPluginLean4 => 3,
+        };
+        if !seen_target_tiers.insert((entry.target_id.as_str(), tier_key)) {
+            return Err(ProofLockError::ProofLockVerificationFailed {
+                target_id: entry.target_id.clone(),
+                reason: format!(
+                    "duplicate proof.lock entry for target `{}` at tier {:?}",
+                    entry.target_id, entry.tier
+                ),
+            });
+        }
+        if let Some(prev_ast) =
+            target_ast_digests.insert(entry.target_id.as_str(), entry.target_ast_digest.as_str())
+        {
+            if prev_ast != entry.target_ast_digest {
+                return Err(ProofLockError::ProofLockVerificationFailed {
+                    target_id: entry.target_id.clone(),
+                    reason: format!(
+                        "conflicting target_ast_digest across tiers for `{}` (`{prev_ast}` vs `{}`)",
+                        entry.target_id, entry.target_ast_digest
+                    ),
+                });
+            }
+        }
+        if let Some(rekor) = entry.spec_origin.intentseal_rekor_uuid.as_deref() {
+            if rekor.trim().is_empty() {
+                return Err(ProofLockError::ProofLockVerificationFailed {
+                    target_id: entry.target_id.clone(),
+                    reason: "spec_origin.intentseal_rekor_uuid must not be empty when present"
+                        .to_string(),
+                });
+            }
+        }
+
         if entry.tier == ProofTier::Tier1BehavioralAndMutantPoc {
             let ratio = entry.vacuity_kill_ratio.as_deref().unwrap_or("");
             if !is_perfect_vacuity_ratio(ratio) {
@@ -455,6 +570,24 @@ pub fn verify_proof_lock_with_certificates(
 ) -> Result<ProofLockRef, ProofLockError> {
     let proof_ref = verify_proof_lock(proof_lock)?;
 
+    let mut seen_cert_keys: BTreeSet<(&str, u8)> = BTreeSet::new();
+    for cert in certificates {
+        let tier_key = match cert.tier {
+            ProofTier::Tier1BehavioralAndMutantPoc => 1,
+            ProofTier::Tier2OptionalPluginAutoverus => 2,
+            ProofTier::Tier3OptionalPluginLean4 => 3,
+        };
+        if !seen_cert_keys.insert((cert.target_id.as_str(), tier_key)) {
+            return Err(ProofLockError::InvalidFormalCertificate {
+                target_id: cert.target_id.clone(),
+                reason: format!(
+                    "duplicate detached FormalCertificateV1 for target `{}` at tier {:?}",
+                    cert.target_id, cert.tier
+                ),
+            });
+        }
+    }
+
     for entry in &proof_lock.entries {
         if matches!(
             entry.tier,
@@ -480,6 +613,18 @@ pub fn verify_proof_lock_with_certificates(
                     ),
                 });
             }
+            if entry.certificate_format.as_deref()
+                != Some(matching_cert.certificate_format.as_str())
+            {
+                return Err(ProofLockError::InvalidFormalCertificate {
+                    target_id: entry.target_id.clone(),
+                    reason: format!(
+                        "formal certificate format `{}` does not match proof.lock entry `{}`",
+                        matching_cert.certificate_format,
+                        entry.certificate_format.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
             if matching_cert.target_ast_digest != entry.target_ast_digest {
                 return Err(ProofLockError::InvalidFormalCertificate {
                     target_id: entry.target_id.clone(),
@@ -493,6 +638,25 @@ pub fn verify_proof_lock_with_certificates(
                     reason: "formal certificate spec_origin does not match proof.lock entry"
                         .to_string(),
                 });
+            }
+            if let Some(shims) = entry.precondition_shims_emitted {
+                if shims != matching_cert.precondition_shims_emitted {
+                    return Err(ProofLockError::InvalidFormalCertificate {
+                        target_id: entry.target_id.clone(),
+                        reason: "formal certificate precondition_shims_emitted does not match proof.lock entry"
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(ms) = entry.offline_check_ms {
+                if ms != matching_cert.offline_check_ms {
+                    return Err(ProofLockError::InvalidFormalCertificate {
+                        target_id: entry.target_id.clone(),
+                        reason:
+                            "formal certificate offline_check_ms does not match proof.lock entry"
+                                .to_string(),
+                    });
+                }
             }
         }
     }
@@ -567,10 +731,28 @@ pub fn verify_signed_proof_lock(
 }
 
 fn is_perfect_vacuity_ratio(ratio: &str) -> bool {
-    let first_token = ratio.split_whitespace().next().unwrap_or("");
+    let mut parts = ratio.split_whitespace();
+    let Some(first_token) = parts.next() else {
+        return false;
+    };
+    if let Some(pct_token) = parts.next() {
+        if pct_token != "(100.0%)" && pct_token != "(100%)" {
+            return false;
+        }
+        if parts.next().is_some() {
+            return false;
+        }
+    }
     let Some((killed_str, total_str)) = first_token.split_once('/') else {
         return false;
     };
+    if killed_str.is_empty()
+        || total_str.is_empty()
+        || !killed_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
     let Ok(killed) = killed_str.parse::<u64>() else {
         return false;
     };

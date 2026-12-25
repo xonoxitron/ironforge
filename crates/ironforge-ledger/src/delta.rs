@@ -340,6 +340,11 @@ pub fn evaluate_cumulative_delta(
 ) -> Result<CumulativeDeltaReport, LedgerError> {
     validate_manifest_header(&anchor.baseline_manifest)?;
     validate_manifest_header(candidate)?;
+    if anchor.anchor_commit_sha.trim().is_empty() {
+        return Err(LedgerError::InvalidCommitSha(
+            "anchor_commit_sha must be non-empty".to_string(),
+        ));
+    }
     let candidate_manifest_digest = candidate.compute_digest()?;
 
     let base = &anchor.baseline_manifest;
@@ -381,25 +386,31 @@ pub fn evaluate_cumulative_delta(
         })
         .collect();
 
-    // Also match anchor flows by semantic `(entry_route, sink_resource)` so benign line-number
-    // shifts in sink IDs don't cause false positives when the exact flow was already ratified!
+    // Also match anchor flows by semantic `(entry_route, sink_tier, sink_resource, iac_arn)` so
+    // benign line-number shifts in sink IDs don't cause false positives when the exact flow was
+    // already ratified — while still catching ARN privilege escalations on the same route!
     let base_entries_map: BTreeMap<&str, &str> = base
         .entries
         .iter()
         .map(|e| (e.id.as_str(), e.route.as_str()))
         .collect();
-    let base_sinks_map: BTreeMap<&str, (SinkTier, &str)> = base
+    let base_sinks_map: BTreeMap<&str, (SinkTier, &str, &str)> = base
         .sinks
         .iter()
-        .map(|s| (s.id.as_str(), (s.tier, s.resource.as_str())))
+        .map(|s| {
+            (
+                s.id.as_str(),
+                (s.tier, s.resource.as_str(), s.iac_arn.as_str()),
+            )
+        })
         .collect();
-    let base_semantic_unguarded: BTreeSet<(&str, &str, &str)> = base
+    let base_semantic_unguarded: BTreeSet<(&str, &str, &str, &str)> = base
         .unguarded_flows
         .iter()
         .filter_map(|f| {
             let route = base_entries_map.get(f.entry_id.as_str())?;
-            let (tier, res) = base_sinks_map.get(f.sink_id.as_str())?;
-            Some((*route, tier.as_datalog_symbol(), *res))
+            let (tier, res, arn) = base_sinks_map.get(f.sink_id.as_str())?;
+            Some((*route, tier.as_datalog_symbol(), *res, *arn))
         })
         .collect();
 
@@ -423,8 +434,12 @@ pub fn evaluate_cumulative_delta(
         let Some(&(sink_tier, sink_resource, iac_arn)) = cand_sinks.get(uf.sink_id.as_str()) else {
             continue;
         };
-        if base_semantic_unguarded.contains(&(route, sink_tier.as_datalog_symbol(), sink_resource))
-        {
+        if base_semantic_unguarded.contains(&(
+            route,
+            sink_tier.as_datalog_symbol(),
+            sink_resource,
+            iac_arn,
+        )) {
             continue;
         }
         let finding = NewUnguardedFlowFinding {
@@ -478,10 +493,16 @@ pub fn evaluate_cumulative_delta(
             )
         })
         .collect();
-    let probe_by_barrier: BTreeMap<&str, &BarrierProbeReport> = probe_reports
-        .iter()
-        .map(|r| (r.barrier_id.as_str(), r))
-        .collect();
+    // Aggregate probe reports fail-closed: if multiple reports target the same `barrier_id`,
+    // any failing report keeps `passed == false` and sums privilege-escalation failures.
+    let mut probe_by_barrier: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+    for r in probe_reports {
+        let entry = probe_by_barrier
+            .entry(r.barrier_id.as_str())
+            .or_insert((true, 0));
+        entry.0 = entry.0 && r.passed;
+        entry.1 = entry.1.saturating_add(r.privilege_escalation_count);
+    }
 
     let mut mutated_barriers = Vec::new();
     for b in &base.barriers {
@@ -496,9 +517,8 @@ pub fn evaluate_cumulative_delta(
                         candidate_ast_digest: cand_ast.to_string(),
                         anchor_policy_digest: b.policy_digest.clone(),
                         candidate_policy_digest: cand_pol.to_string(),
-                        probe_passed: probe.map(|p| p.passed),
-                        privilege_escalation_failures: probe
-                            .map_or(0, |p| p.privilege_escalation_count),
+                        probe_passed: probe.map(|(passed, _)| passed),
+                        privilege_escalation_failures: probe.map_or(0, |(_, count)| count),
                     });
                 }
             }
@@ -511,9 +531,8 @@ pub fn evaluate_cumulative_delta(
                     candidate_ast_digest: String::new(),
                     anchor_policy_digest: b.policy_digest.clone(),
                     candidate_policy_digest: String::new(),
-                    probe_passed: probe.map(|p| p.passed),
-                    privilege_escalation_failures: probe
-                        .map_or(0, |p| p.privilege_escalation_count),
+                    probe_passed: probe.map(|(passed, _)| passed),
+                    privilege_escalation_failures: probe.map_or(0, |(_, count)| count),
                 });
             }
         }
@@ -539,7 +558,8 @@ pub fn evaluate_cumulative_delta(
         if !cf.has_barrier && !base_unguarded_clones.contains(cf.fn_id.as_str()) {
             if let Some(&(guarded, total)) = fam_counts.get(cf.family_hash.as_str()) {
                 if guarded >= CLONE_AUTHZ_DRIFT_MIN_GUARDED
-                    && guarded * 100 >= total * usize::from(CLONE_AUTHZ_DRIFT_THRESHOLD_PCT)
+                    && guarded.saturating_mul(100)
+                        >= total.saturating_mul(usize::from(CLONE_AUTHZ_DRIFT_THRESHOLD_PCT))
                 {
                     clone_authz_omissions.push(CloneOmissionFinding {
                         fn_missing_barrier: cf.fn_id.clone(),
@@ -610,6 +630,28 @@ pub fn evaluate_cumulative_delta(
             )
         };
 
+    // Deterministically sort all finding lists so reports & WYSIWYS summaries are order-independent.
+    new_unguarded_tier0_flows.sort_by(|a, b| {
+        a.entry_id
+            .cmp(&b.entry_id)
+            .then_with(|| a.sink_id.cmp(&b.sink_id))
+            .then_with(|| a.iac_arn.cmp(&b.iac_arn))
+    });
+    new_unguarded_tier1_flows.sort_by(|a, b| {
+        a.entry_id
+            .cmp(&b.entry_id)
+            .then_with(|| a.sink_id.cmp(&b.sink_id))
+    });
+    new_tier0_sinks.sort_by(|a, b| a.sink_id.cmp(&b.sink_id));
+    mutated_barriers.sort_by(|a, b| a.barrier_id.cmp(&b.barrier_id));
+    clone_authz_omissions.sort_by(|a, b| a.fn_missing_barrier.cmp(&b.fn_missing_barrier));
+    new_opaque_escapes.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.escape_id.cmp(&b.escape_id))
+    });
+
     let wysiwys_delta_summary = build_wysiwys_summary(
         &new_unguarded_tier0_flows,
         &new_unguarded_tier1_flows,
@@ -647,6 +689,33 @@ pub fn apply_waiver_and_advance_anchor(
     verify_opts: &WaiverVerifyOptions,
 ) -> Result<WaiverAdvancementResult, LedgerError> {
     validate_manifest_header(candidate)?;
+    if anchor.anchor_commit_sha.trim().is_empty() {
+        return Err(LedgerError::InvalidCommitSha(
+            "anchor_commit_sha must be non-empty".to_string(),
+        ));
+    }
+
+    // 0. Bind `delta` strictly to `(anchor, candidate)` so a stale/benign delta cannot be
+    //    substituted alongside a malicious candidate manifest.
+    let new_baseline_digest = candidate.compute_digest()?;
+    if delta.anchor_commit_sha != anchor.anchor_commit_sha {
+        return Err(LedgerError::InvalidWaiver(format!(
+            "delta anchor_commit_sha mismatch: expected `{}`, got `{}`",
+            anchor.anchor_commit_sha, delta.anchor_commit_sha
+        )));
+    }
+    if delta.candidate_commit_sha != candidate.commit_sha {
+        return Err(LedgerError::InvalidWaiver(format!(
+            "delta candidate_commit_sha mismatch: expected `{}`, got `{}`",
+            candidate.commit_sha, delta.candidate_commit_sha
+        )));
+    }
+    if delta.candidate_manifest_digest != new_baseline_digest {
+        return Err(LedgerError::InvalidWaiver(format!(
+            "delta candidate_manifest_digest mismatch: expected `{new_baseline_digest}`, got `{}`",
+            delta.candidate_manifest_digest
+        )));
+    }
 
     // 1. Refuse waiving hard failures (failing barrier probes, unprobed mutated barriers, or removed barriers)
     if verify_opts.forbid_waiving_failed_barrier_probes
@@ -670,12 +739,18 @@ pub fn apply_waiver_and_advance_anchor(
         verify_opts.expected_relying_party_origin.as_deref(),
     )?;
 
-    // 3. Enforce exact ActionType::IronforgeBoundaryWaiver
+    // 3. Enforce exact ActionType::IronforgeBoundaryWaiver and mandatory out-of-band approval
     if verified_seal.action_type != ActionType::IronforgeBoundaryWaiver {
         return Err(LedgerError::InvalidWaiver(format!(
             "expected action_type IRONFORGE_BOUNDARY_WAIVER, got {:?}",
             verified_seal.action_type
         )));
+    }
+    if !waiver_seal.quorum.oob_verified {
+        return Err(LedgerError::InvalidWaiver(
+            "boundary waiver requires out-of-band verification (quorum.oob_verified == true)"
+                .to_string(),
+        ));
     }
 
     // 4. Enforce Tier-0 quorum (`FROST_ED25519_SHA512` / threshold multisig, m >= 2, oob_verified)
@@ -712,12 +787,8 @@ pub fn apply_waiver_and_advance_anchor(
         }
     }
 
-    // 6. Optional repo URI binding
-    let expected_repo = verify_opts
-        .expected_repo_uri
-        .as_deref()
-        .or(anchor.repo_uri.as_deref());
-    if let Some(exp_repo) = expected_repo {
+    // 6. Optional repo URI binding (validate both explicit option and anchor repo_uri when set)
+    if let Some(exp_repo) = verify_opts.expected_repo_uri.as_deref() {
         if waiver_seal.target.repo_uri.as_deref() != Some(exp_repo) {
             return Err(LedgerError::InvalidWaiver(format!(
                 "waiver target.repo_uri mismatch: expected `{exp_repo}`, got `{:?}`",
@@ -725,8 +796,55 @@ pub fn apply_waiver_and_advance_anchor(
             )));
         }
     }
+    if let Some(anchor_repo) = anchor.repo_uri.as_deref() {
+        if waiver_seal.target.repo_uri.as_deref() != Some(anchor_repo) {
+            return Err(LedgerError::InvalidWaiver(format!(
+                "waiver target.repo_uri mismatch against anchor repo_uri: expected `{anchor_repo}`, got `{:?}`",
+                waiver_seal.target.repo_uri
+            )));
+        }
+    }
 
-    // 7. Non-empty WYSIWYS human summary & optional bundle digest sanity check
+    // 7. Waiver scope check: reject if `constraints.forbidden_sinks` explicitly forbids any
+    //    newly introduced flow or Tier-0 sink in this delta.
+    for forbidden in &waiver_seal.constraints.forbidden_sinks {
+        let pat = forbidden.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        for flow in delta
+            .new_unguarded_tier0_flows
+            .iter()
+            .chain(delta.new_unguarded_tier1_flows.iter())
+        {
+            if sink_matches_forbidden_pattern(
+                pat,
+                flow.sink_tier.as_datalog_symbol(),
+                &flow.sink_resource,
+                &flow.iac_arn,
+            ) {
+                return Err(LedgerError::InvalidWaiver(format!(
+                    "waiver scope mismatch: newly introduced flow `{}` -> `{}` violates forbidden_sinks pattern `{pat}`",
+                    flow.entry_route, flow.sink_resource
+                )));
+            }
+        }
+        for sink in &delta.new_tier0_sinks {
+            if sink_matches_forbidden_pattern(
+                pat,
+                sink.tier.as_datalog_symbol(),
+                &sink.resource,
+                &sink.iac_arn,
+            ) {
+                return Err(LedgerError::InvalidWaiver(format!(
+                    "waiver scope mismatch: newly introduced Tier-0 sink `{}` violates forbidden_sinks pattern `{pat}`",
+                    sink.resource
+                )));
+            }
+        }
+    }
+
+    // 8. Non-empty WYSIWYS human summary & optional bundle digest sanity check
     if waiver_seal
         .constraints
         .delta_summary_wysiwys
@@ -745,8 +863,7 @@ pub fn apply_waiver_and_advance_anchor(
         }
     }
 
-    // 8. Advance C_anchor deterministically and append audit trail
-    let new_baseline_digest = candidate.compute_digest()?;
+    // 9. Advance C_anchor deterministically and append audit trail
     let mut new_history = anchor.waiver_history.clone();
     new_history.push(AppliedWaiver {
         seal_id: verified_seal.seal_id.clone(),
@@ -780,6 +897,30 @@ pub fn apply_waiver_and_advance_anchor(
         new_anchor,
         waived_report,
     })
+}
+
+fn sink_matches_forbidden_pattern(
+    pattern: &str,
+    tier_symbol: &str,
+    resource: &str,
+    iac_arn: &str,
+) -> bool {
+    let pat = pattern.to_ascii_lowercase();
+    let targets = [
+        tier_symbol.to_ascii_lowercase(),
+        resource.to_ascii_lowercase(),
+        iac_arn.to_ascii_lowercase(),
+    ];
+    if let Some(prefix) = pat.strip_suffix('*') {
+        if prefix.is_empty() {
+            return true;
+        }
+        targets
+            .iter()
+            .any(|t| !t.is_empty() && t.starts_with(prefix))
+    } else {
+        targets.iter().any(|t| !t.is_empty() && t == &pat)
+    }
 }
 
 fn validate_manifest_header(manifest: &SbmManifestV1) -> Result<(), LedgerError> {

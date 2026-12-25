@@ -95,6 +95,10 @@ pub enum IntentSealError {
     #[error("duplicate signer DID in quorum.signers: `{0}`")]
     DuplicateSigner(String),
 
+    /// Two distinct signer DIDs in `ED25519_THRESHOLD_MULTISIG` resolved to the same public key.
+    #[error("duplicate resolved Ed25519 public key in quorum.signers for DID `{0}`")]
+    DuplicateSignerKey(String),
+
     /// `quorum.signers` contains an empty signer DID.
     #[error("empty signer DID in quorum.signers")]
     EmptySigner,

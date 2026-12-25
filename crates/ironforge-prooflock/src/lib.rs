@@ -36,15 +36,15 @@ pub mod spec_authority;
 pub use crate::crypto::TrustedKeyStore;
 pub use crate::error::ProofLockError;
 pub use crate::magic_audit::{
-    audit_patch_diff, MagicAuditConfig, MagicAuditFinding, MagicAuditFindingKind, MagicAuditReport,
-    MagicAuditSeverity,
+    audit_patch_diff, audit_patch_diff_bytes, MagicAuditConfig, MagicAuditFinding,
+    MagicAuditFindingKind, MagicAuditReport, MagicAuditSeverity,
 };
 pub use crate::mutant_oracle::{
     standard_fault_mutants, verify_mutant_oracle_non_vacuous, verify_spec_non_vacuous,
     BenignFailure, BypassWitness, FaultMutant, FnPatchTarget, MutantCase, MutantGenerator,
     MutantOracle, MutantOracleConfig, MutantOracleReport, MutationStrategy, PatchTarget,
     PropertyClass, SubprocessPatchTarget, TargetOutcome, VacuityReport, DEFAULT_MUTATION_COUNT,
-    DEFAULT_PRNG_SEED, MAX_STANDARD_MUTATIONS, MIN_STANDARD_MUTATIONS,
+    DEFAULT_PRNG_SEED, MAX_STANDARD_MUTATIONS, MAX_UNBOUNDED_MUTATIONS, MIN_STANDARD_MUTATIONS,
 };
 pub use crate::proof_lock::{
     sign_proof_lock, verify_proof_lock, verify_proof_lock_with_certificates,
@@ -58,6 +58,7 @@ pub use crate::spec_authority::{
     DeterministicInvariantOracle, SignedCtiPack, SpecAuthorityPolicy, SpecAuthoritySubmission,
     SpecDiffAuditReport, SpecTamperKind, SpecTamperViolation, SpecTrustRoots,
     VerifiedSpecAuthority, BULKHEAD_REPRODUCER_DOMAIN_SEP, CTI_PACK_DOMAIN_SEP,
+    DEFAULT_MAX_BULKHEAD_REPRODUCER_AGE_SEC, DEFAULT_MAX_CTI_PACK_AGE_SEC,
 };
 
 /// Gate 3 identifier.

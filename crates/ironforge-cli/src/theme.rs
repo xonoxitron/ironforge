@@ -187,11 +187,19 @@ pub fn print_kv(key: &str, value: &str) {
 #[must_use]
 pub fn short_digest(digest: &str) -> String {
     if let Some((prefix, body)) = digest.split_once(':') {
-        if body.len() > 22 {
-            return format!("{prefix}:{}…{}", &body[..12], &body[body.len() - 6..]);
+        let count = body.chars().count();
+        if count > 22 {
+            let head: String = body.chars().take(12).collect();
+            let tail: String = body.chars().skip(count - 6).collect();
+            return format!("{prefix}:{head}…{tail}");
         }
-    } else if digest.len() > 22 {
-        return format!("{}…{}", &digest[..12], &digest[digest.len() - 6..]);
+    } else {
+        let count = digest.chars().count();
+        if count > 22 {
+            let head: String = digest.chars().take(12).collect();
+            let tail: String = digest.chars().skip(count - 6).collect();
+            return format!("{head}…{tail}");
+        }
     }
     digest.to_string()
 }
@@ -258,4 +266,28 @@ pub fn print_table(headers: &[&str], rows: &[Vec<(String, String)>]) {
     }
 
     println!("{}", make_border("└", "┴", "┘"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_digest_and_truncate_chars_handle_multibyte_utf8_without_panicking() {
+        let ascii = "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(short_digest(ascii), "blake3:0123456789ab…abcdef");
+
+        // Multi-byte UTF-8 body > 22 chars must never panic on char boundaries!
+        let utf8_prefixed = "blake3:🚀🎉🔥αβγδεζηθικλμνξοπρστυφχψω";
+        let shortened = short_digest(utf8_prefixed);
+        assert!(shortened.starts_with("blake3:🚀🎉🔥αβγδεζηθι…"));
+        assert!(shortened.ends_with("υφχψω"));
+
+        let utf8_plain = "🚀🎉🔥αβγδεζηθικλμνξοπρστυφχψω";
+        let shortened_plain = short_digest(utf8_plain);
+        assert!(shortened_plain.starts_with("🚀🎉🔥αβγδεζηθι…"));
+
+        assert_eq!(truncate_chars("🚀🎉🔥abc", 4), "🚀🎉🔥…");
+        assert_eq!(truncate_chars("ok", 10), "ok");
+    }
 }

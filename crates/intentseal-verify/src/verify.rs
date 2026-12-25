@@ -314,6 +314,7 @@ pub fn verify_intent_seal_with_origin(
                     actual: parts.len(),
                 });
             }
+            let mut seen_pubkeys: BTreeSet<[u8; 32]> = BTreeSet::new();
             for (part, signer_did) in parts.iter().zip(seal.quorum.signers.iter()) {
                 let encoded_sig = part.strip_prefix(SIG_PART_PREFIX).ok_or(
                     IntentSealError::InvalidSignatureFormat(
@@ -324,6 +325,9 @@ pub fn verify_intent_seal_with_origin(
                 let pk_bytes = resolver
                     .resolve_signer_key(signer_did)
                     .ok_or_else(|| IntentSealError::UnknownSignerKey(signer_did.clone()))?;
+                if !seen_pubkeys.insert(pk_bytes) {
+                    return Err(IntentSealError::DuplicateSignerKey(signer_did.clone()));
+                }
                 verify_ed25519_strict(&pk_bytes, &payload, &sig)?;
             }
         }

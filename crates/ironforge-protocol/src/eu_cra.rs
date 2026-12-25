@@ -190,8 +190,14 @@ impl CycloneDx16Builder {
     /// Finalizes the [`CycloneDx16Sbom`] with components deterministically sorted by `(name, version, purl)`.
     #[must_use]
     pub fn build(mut self) -> CycloneDx16Sbom {
-        self.components
-            .sort_by(|a, b| (&a.name, &a.version, &a.purl).cmp(&(&b.name, &b.version, &b.purl)));
+        self.components.sort_by(|a, b| {
+            (&a.name, &a.version, &a.purl, &a.component_type).cmp(&(
+                &b.name,
+                &b.version,
+                &b.purl,
+                &b.component_type,
+            ))
+        });
         CycloneDx16Sbom {
             bom_format: CYCLONEDX_BOM_FORMAT.to_string(),
             spec_version: CYCLONEDX_SPEC_VERSION.to_string(),
@@ -358,7 +364,9 @@ impl Spdx30AiBomBuilder {
             context_lock.repo_root_digest.clone(),
             tr39_prompt_digest,
         );
-        for (idx, model) in context_lock.coding_models.iter().enumerate() {
+        let mut sorted_models: Vec<_> = context_lock.coding_models.iter().collect();
+        sorted_models.sort_by(|a, b| (&a.model_id, &a.provider).cmp(&(&b.model_id, &b.provider)));
+        for (idx, model) in sorted_models.into_iter().enumerate() {
             builder = builder.add_ai_package(Spdx30AiPackage {
                 spdx_id: format!("urn:spdx:ironforge:ai-model:{idx}"),
                 element_type: "ai_AIPackage".to_string(),
@@ -368,7 +376,9 @@ impl Spdx30AiBomBuilder {
                 autonomy_type: "PLANE_A_UNTRUSTED_SANDBOX".to_string(),
             });
         }
-        for (idx, mcp) in context_lock.mcp_servers.iter().enumerate() {
+        let mut sorted_mcps: Vec<_> = context_lock.mcp_servers.iter().collect();
+        sorted_mcps.sort_by(|a, b| (&a.name, &a.spiffe_id).cmp(&(&b.name, &b.spiffe_id)));
+        for (idx, mcp) in sorted_mcps.into_iter().enumerate() {
             builder = builder.add_mcp_tool(Spdx30McpToolElement {
                 spdx_id: format!("urn:spdx:ironforge:mcp-tool:{idx}"),
                 name: mcp.name.clone(),
@@ -489,6 +499,7 @@ pub struct EuCraComplianceReport {
 pub fn evaluate_eu_cra_compliance(
     statement: &BuildTrustBundleStatement,
 ) -> Result<EuCraComplianceReport, ProtocolError> {
+    crate::bundle::validate_statement(statement)?;
     let bundle_digest = crate::bundle::compute_bundle_digest(statement)?;
     let pred = &statement.predicate;
     let dossier = &pred.eu_cra_2027_dossier;

@@ -18,7 +18,7 @@ pub(crate) fn percent_encode_matching<F>(
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 2);
+    let mut out = String::with_capacity(input.len().saturating_mul(2));
     for ch in input.chars() {
         if ch.is_ascii() {
             let b = ch as u8;
@@ -42,7 +42,7 @@ pub(crate) fn double_percent_encode<F>(input: &str, uppercase: bool, mut should_
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 3);
+    let mut out = String::with_capacity(input.len().saturating_mul(3));
     for ch in input.chars() {
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
@@ -61,7 +61,7 @@ pub(crate) fn triple_percent_encode<F>(input: &str, uppercase: bool, mut should_
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 4);
+    let mut out = String::with_capacity(input.len().saturating_mul(4));
     for ch in input.chars() {
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
@@ -86,7 +86,7 @@ pub(crate) fn overlong_utf8_percent_encode<F>(
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 4);
+    let mut out = String::with_capacity(input.len().saturating_mul(4));
     for ch in input.chars() {
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
@@ -113,7 +113,7 @@ pub(crate) fn to_nfkc_fullwidth<F>(input: &str, mut should_map: F) -> String
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 2);
+    let mut out = String::with_capacity(input.len().saturating_mul(2));
     for ch in input.chars() {
         if ch.is_ascii() {
             let b = ch as u8;
@@ -197,7 +197,7 @@ pub(crate) fn html_entity_encode<F>(
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 4);
+    let mut out = String::with_capacity(input.len().saturating_mul(4));
     for ch in input.chars() {
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
@@ -224,7 +224,7 @@ pub(crate) fn json_unicode_escape<F>(input: &str, uppercase: bool, mut should_en
 where
     F: FnMut(u8) -> bool,
 {
-    let mut out = String::with_capacity(input.len() * 3);
+    let mut out = String::with_capacity(input.len().saturating_mul(3));
     for ch in input.chars() {
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
@@ -255,7 +255,9 @@ pub(crate) fn find_first_ipv4(input: &str) -> Option<(usize, usize, Ipv4Addr)> {
         while end < len && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
             end += 1;
         }
-        let candidate = &input[start..end];
+        let Some(candidate) = input.get(start..end) else {
+            continue;
+        };
         let trimmed = candidate.trim_end_matches('.');
         if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
             return Some((start, start + trimmed.len(), ip));
@@ -362,12 +364,15 @@ pub(crate) fn encode_compact_jwt(
 
 /// Attempts to split a compact 3-part JWS/JWT token into `(decoded_header_json, payload_b64, sig_b64)`.
 pub(crate) fn try_split_jwt(input: &str) -> Option<(String, String, String)> {
-    let trimmed = input
-        .trim()
-        .strip_prefix("Bearer ")
-        .or_else(|| input.trim().strip_prefix("bearer "))
-        .or_else(|| input.trim().strip_prefix("BEARER "))
-        .unwrap_or(input.trim());
+    let raw_trimmed = input.trim();
+    let trimmed = if raw_trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
+        raw_trimmed.get(7..).unwrap_or(raw_trimmed).trim_start()
+    } else {
+        raw_trimmed
+    };
     let mut parts = trimmed.split('.');
     let h_b64 = parts.next()?;
     let p_b64 = parts.next()?;

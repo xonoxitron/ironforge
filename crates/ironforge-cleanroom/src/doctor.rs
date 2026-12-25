@@ -16,7 +16,7 @@ use crate::context_lock::{
     discover_repo_mcp_pins, load_context_lock, verify_context_lock, ContextDriftKind,
     ContextDriftReport, CONTEXT_LOCK_FILENAME,
 };
-use crate::error::{resolve_contained_in_repo_optional, CleanroomError, Severity};
+use crate::error::{ensure_repo_dir, resolve_contained_in_repo_optional, CleanroomError, Severity};
 use crate::pkggate::{audit_repo_packages, PkgGateOptions, PkgGateReport};
 use crate::quarantine::{audit_repo_ci, QuarantineReport};
 use crate::tr39::{scan_repo_rules, Tr39RepoReport};
@@ -182,12 +182,7 @@ pub fn run_doctor(
     repo_path: &Path,
     options: &DoctorOptions,
 ) -> Result<DoctorReport, CleanroomError> {
-    if !repo_path.exists() {
-        return Err(CleanroomError::InvalidPath(format!(
-            "repository path does not exist: {}",
-            repo_path.display()
-        )));
-    }
+    ensure_repo_dir(repo_path)?;
 
     let mut findings = Vec::new();
 
@@ -319,7 +314,7 @@ pub fn run_doctor(
         });
     }
 
-    // Deterministic sorting: highest severity first, then file, line, module, code.
+    // Deterministic sorting: highest severity first, then file, line, module, code, message.
     findings.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -327,6 +322,7 @@ pub fn run_doctor(
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.module.cmp(&b.module))
             .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.message.cmp(&b.message))
     });
 
     let mut summary = SeveritySummary::default();

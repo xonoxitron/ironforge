@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::clones::tokenize_canonical;
+use crate::clones::{is_rust_lifetime_quote, strip_comments, tokenize_canonical};
 use crate::error::LedgerError;
 
 /// Canonical principal archetypes in the deterministic boundary probe matrix.
@@ -378,8 +378,8 @@ enum PredicateExpr {
     BoolLit(bool),
     Ident(String),
     Not(Box<PredicateExpr>),
-    And(Box<PredicateExpr>, Box<PredicateExpr>),
-    Or(Box<PredicateExpr>, Box<PredicateExpr>),
+    And(Vec<PredicateExpr>),
+    Or(Vec<PredicateExpr>),
     Eq(ValueTerm, ValueTerm),
     Ne(ValueTerm, ValueTerm),
     InList {
@@ -468,19 +468,25 @@ where
 /// (supporting `return <expr>`, `if idp_timeout ... return true`, Rust tail expressions, and
 /// arrow functions `=> <expr>`).
 pub fn extract_predicate_from_barrier_source(source: &str) -> Result<AuthPredicate, LedgerError> {
-    let trimmed = source.trim();
-    // Detect explicit fail-open timeout pattern: `if ...timeout... return true`
+    let comment_free = strip_comments(source);
+    let trimmed = comment_free.trim();
+    // Detect explicit fail-open timeout pattern: `if ...timeout... return true` (comments already stripped)
     let has_fail_open_timeout = detect_fail_open_timeout(trimmed);
 
-    // Try finding an explicit `return <expr>` line first (skipping early `return false` / `return true`
+    // Try finding an explicit `return <expr>` line first (skipping early `return false`
     // unless that is the only return).
     let mut candidate_expr: Option<String> = None;
+    let mut fallback_false_return: Option<String> = None;
     for line in trimmed.lines() {
         let line_clean = strip_inline_comment(line).trim();
         if let Some(rest) = line_clean.strip_prefix("return ") {
             let expr = rest.trim_end_matches(';').trim();
-            if !expr.is_empty() && !matches!(expr, "false" | "False" | "None" | "null") {
-                candidate_expr = Some(expr.to_string());
+            if !expr.is_empty() {
+                if matches!(expr, "false" | "False" | "None" | "null") {
+                    fallback_false_return = Some("false".to_string());
+                } else {
+                    candidate_expr = Some(expr.to_string());
+                }
             }
         } else if let Some((_, rhs)) = line_clean.split_once("=>") {
             let expr = rhs.trim().trim_end_matches(';').trim();
@@ -491,7 +497,7 @@ pub fn extract_predicate_from_barrier_source(source: &str) -> Result<AuthPredica
     }
 
     // Fallback: last non-empty non-brace line inside Rust/expression block, or the whole string.
-    let base_expr = candidate_expr.unwrap_or_else(|| {
+    let base_expr = candidate_expr.or(fallback_false_return).unwrap_or_else(|| {
         let lines: Vec<&str> = trimmed
             .lines()
             .map(|l| strip_inline_comment(l).trim())
@@ -546,14 +552,28 @@ fn detect_fail_open_timeout(source: &str) -> bool {
 }
 
 fn strip_inline_comment(line: &str) -> &str {
-    // Strip trailing `//` or `#` outside quotes.
+    // Strip trailing `//` or `#` outside quotes (handling escapes & Rust lifetimes safely).
     let mut in_single = false;
     let mut in_double = false;
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' if !in_double => in_single = !in_single,
+        let b = bytes[i];
+        if (in_single || in_double) && b == b'\\' {
+            i += 1;
+            if let Some(ch) = line[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'\'' if !in_double => {
+                if !in_single && is_rust_lifetime_quote(line, i) {
+                    i += 1;
+                    continue;
+                }
+                in_single = !in_single;
+            }
             b'"' if !in_single => in_double = !in_double,
             b'#' if !in_single && !in_double => return &line[..i],
             b'/' if !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
@@ -750,23 +770,29 @@ impl<'a> PredicateParser<'a> {
     }
 
     fn parse_or(&mut self) -> Result<PredicateExpr, LedgerError> {
-        let mut left = self.parse_and()?;
+        let first = self.parse_and()?;
+        if !matches!(self.peek(), Some("||" | "or")) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
         while matches!(self.peek(), Some("||" | "or")) {
             self.next();
-            let right = self.parse_and()?;
-            left = PredicateExpr::Or(Box::new(left), Box::new(right));
+            terms.push(self.parse_and()?);
         }
-        Ok(left)
+        Ok(PredicateExpr::Or(terms))
     }
 
     fn parse_and(&mut self) -> Result<PredicateExpr, LedgerError> {
-        let mut left = self.parse_unary()?;
+        let first = self.parse_unary()?;
+        if !matches!(self.peek(), Some("&&" | "and")) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
         while matches!(self.peek(), Some("&&" | "and")) {
             self.next();
-            let right = self.parse_unary()?;
-            left = PredicateExpr::And(Box::new(left), Box::new(right));
+            terms.push(self.parse_unary()?);
         }
-        Ok(left)
+        Ok(PredicateExpr::And(terms))
     }
 
     fn parse_unary(&mut self) -> Result<PredicateExpr, LedgerError> {
@@ -811,7 +837,7 @@ impl<'a> PredicateParser<'a> {
                     let prefix = self.parse_value_term()?;
                     if self.next() != Some(")") {
                         return Err(LedgerError::InvalidPredicate {
-                            expression: self.original.to_string(),
+                            expression: self.truncated_expr(),
                             reason: "missing closing `)` on starts_with".to_string(),
                         });
                     }
@@ -846,6 +872,18 @@ impl<'a> PredicateParser<'a> {
                     haystack_ident: haystack,
                 })
             }
+            Some("not") if self.tokens.get(self.pos + 1).map(String::as_str) == Some("in") => {
+                self.next();
+                self.next();
+                let haystack = match self.parse_value_term()? {
+                    ValueTerm::Ident(id) => id,
+                    ValueTerm::StrLit(s) => s,
+                };
+                Ok(PredicateExpr::Not(Box::new(PredicateExpr::InList {
+                    needle: first,
+                    haystack_ident: haystack,
+                })))
+            }
             _ => match first {
                 ValueTerm::Ident(id) => match id.as_str() {
                     "true" | "True" => Ok(PredicateExpr::BoolLit(true)),
@@ -859,7 +897,7 @@ impl<'a> PredicateParser<'a> {
 
     fn parse_value_term(&mut self) -> Result<ValueTerm, LedgerError> {
         let tok = self.next().ok_or_else(|| LedgerError::InvalidPredicate {
-            expression: self.original.to_string(),
+            expression: self.truncated_expr(),
             reason: "unexpected end of predicate".to_string(),
         })?;
 
@@ -869,18 +907,20 @@ impl<'a> PredicateParser<'a> {
             return Ok(ValueTerm::StrLit(tok[1..tok.len() - 1].to_string()));
         }
 
-        if tok
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        {
+        if is_valid_predicate_ident(tok) {
             let mut full = tok.to_string();
             while self.peek() == Some(".") {
                 self.next();
                 let part = self.next().ok_or_else(|| LedgerError::InvalidPredicate {
-                    expression: self.original.to_string(),
+                    expression: self.truncated_expr(),
                     reason: "expected attribute name after `.`".to_string(),
                 })?;
+                if !is_valid_predicate_ident(part) {
+                    return Err(LedgerError::InvalidPredicate {
+                        expression: self.truncated_expr(),
+                        reason: format!("expected attribute identifier after `.`, got `{part}`"),
+                    });
+                }
                 full.push('.');
                 full.push_str(part);
             }
@@ -888,10 +928,19 @@ impl<'a> PredicateParser<'a> {
         }
 
         Err(LedgerError::InvalidPredicate {
-            expression: self.original.to_string(),
+            expression: self.truncated_expr(),
             reason: format!("unexpected token `{tok}`"),
         })
     }
+}
+
+fn is_valid_predicate_ident(tok: &str) -> bool {
+    !matches!(tok, "and" | "or" | "not" | "in")
+        && tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && tok.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn eval_term(term: &ValueTerm, ctx: &ProbeContext) -> String {
@@ -906,8 +955,8 @@ fn eval_expr(expr: &PredicateExpr, ctx: &ProbeContext) -> bool {
         PredicateExpr::BoolLit(b) => *b,
         PredicateExpr::Ident(id) => ctx.resolve_bool(id),
         PredicateExpr::Not(inner) => !eval_expr(inner, ctx),
-        PredicateExpr::And(a, b) => eval_expr(a, ctx) && eval_expr(b, ctx),
-        PredicateExpr::Or(a, b) => eval_expr(a, ctx) || eval_expr(b, ctx),
+        PredicateExpr::And(terms) => terms.iter().all(|t| eval_expr(t, ctx)),
+        PredicateExpr::Or(terms) => terms.iter().any(|t| eval_expr(t, ctx)),
         PredicateExpr::Eq(a, b) => {
             let lhs = eval_term(a, ctx);
             let rhs = eval_term(b, ctx);

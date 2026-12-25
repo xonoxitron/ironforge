@@ -711,4 +711,417 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn dsse_multi_sig_key_rotation_fallback_dedup_and_malleability() {
+        use base64::Engine as _;
+
+        let old_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let new_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let stmt = golden_bundle_statement();
+
+        // 1. Key rotation fallback: old_sk signature corrupted/retired, new_sk signature valid!
+        let mut env = sign_bundle_dsse(&stmt, &old_sk).expect("sign old");
+        add_dsse_signature(&mut env, &new_sk).expect("cosign new");
+        // Corrupt the first signature (old key) while keeping both keys in the resolver.
+        env.signatures[0].sig = base64::engine::general_purpose::STANDARD.encode([0xAAu8; 64]);
+
+        let mut both_resolver = StaticDsseKeyResolver::new();
+        both_resolver.insert_verifying_key(old_sk.verifying_key().to_bytes());
+        let new_keyid = both_resolver.insert_verifying_key(new_sk.verifying_key().to_bytes());
+
+        let verified = verify_bundle_dsse(&env, &both_resolver)
+            .expect("valid rotated signature must succeed even if earlier trusted sig is corrupt");
+        assert_eq!(verified.verified_keyids, vec![new_keyid.clone()]);
+
+        // 2. Duplicate valid signature from same key is deduplicated in verified_keyids.
+        let mut dup_env = sign_bundle_dsse(&stmt, &new_sk).expect("sign new");
+        add_dsse_signature(&mut dup_env, &new_sk).expect("duplicate sig");
+        assert_eq!(dup_env.signatures.len(), 2);
+        let dedup = verify_bundle_dsse(&dup_env, &both_resolver).expect("dedup verify");
+        assert_eq!(dedup.verified_keyids, vec![new_keyid]);
+
+        // 3. Malleable Ed25519 (R, S + L) signature in DSSE rejected by verify_strict!
+        const ED25519_L_LE: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut mal_env = sign_bundle_dsse(&stmt, &old_sk).expect("sign");
+        let mut raw_sig = base64::engine::general_purpose::STANDARD
+            .decode(&mal_env.signatures[0].sig)
+            .expect("decode");
+        let mut carry: u16 = 0;
+        for i in 0..32 {
+            let sum = u16::from(raw_sig[32 + i]) + u16::from(ED25519_L_LE[i]) + carry;
+            raw_sig[32 + i] = (sum & 0xFF) as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0);
+        mal_env.signatures[0].sig = base64::engine::general_purpose::STANDARD.encode(&raw_sig);
+        assert!(matches!(
+            verify_bundle_dsse(&mal_env, &both_resolver),
+            Err(ProtocolError::SignatureVerificationFailed)
+        ));
+
+        // 4. Empty signatures, invalid base64 payload, and short 63-byte signature rejected.
+        let mut empty_sigs = sign_bundle_dsse(&stmt, &old_sk).expect("sign");
+        empty_sigs.signatures.clear();
+        assert!(matches!(
+            verify_bundle_dsse(&empty_sigs, &both_resolver),
+            Err(ProtocolError::EmptySignatures)
+        ));
+
+        let mut bad_payload = sign_bundle_dsse(&stmt, &old_sk).expect("sign");
+        bad_payload.payload = "!!!not-base64!!!".to_string();
+        assert!(matches!(
+            verify_bundle_dsse(&bad_payload, &both_resolver),
+            Err(ProtocolError::InvalidBase64(_))
+        ));
+
+        let mut short_sig = sign_bundle_dsse(&stmt, &old_sk).expect("sign");
+        short_sig.signatures[0].sig = base64::engine::general_purpose::STANDARD.encode([0u8; 63]);
+        assert!(matches!(
+            verify_bundle_dsse(&short_sig, &both_resolver),
+            Err(ProtocolError::InvalidBase64(_))
+        ));
+    }
+
+    #[test]
+    fn observed_edge_v1_empty_malformed_and_boundary_inputs() {
+        // Empty / whitespace / empty JSON array all return empty Vec cleanly.
+        assert!(parse_observed_edges("").expect("empty").is_empty());
+        assert!(parse_observed_edges("   \n\t\r\n  ")
+            .expect("whitespace")
+            .is_empty());
+        assert!(parse_observed_edges("[]").expect("empty array").is_empty());
+        assert_eq!(encode_observed_edges_ndjson(&[]).expect("empty encode"), "");
+
+        // Malformed inputs fail cleanly with Json error.
+        assert!(matches!(
+            parse_observed_edges("[{broken"),
+            Err(ProtocolError::Json(_))
+        ));
+        assert!(matches!(
+            parse_observed_edges("{not valid json}\n"),
+            Err(ProtocolError::Json(_))
+        ));
+
+        let base_edge = ObservedEdgeV1 {
+            schema: OCSF_OBSERVED_EDGE_SCHEMA_V1.to_string(),
+            ocsf_version: OCSF_VERSION_V1_3_0.to_string(),
+            class_uid: OCSF_CLASS_PROCESS_ACTIVITY,
+            trace_id: "0123456789abcdef0123456789abcdef".to_string(),
+            observed_at_ms: 1_798_234_810_500,
+            node_spiffe_id: "spiffe://acme.prod/ns/sec/sa/bulkhead-01".to_string(),
+            source_proc: "/app/api".to_string(),
+            source_elf_build_id: None,
+            source_entry_hint: None,
+            sink_uri: "file:/etc/shadow".to_string(),
+            sink_kind: ObservedSinkKind::FileRead,
+            lineage_hex: None,
+            taint_c: 0,
+            taint_i: 0,
+            count: 1,
+            first_seen_ms: 1000,
+            last_seen_ms: 1000, // exact equality boundary passes!
+            matches_bundle_baseline: true,
+            reproducer_ref: None,
+        };
+        base_edge.validate().expect("equal timestamps valid");
+
+        // NDJSON with blank lines parses cleanly.
+        let line = base_edge.to_canonical_jcs().expect("jcs");
+        let parsed = parse_observed_edges(&format!("\n{line}\n\n{line}\n")).expect("ndjson");
+        assert_eq!(parsed.len(), 2);
+
+        // Field validation failures: wrong schema, bad trace_id, empty proc/sink, count == 0.
+        let mut bad_schema = base_edge.clone();
+        bad_schema.schema = "ocsf.other/v1".to_string();
+        assert!(matches!(
+            bad_schema.validate(),
+            Err(ProtocolError::InvalidSchema { .. })
+        ));
+
+        let mut bad_trace = base_edge.clone();
+        bad_trace.trace_id = "short".to_string();
+        assert!(matches!(
+            bad_trace.validate(),
+            Err(ProtocolError::InvalidHexField {
+                field: "trace_id",
+                ..
+            })
+        ));
+
+        let mut zero_count = base_edge.clone();
+        zero_count.count = 0;
+        assert!(matches!(
+            zero_count.validate(),
+            Err(ProtocolError::InvalidObservedEdge(_))
+        ));
+
+        let mut empty_sink = base_edge;
+        empty_sink.sink_uri.clear();
+        assert!(matches!(
+            empty_sink.validate(),
+            Err(ProtocolError::InvalidObservedEdge(_))
+        ));
+    }
+
+    #[test]
+    fn cyclonedx_and_spdx_empty_large_and_order_independent_determinism() {
+        // Empty CycloneDX 1.6 SBOM & SPDX 3.0 AI-BOM.
+        let empty_sbom = CycloneDx16Builder::new(
+            "empty-svc",
+            "0.0.1",
+            "2026-12-25T22:00:00Z",
+            "urn:uuid:0194b8f2-7c41-7e20-9a11-4d3e8f2a901b",
+        )
+        .build();
+        assert_eq!(
+            empty_sbom.serial_number,
+            "urn:uuid:0194b8f2-7c41-7e20-9a11-4d3e8f2a901b"
+        );
+        assert!(empty_sbom.components.is_empty());
+        assert!(empty_sbom
+            .sbom_ref()
+            .expect("ref")
+            .starts_with("cyclonedx-1.6://blake3:"));
+
+        let empty_aibom = Spdx30AiBomBuilder::new(
+            "empty-aibom",
+            "https://ironforge.dev/spdx/empty/0.0.1",
+            "2026-12-25T22:00:00Z",
+            blake3_digest(b"root"),
+            blake3_digest(b"tr39"),
+        )
+        .build();
+        assert!(empty_aibom.ai_packages.is_empty());
+        assert!(empty_aibom.mcp_tools.is_empty());
+        assert!(empty_aibom
+            .aibom_ref()
+            .expect("ref")
+            .starts_with("spdx-3.0-ai://blake3:"));
+
+        // Large (500-component) CycloneDX 1.6 SBOM: forward vs reversed insertion -> identical digest!
+        let mut b_fwd = CycloneDx16Builder::new(
+            "mega-svc",
+            "2.0.0",
+            "2026-12-25T22:00:00Z",
+            "0194b8f2-7c41-7e20-9a11-4d3e8f2a9999",
+        );
+        let mut b_rev = CycloneDx16Builder::new(
+            "mega-svc",
+            "2.0.0",
+            "2026-12-25T22:00:00Z",
+            "0194b8f2-7c41-7e20-9a11-4d3e8f2a9999",
+        );
+        let make_comp = |i: usize| CycloneDxComponent {
+            component_type: "library".to_string(),
+            name: format!("pkg-{i:04}"),
+            version: format!("1.{}.0", i % 10),
+            purl: Some(format!("pkg:cargo/pkg-{i:04}@1.{}.0", i % 10)),
+            hashes: Vec::new(),
+            properties: Vec::new(),
+        };
+        for i in 0..500 {
+            b_fwd = b_fwd.add_component(make_comp(i));
+        }
+        for i in (0..500).rev() {
+            b_rev = b_rev.add_component(make_comp(i));
+        }
+        let sbom_fwd = b_fwd.build();
+        let sbom_rev = b_rev.build();
+        assert_eq!(sbom_fwd.components.len(), 500);
+        assert_eq!(sbom_fwd.sbom_ref().unwrap(), sbom_rev.sbom_ref().unwrap());
+
+        // SPDX 3.0 AI-BOM from ContextLockV1 with models/MCPs in reversed order -> identical aibom_ref!
+        let models = vec![
+            CodingModelPin {
+                provider: "anthropic".to_string(),
+                model_id: "anthropic:claude-a@sha256:0001".to_string(),
+                openssf_oms_bundle: "rekor://1".to_string(),
+            },
+            CodingModelPin {
+                provider: "openai".to_string(),
+                model_id: "openai:gpt-z@sha256:0002".to_string(),
+                openssf_oms_bundle: "rekor://2".to_string(),
+            },
+        ];
+        let mcps = vec![
+            McpServerPin {
+                name: "mcp://alpha".to_string(),
+                transport: "mtls".to_string(),
+                spiffe_id: "spiffe://acme/alpha".to_string(),
+                tools_list_merkle_root: blake3_digest(b"a"),
+                allowed_data_taint: "I_UNTRUSTED".to_string(),
+            },
+            McpServerPin {
+                name: "mcp://zeta".to_string(),
+                transport: "mtls".to_string(),
+                spiffe_id: "spiffe://acme/zeta".to_string(),
+                tools_list_merkle_root: blake3_digest(b"z"),
+                allowed_data_taint: "I_UNTRUSTED".to_string(),
+            },
+        ];
+        let lock_fwd = ContextLockV1 {
+            schema: CONTEXT_LOCK_SCHEMA_V1.to_string(),
+            repo_root_digest: blake3_digest(b"root"),
+            rules_files: Vec::new(),
+            build_control_files: BuildControlFilesLock {
+                policy: DEFAULT_BUILD_CONTROL_POLICY.to_string(),
+                globs: vec!["Makefile".to_string()],
+                tree_digest: blake3_digest(b"tree"),
+            },
+            mcp_servers: mcps.clone(),
+            coding_models: models.clone(),
+            pkggate_policy: PkgGatePolicy::default(),
+        };
+        let mut lock_rev = lock_fwd.clone();
+        lock_rev.coding_models.reverse();
+        lock_rev.mcp_servers.reverse();
+
+        let ai_fwd = Spdx30AiBomBuilder::from_context_lock(
+            "aibom",
+            "https://ironforge.dev/spdx/x",
+            "2026-12-25T22:00:00Z",
+            &lock_fwd,
+            blake3_digest(b"tr39"),
+        )
+        .build();
+        let ai_rev = Spdx30AiBomBuilder::from_context_lock(
+            "aibom",
+            "https://ironforge.dev/spdx/x",
+            "2026-12-25T22:00:00Z",
+            &lock_rev,
+            blake3_digest(b"tr39"),
+        )
+        .build();
+        assert_eq!(ai_fwd, ai_rev);
+        assert_eq!(ai_fwd.aibom_ref().unwrap(), ai_rev.aibom_ref().unwrap());
+
+        // evaluate_eu_cra_compliance rejects invalid statement (empty subject / wrong _type).
+        let mut empty_subj = golden_bundle_statement();
+        empty_subj.subject.clear();
+        assert!(matches!(
+            evaluate_eu_cra_compliance(&empty_subj),
+            Err(ProtocolError::EmptySubjects)
+        ));
+    }
+
+    #[test]
+    fn context_lock_proof_lock_and_agent_checksum_corner_cases() {
+        // ContextLockV1 rejects duplicate MCP server names, trailing slash, control chars.
+        let mut dup_mcp_lock = ContextLockV1 {
+            schema: CONTEXT_LOCK_SCHEMA_V1.to_string(),
+            repo_root_digest: blake3_digest(b"repo"),
+            rules_files: vec![RulesFileLock {
+                path: "rules/".to_string(),
+                tr39_stripped: true,
+                stripped_codepoints_rejected: Vec::new(),
+                markdown_external_img_uris: DEFAULT_MARKDOWN_IMG_POLICY.to_string(),
+                digest: blake3_digest(b"r"),
+            }],
+            build_control_files: BuildControlFilesLock {
+                policy: DEFAULT_BUILD_CONTROL_POLICY.to_string(),
+                globs: vec!["Makefile".to_string()],
+                tree_digest: blake3_digest(b"tree"),
+            },
+            mcp_servers: Vec::new(),
+            coding_models: Vec::new(),
+            pkggate_policy: PkgGatePolicy::default(),
+        };
+        assert!(matches!(
+            dup_mcp_lock.validate(),
+            Err(ProtocolError::InvalidContextLock(_))
+        ));
+
+        dup_mcp_lock.rules_files[0].path = "rules\n.md".to_string();
+        assert!(matches!(
+            dup_mcp_lock.validate(),
+            Err(ProtocolError::InvalidContextLock(_))
+        ));
+
+        dup_mcp_lock.rules_files[0].path = ".cursorrules".to_string();
+        let mcp = McpServerPin {
+            name: "mcp://dup".to_string(),
+            transport: "mtls".to_string(),
+            spiffe_id: "spiffe://acme/dup".to_string(),
+            tools_list_merkle_root: blake3_digest(b"tools"),
+            allowed_data_taint: "I_UNTRUSTED".to_string(),
+        };
+        dup_mcp_lock.mcp_servers = vec![mcp.clone(), mcp];
+        assert!(matches!(
+            dup_mcp_lock.validate(),
+            Err(ProtocolError::InvalidContextLock(_))
+        ));
+
+        // ProofLockV1 rejects empty commit_sha, empty target_id, and NaN divergence in JCS!
+        let mut pl = ProofLockV1 {
+            schema: PROOF_LOCK_SCHEMA_V1.to_string(),
+            commit_sha: "".to_string(),
+            spec_authority_policy: SPEC_AUTHORITY_POLICY_NO_AI.to_string(),
+            entries: Vec::new(),
+        };
+        assert!(matches!(
+            pl.validate(),
+            Err(ProtocolError::InvalidProofLockEntry { .. })
+        ));
+        pl.commit_sha = "a94f82c1e099ab1234567890fedcba9876543210".to_string();
+        // Empty entries -> to_proof_lock_ref sets verified = false.
+        assert!(!pl.to_proof_lock_ref().expect("ref").verified);
+
+        pl.entries.push(ProofLockEntry {
+            target_id: "target::1".to_string(),
+            target_ast_digest: blake3_digest(b"ast"),
+            tier: ProofTier::Tier1BehavioralAndMutantPoc,
+            spec_origin: SpecOrigin {
+                kind: SpecOriginKind::IntentSealHumanSpec,
+                spec_digest: blake3_digest(b"spec"),
+                intentseal_rekor_uuid: None,
+            },
+            vacuity_kill_ratio: Some("8/8 (100.0%)".to_string()),
+            magic_literal_audit: Some(MagicLiteralAuditStatus::Clean),
+            mutant_poc_runs: Some(100),
+            mutant_bypass_count: Some(0),
+            benign_differential_divergence: Some(f64::NAN),
+            certificate_format: None,
+            certificate_digest: None,
+            precondition_shims_emitted: None,
+            offline_check_ms: None,
+        });
+        assert!(matches!(
+            pl.validate(),
+            Err(ProtocolError::InvalidProofLockEntry { .. })
+        ));
+        assert!(matches!(
+            pl.compute_digest(),
+            Err(ProtocolError::Jcs(JcsError::NonFiniteNumber))
+        ));
+
+        // compute_agent_checksum handles sha256: prefix and rejects invalid/missing sha256.
+        let mut stmt = golden_bundle_statement();
+        let model = stmt.predicate.cognitive_slsa.allowed_model_digests[0].clone();
+        let cs_plain = compute_agent_checksum(&stmt, &model).expect("plain");
+        stmt.subject[0].digest.insert(
+            "sha256".to_string(),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        );
+        let cs_prefixed = compute_agent_checksum(&stmt, &model).expect("prefixed");
+        assert_eq!(cs_plain, cs_prefixed);
+
+        stmt.subject[0]
+            .digest
+            .insert("sha256".to_string(), "NOT_HEX".to_string());
+        assert!(matches!(
+            compute_agent_checksum(&stmt, &model),
+            Err(ProtocolError::InvalidDigestFormat { .. })
+        ));
+
+        stmt.subject[0].digest.clear();
+        assert!(matches!(
+            compute_agent_checksum(&stmt, &model),
+            Err(ProtocolError::MissingSubjectDigest("sha256"))
+        ));
+    }
 }

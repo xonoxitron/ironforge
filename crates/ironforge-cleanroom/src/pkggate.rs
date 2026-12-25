@@ -13,8 +13,9 @@ use serde_json::Value as JsonValue;
 use walkdir::WalkDir;
 
 use crate::error::{
-    normalize_rel_path, read_to_string_checked, resolve_contained_in_repo_optional,
-    should_skip_dir, CleanroomError, Severity, MAX_CLEANROOM_WALK_FILES,
+    ensure_repo_dir, normalize_rel_path, read_to_string_checked,
+    resolve_contained_in_repo_optional, should_skip_dir, CleanroomError, Severity,
+    MAX_CLEANROOM_WALK_FILES,
 };
 
 /// Default optional repository-local path for cached `PkgGate` registry provenance metadata.
@@ -560,9 +561,12 @@ fn strip_version_prefix(version: &str) -> &str {
         .trim_start_matches("==")
         .trim_start_matches(">=")
         .trim_start_matches("<=")
+        .trim_start_matches("!=")
         .trim_start_matches('~')
         .trim_start_matches('^')
         .trim_start_matches('=')
+        .trim_start_matches('>')
+        .trim_start_matches('<')
         .trim()
 }
 
@@ -702,14 +706,16 @@ pub fn check_package_name(
     }
 
     // 4. Damerau-Levenshtein typosquat distance against popular packages.
+    let norm_char_len = normalized.chars().count();
     let mut best_match: Option<(&str, usize)> = None;
     for &popular in popular_corpus(ecosystem) {
         let pop_norm = normalize_pkg_name(ecosystem, popular);
-        if pop_norm.len() < 4 || pop_norm == normalized {
+        let pop_char_len = pop_norm.chars().count();
+        if pop_char_len < 4 || pop_norm == normalized {
             continue;
         }
-        let max_dist = if pop_norm.len() >= 8 { 2 } else { 1 };
-        if pop_norm.len().abs_diff(normalized.len()) > max_dist {
+        let max_dist = if pop_char_len >= 8 { 2 } else { 1 };
+        if pop_char_len.abs_diff(norm_char_len) > max_dist {
             continue;
         }
         let dist = damerau_levenshtein(&normalized, &pop_norm);
@@ -750,7 +756,7 @@ fn npm_dangerous_script_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(curl|wget|nc|ncat|bash|sh\s+-c|powershell|pwsh|python3?\s+-c|node\s+-e|eval|base64|printenv)\b|https?://|\b(claude|gemini|codex|q)\b.*(--dangerously-skip-permissions|--yolo|-p)|\.(ssh|aws|npmrc)|/etc/passwd|NPM_TOKEN|GITHUB_TOKEN|AWS_SECRET)",
+            r"(?i)(\b(curl|wget|nc|ncat|bash|sh\s+-c|powershell|pwsh|python3?\s+-c|node\s+(?:-[ep]|--eval)|eval|base64|printenv)\b|https?://|\b(claude|gemini|codex|q)\b.*(--dangerously-skip-permissions|--yolo|-p)|\.(ssh|aws|npmrc)|/etc/passwd|NPM_TOKEN|GITHUB_TOKEN|AWS_SECRET)",
         )
         .ok()
     })
@@ -761,7 +767,7 @@ fn setup_py_dangerous_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(subprocess\.(run|popen|call|check_output|check_call)|os\.(system|popen)|exec\s*\(|eval\s*\(|__import__\s*\(|urllib\.request|requests\.(get|post)|socket\.socket|base64\.b64decode|curl|wget)\b",
+            r"(?i)(?:\b(?:subprocess\.(?:run|popen|call|check_output|check_call)|os\.(?:system|popen|exec[lv][pe]?|spawn[lv][pe]?)|urllib\.request|http\.client|requests\.(?:get|post|put|request)|socket\.socket|base64\.b64decode|curl|wget)\b|\b(?:exec|eval|__import__)\s*\()",
         )
         .ok()
     })
@@ -772,7 +778,7 @@ fn build_rs_dangerous_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(Command::new\(\s*"(sh|bash|cmd|powershell|pwsh|curl|wget|python|python3|node|nc)"|TcpStream::connect|UdpSocket::bind|reqwest::|ureq::|https?://|\.(ssh|aws|npmrc)|CARGO_REGISTRY_TOKEN|NPM_TOKEN|AWS_SECRET)"#,
+            r#"(?i)(Command::new\(\s*"(?:[^"\n]*/)?(sh|bash|dash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|curl|wget|python3?|node|nc|ncat)"|TcpStream::connect|UdpSocket::bind|reqwest::|ureq::|https?://|\.(ssh|aws|npmrc)|CARGO_REGISTRY_TOKEN|NPM_TOKEN|AWS_SECRET)"#,
         )
         .ok()
     })
@@ -837,6 +843,7 @@ pub fn inspect_package_json(
             "prepare",
             "prepack",
             "prepublish",
+            "prepublishOnly",
         ] {
             if let Some(cmd) = scripts.get(hook).and_then(JsonValue::as_str) {
                 let trimmed = cmd.trim();
@@ -905,11 +912,27 @@ pub fn inspect_package_lock_json(
             if pkg_path.is_empty() {
                 continue;
             }
-            let name = pkg_path
-                .rsplit("node_modules/")
-                .next()
-                .unwrap_or(pkg_path)
-                .to_string();
+            if entry
+                .get("link")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let name = if pkg_path.contains("node_modules/") {
+                pkg_path
+                    .rsplit("node_modules/")
+                    .next()
+                    .unwrap_or(pkg_path)
+                    .to_string()
+            } else if let Some(explicit_name) = entry.get("name").and_then(JsonValue::as_str) {
+                explicit_name.to_string()
+            } else if !pkg_path.contains('/') || pkg_path.starts_with('@') {
+                pkg_path.to_string()
+            } else {
+                // Local workspace directory path (e.g. `packages/web`) without an external package name.
+                continue;
+            };
             let version = entry
                 .get("version")
                 .and_then(JsonValue::as_str)
@@ -953,52 +976,175 @@ pub fn inspect_package_lock_json(
             });
         }
     } else if let Some(v1_deps) = parsed.get("dependencies").and_then(JsonValue::as_object) {
-        for (name, entry) in v1_deps {
-            let version = entry
-                .get("version")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("*")
-                .to_string();
-            let is_dev = entry
-                .get("dev")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            let line = find_json_key_line(content, name);
-            deps.push(ParsedDependency {
-                ecosystem: PackageEcosystem::Npm,
-                name: name.clone(),
-                version,
-                source_file: file.to_string(),
-                line,
-                is_dev,
-            });
+        // Lockfile v1 supports nested `dependencies` objects; traverse iteratively with a depth cap.
+        const MAX_LOCK_V1_DEPTH: usize = 64;
+        let mut stack: Vec<(&serde_json::Map<String, JsonValue>, usize)> = vec![(v1_deps, 0)];
+        while let Some((dep_map, depth)) = stack.pop() {
+            for (name, entry) in dep_map {
+                let version = entry
+                    .get("version")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("*")
+                    .to_string();
+                let is_dev = entry
+                    .get("dev")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let line = find_json_key_line(content, name);
+                deps.push(ParsedDependency {
+                    ecosystem: PackageEcosystem::Npm,
+                    name: name.clone(),
+                    version,
+                    source_file: file.to_string(),
+                    line,
+                    is_dev,
+                });
+                if depth < MAX_LOCK_V1_DEPTH {
+                    if let Some(nested) = entry.get("dependencies").and_then(JsonValue::as_object) {
+                        stack.push((nested, depth + 1));
+                    }
+                }
+            }
         }
     }
 
     Ok((deps, findings))
 }
 
+fn strip_pip_inline_comment(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    let mut prev_ws = false;
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' && prev_ws {
+            return raw.get(..idx).unwrap_or(raw);
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    raw
+}
+
+fn strip_trailing_pip_options(raw: &str) -> &str {
+    let mut in_brackets = false;
+    let mut prev_ws = false;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            '-' if prev_ws && !in_brackets => {
+                return raw.get(..idx).unwrap_or(raw).trim_end();
+            }
+            _ => {}
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    raw.trim()
+}
+
+fn extract_vcs_or_url_package_name(url: &str) -> Option<String> {
+    // 1. Prefer explicit `#egg=<name>` or `&egg=<name>` fragment when present.
+    if let Some((_, frag)) = url.split_once('#') {
+        for part in frag.split('&') {
+            if let Some(egg_raw) = part.strip_prefix("egg=") {
+                let egg = egg_raw.split('[').next().unwrap_or(egg_raw).trim();
+                if !egg.is_empty()
+                    && egg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    return Some(egg.to_string());
+                }
+            }
+        }
+    }
+    // 2. Fallback: extract repository stem from `git+https://.../repo.git[@ref]`.
+    let before_frag = url.split('#').next().unwrap_or(url);
+    let last_seg = before_frag.rsplit('/').next().unwrap_or("");
+    let before_ref = last_seg.split('@').next().unwrap_or(last_seg);
+    let stem = before_ref
+        .strip_suffix(".git")
+        .or_else(|| before_ref.strip_suffix(".tar.gz"))
+        .or_else(|| before_ref.strip_suffix(".zip"))
+        .unwrap_or(before_ref);
+    let stem = if let Some(whl) = stem.strip_suffix(".whl") {
+        whl.split('-').next().unwrap_or(whl)
+    } else {
+        stem
+    };
+    if !stem.is_empty()
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        Some(stem.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_url_or_vcs_spec(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("git+")
+        || lower.starts_with("hg+")
+        || lower.starts_with("svn+")
+        || lower.starts_with("bzr+")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("file://")
+}
+
 fn parse_pep508_spec(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.split('#').next().unwrap_or("").trim();
-    let trimmed = trimmed.split(';').next().unwrap_or("").trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    let without_comment = strip_pip_inline_comment(raw).trim();
+    if without_comment.is_empty() {
         return None;
     }
-    // Strip `--hash=...` or trailing flags on the same line
-    let spec = trimmed.split_whitespace().next().unwrap_or(trimmed);
+
+    // Handle `-e` / `--editable` VCS/URL lines while skipping local paths and other pip flags.
+    let body = if let Some(rest) = without_comment
+        .strip_prefix("-e ")
+        .or_else(|| without_comment.strip_prefix("--editable "))
+        .or_else(|| without_comment.strip_prefix("--editable="))
+    {
+        let target = rest.trim();
+        if !is_url_or_vcs_spec(target) {
+            return None;
+        }
+        target
+    } else if without_comment.starts_with('-') {
+        return None;
+    } else {
+        without_comment
+    };
+
+    // Strip environment markers (`; python_version >= "3.10"`) and trailing `--hash=...` flags.
+    let without_marker = body.split(';').next().unwrap_or(body).trim();
+    let spec = strip_trailing_pip_options(without_marker);
+    if spec.is_empty() {
+        return None;
+    }
+
+    // Handle bare VCS / direct URL requirements (`git+https://...#egg=pkg`).
+    if is_url_or_vcs_spec(spec) {
+        let name = extract_vcs_or_url_package_name(spec)?;
+        return Some((name, spec.to_string()));
+    }
+
     let mut name_end = spec.len();
     for (idx, ch) in spec.char_indices() {
-        if matches!(ch, '[' | '=' | '>' | '<' | '!' | '~' | '@') {
+        if ch.is_whitespace() || matches!(ch, '[' | '=' | '>' | '<' | '!' | '~' | '@') {
             name_end = idx;
             break;
         }
     }
     let name = spec.get(..name_end)?.trim();
-    if name.is_empty() {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') {
         return None;
     }
     let rest = spec.get(name_end..).unwrap_or("").trim();
-    // Skip `[extras]` if present
+    // Skip `[extras]` (including multi-extra lists with spaces like `[security, socks]`) if present.
     let version_part = if rest.starts_with('[') {
         rest.split_once(']').map_or("", |(_, after)| after).trim()
     } else {
@@ -1012,26 +1158,52 @@ fn parse_pep508_spec(raw: &str) -> Option<(String, String)> {
     Some((name.to_string(), version))
 }
 
-/// Parses a Python `requirements.txt` file into [`ParsedDependency`] records.
+/// Parses a Python `requirements.txt` file into [`ParsedDependency`] records, joining
+/// backslash (`\`) line continuations while preserving each requirement's starting line number.
 #[must_use]
 pub fn inspect_requirements_txt(file: &str, content: &str) -> Vec<ParsedDependency> {
     let mut deps = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+    let mut logical = String::new();
+    let mut logical_start_line: usize = 1;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if logical.is_empty() {
+            logical_start_line = line_no;
+        }
+        if let Some(continued) = line.strip_suffix('\\') {
+            logical.push_str(continued);
+            logical.push(' ');
             continue;
         }
-        if let Some((name, version)) = parse_pep508_spec(trimmed) {
+        logical.push_str(line);
+        if let Some((name, version)) = parse_pep508_spec(&logical) {
             deps.push(ParsedDependency {
                 ecosystem: PackageEcosystem::PyPi,
                 name,
                 version,
                 source_file: file.to_string(),
-                line: idx + 1,
+                line: logical_start_line,
+                is_dev: false,
+            });
+        }
+        logical.clear();
+    }
+
+    if !logical.is_empty() {
+        if let Some((name, version)) = parse_pep508_spec(&logical) {
+            deps.push(ParsedDependency {
+                ecosystem: PackageEcosystem::PyPi,
+                name,
+                version,
+                source_file: file.to_string(),
+                line: logical_start_line,
                 is_dev: false,
             });
         }
     }
+
     deps
 }
 
@@ -1091,22 +1263,56 @@ pub fn inspect_pyproject_toml(
         }
     }
 
+    if let Some(dep_groups) = parsed
+        .get("dependency-groups")
+        .and_then(toml::Value::as_table)
+    {
+        for (_, val) in dep_groups {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(spec) = item.as_str() {
+                        if let Some((name, version)) = parse_pep508_spec(spec) {
+                            let line = find_toml_line(content, &name);
+                            deps.push(ParsedDependency {
+                                ecosystem: PackageEcosystem::PyPi,
+                                name,
+                                version,
+                                source_file: file.to_string(),
+                                line,
+                                is_dev: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(poetry) = parsed
         .get("tool")
         .and_then(|t| t.get("poetry"))
         .and_then(toml::Value::as_table)
     {
+        let extract_poetry_version = |val: &toml::Value| -> String {
+            val.as_str()
+                .or_else(|| val.get("version").and_then(toml::Value::as_str))
+                .or_else(|| {
+                    val.as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|first| first.get("version"))
+                        .and_then(toml::Value::as_str)
+                })
+                .unwrap_or("*")
+                .to_string()
+        };
+
         for (sec, is_dev) in [("dependencies", false), ("dev-dependencies", true)] {
             if let Some(tbl) = poetry.get(sec).and_then(toml::Value::as_table) {
                 for (name, val) in tbl {
                     if name.eq_ignore_ascii_case("python") {
                         continue;
                     }
-                    let version = val
-                        .as_str()
-                        .or_else(|| val.get("version").and_then(toml::Value::as_str))
-                        .unwrap_or("*")
-                        .to_string();
+                    let version = extract_poetry_version(val);
                     let line = find_toml_line(content, name);
                     deps.push(ParsedDependency {
                         ecosystem: PackageEcosystem::PyPi,
@@ -1116,6 +1322,31 @@ pub fn inspect_pyproject_toml(
                         line,
                         is_dev,
                     });
+                }
+            }
+        }
+
+        if let Some(groups) = poetry.get("group").and_then(toml::Value::as_table) {
+            for (_, group_val) in groups {
+                if let Some(tbl) = group_val
+                    .get("dependencies")
+                    .and_then(toml::Value::as_table)
+                {
+                    for (name, val) in tbl {
+                        if name.eq_ignore_ascii_case("python") {
+                            continue;
+                        }
+                        let version = extract_poetry_version(val);
+                        let line = find_toml_line(content, name);
+                        deps.push(ParsedDependency {
+                            ecosystem: PackageEcosystem::PyPi,
+                            name: name.clone(),
+                            version,
+                            source_file: file.to_string(),
+                            line,
+                            is_dev: true,
+                        });
+                    }
                 }
             }
         }
@@ -1130,10 +1361,14 @@ pub fn inspect_pyproject_toml(
 pub fn inspect_setup_py(file: &str, content: &str) -> Vec<PkgGateFinding> {
     let mut findings = Vec::new();
     let has_cmdclass = content.contains("cmdclass");
+    let mut cmdclass_line: Option<usize> = None;
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        if cmdclass_line.is_none() && trimmed.contains("cmdclass") {
+            cmdclass_line = Some(idx + 1);
         }
         if let Some(re) = setup_py_dangerous_regex() {
             if let Some(m) = re.find(trimmed) {
@@ -1159,6 +1394,21 @@ pub fn inspect_setup_py(file: &str, content: &str) -> Vec<PkgGateFinding> {
                             .to_string(),
                 });
             }
+        }
+    }
+    if findings.is_empty() {
+        if let Some(line) = cmdclass_line {
+            findings.push(PkgGateFinding {
+                kind: PkgGateFindingKind::LifecycleHookRequiresSandbox,
+                severity: Severity::Medium,
+                ecosystem: PackageEcosystem::PyPi,
+                package: "setup.py:cmdclass".to_string(),
+                version: String::new(),
+                file: file.to_string(),
+                line,
+                message: "Python `setup.py` defines a custom `cmdclass` install hook requiring zero-network WASI sandboxing".to_string(),
+                remediation: "Audit custom `cmdclass` hooks or migrate to declarative PEP 517 `pyproject.toml` builds".to_string(),
+            });
         }
     }
     findings
@@ -1236,6 +1486,20 @@ pub fn inspect_cargo_toml(
         .and_then(toml::Value::as_table)
     {
         extract_table(ws_deps, false, &mut deps);
+    }
+
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for (_, target_val) in targets {
+            for (sec, is_dev) in [
+                ("dependencies", false),
+                ("dev-dependencies", true),
+                ("build-dependencies", true),
+            ] {
+                if let Some(tbl) = target_val.get(sec).and_then(toml::Value::as_table) {
+                    extract_table(tbl, is_dev, &mut deps);
+                }
+            }
+        }
     }
 
     Ok(deps)
@@ -1330,35 +1594,77 @@ pub fn evaluate_release_metadata(
     let mut findings = Vec::new();
 
     // 1. Per-version release-age quarantine check (resets on every newly published version!).
-    let age_secs = (now - meta.published_at).num_seconds();
-    let min_secs = i64::from(policy.per_version_min_age_days) * 86_400;
-    if age_secs < min_secs {
-        let age_days = age_secs.max(0) / 86_400;
-        let severity = if age_days < 3 {
-            Severity::Critical
-        } else {
-            Severity::High
-        };
+    let min_secs = i64::from(policy.per_version_min_age_days).saturating_mul(86_400);
+    if meta.published_at.timestamp() <= 0 {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::ReleaseAgeQuarantineViolation,
-            severity,
+            severity: Severity::Critical,
             ecosystem: dep.ecosystem,
             package: dep.name.clone(),
             version: meta.version.clone(),
             file: dep.source_file.clone(),
             line: dep.line,
             message: format!(
-                "Version `{}` of `{}` ({}) is only {age_days} day(s) old; PkgGate requires >= {} days per-version quarantine",
+                "Version `{}` of `{}` ({}) has an invalid/epoch-0 publication timestamp ({}); PkgGate fails closed and requires a verified >= {} day release age",
                 meta.version,
                 dep.name,
                 dep.ecosystem.as_str(),
+                meta.published_at.to_rfc3339(),
                 policy.per_version_min_age_days
             ),
             remediation: format!(
-                "Pin an older version published at least {} days ago or obtain an IntentSeal/v1 waiver after manual diff audit",
+                "Obtain verified registry publication metadata at least {} days old or an IntentSeal/v1 waiver",
                 policy.per_version_min_age_days
             ),
         });
+    } else {
+        let age_secs = (now - meta.published_at).num_seconds();
+        if age_secs < min_secs {
+            let (severity, message) = if age_secs < 0 {
+                (
+                    Severity::Critical,
+                    format!(
+                        "Version `{}` of `{}` ({}) has a future/clock-skew publication timestamp ({}s ahead of clock); PkgGate requires >= {} days per-version quarantine",
+                        meta.version,
+                        dep.name,
+                        dep.ecosystem.as_str(),
+                        age_secs.saturating_neg(),
+                        policy.per_version_min_age_days
+                    ),
+                )
+            } else {
+                let age_days = age_secs / 86_400;
+                let sev = if age_days < 3 {
+                    Severity::Critical
+                } else {
+                    Severity::High
+                };
+                (
+                    sev,
+                    format!(
+                        "Version `{}` of `{}` ({}) is only {age_days} day(s) old; PkgGate requires >= {} days per-version quarantine",
+                        meta.version,
+                        dep.name,
+                        dep.ecosystem.as_str(),
+                        policy.per_version_min_age_days
+                    ),
+                )
+            };
+            findings.push(PkgGateFinding {
+                kind: PkgGateFindingKind::ReleaseAgeQuarantineViolation,
+                severity,
+                ecosystem: dep.ecosystem,
+                package: dep.name.clone(),
+                version: meta.version.clone(),
+                file: dep.source_file.clone(),
+                line: dep.line,
+                message,
+                remediation: format!(
+                    "Pin an older version published at least {} days ago or obtain an IntentSeal/v1 waiver after manual diff audit",
+                    policy.per_version_min_age_days
+                ),
+            });
+        }
     }
 
     // 2. Trusted Publisher OIDC provenance check.
@@ -1470,12 +1776,7 @@ pub fn audit_repo_packages(
     repo_root: &Path,
     options: &PkgGateOptions,
 ) -> Result<PkgGateReport, CleanroomError> {
-    if !repo_root.exists() {
-        return Err(CleanroomError::InvalidPath(format!(
-            "repository path does not exist: {}",
-            repo_root.display()
-        )));
-    }
+    ensure_repo_dir(repo_root)?;
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut visited_files: usize = 0;

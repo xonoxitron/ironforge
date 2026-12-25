@@ -422,6 +422,7 @@ pub fn verify_bundle_dsse(
     let pae = dsse_pae(&envelope.payload_type, &raw_payload);
 
     let mut verified_keyids = Vec::new();
+    let mut last_sig_err: Option<ProtocolError> = None;
     for entry in &envelope.signatures {
         let Some(pk_bytes) = resolver.resolve_verifying_key(&entry.keyid) else {
             continue;
@@ -435,22 +436,43 @@ pub fn verify_bundle_dsse(
             });
         }
 
-        let sig_vec = STANDARD.decode(&entry.sig).map_err(|_| {
-            ProtocolError::InvalidBase64("DSSE signature failed standard Base64 decode")
-        })?;
-        let sig_bytes: [u8; 64] = sig_vec
-            .try_into()
-            .map_err(|_| ProtocolError::InvalidBase64("DSSE signature must decode to 64 bytes"))?;
+        let sig_vec = match STANDARD.decode(&entry.sig) {
+            Ok(v) => v,
+            Err(_) => {
+                last_sig_err = Some(ProtocolError::InvalidBase64(
+                    "DSSE signature failed standard Base64 decode",
+                ));
+                continue;
+            }
+        };
+        let sig_bytes: [u8; 64] = match sig_vec.try_into() {
+            Ok(arr) => arr,
+            Err(_) => {
+                last_sig_err = Some(ProtocolError::InvalidBase64(
+                    "DSSE signature must decode to 64 bytes",
+                ));
+                continue;
+            }
+        };
         let sig = Signature::from_bytes(&sig_bytes);
-        let vk =
-            VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ProtocolError::InvalidPublicKey)?;
-        vk.verify_strict(&pae, &sig)
-            .map_err(|_| ProtocolError::SignatureVerificationFailed)?;
-        verified_keyids.push(entry.keyid.clone());
+        let vk = match VerifyingKey::from_bytes(&pk_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                last_sig_err = Some(ProtocolError::InvalidPublicKey);
+                continue;
+            }
+        };
+        if vk.verify_strict(&pae, &sig).is_err() {
+            last_sig_err = Some(ProtocolError::SignatureVerificationFailed);
+            continue;
+        }
+        if !verified_keyids.contains(&entry.keyid) {
+            verified_keyids.push(entry.keyid.clone());
+        }
     }
 
     if verified_keyids.is_empty() {
-        return Err(ProtocolError::NoTrustedSignature);
+        return Err(last_sig_err.unwrap_or(ProtocolError::NoTrustedSignature));
     }
 
     let statement: BuildTrustBundleStatement = serde_json::from_slice(&raw_payload)?;

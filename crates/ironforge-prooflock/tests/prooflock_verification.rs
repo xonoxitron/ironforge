@@ -392,6 +392,7 @@ fn spec_authority_accepts_frost_2_of_3_intentseal_and_rejects_misbound_seals() {
         expected_relying_party_origin: Some(RELYING_PARTY.to_string()),
         require_oob_verified: true,
         require_tier0_quorum: true,
+        ..SpecAuthorityPolicy::default()
     };
 
     let submission = SpecAuthoritySubmission::IntentSealQuorum {

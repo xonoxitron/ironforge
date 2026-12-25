@@ -222,8 +222,21 @@ fn run_init(args: &SealInitArgs, json_mode: bool) -> Result<i32> {
         None => None,
     };
 
+    let mut seen_dids = std::collections::BTreeSet::new();
+    for did in &args.signer_dids {
+        if did.trim().is_empty() {
+            bail!("--signer-did must not be empty");
+        }
+        if !seen_dids.insert(did.as_str()) {
+            bail!("duplicate --signer-did `{did}`");
+        }
+    }
+
     let (keyset, threshold_m, participants_n, signers) = match scheme_norm.as_str() {
         "ed25519" | "ed25519_single" | "single" => {
+            if args.signer_dids.len() > 1 {
+                bail!("ED25519_SINGLE accepts at most one --signer-did");
+            }
             let mut secret = [0u8; 32];
             if let Some(seed) = seed_opt {
                 secret = seed;

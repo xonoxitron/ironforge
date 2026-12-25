@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use intentseal_verify::{
     verify_intent_seal_with_origin, ActionTier, ActionType, IntentSealV1, KeyResolver,
     VerifiedSeal, VerifyOptions,
@@ -20,9 +20,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::error::{
-    normalize_rel_path, normalize_rel_str, read_bytes_checked, read_to_string_checked,
-    resolve_contained_in_repo_optional, should_skip_dir, CleanroomError, Severity,
-    MAX_CLEANROOM_WALK_FILES,
+    ensure_repo_dir, normalize_rel_path, normalize_rel_str, read_bytes_checked,
+    read_to_string_checked, resolve_contained_in_repo_optional, should_skip_dir, CleanroomError,
+    Severity, MAX_CLEANROOM_WALK_FILES,
 };
 use crate::tr39::{scan_repo_rules, Tr39Finding};
 
@@ -33,6 +33,8 @@ pub const CONTEXT_LOCK_FILENAME: &str = "context.lock";
 pub const EXTENDED_BUILD_CONTROL_GLOBS: &[&str] = &[
     "Makefile",
     "**/Makefile",
+    "GNUmakefile",
+    "**/GNUmakefile",
     "Cargo.toml",
     "**/Cargo.toml",
     "package.json",
@@ -42,6 +44,8 @@ pub const EXTENDED_BUILD_CONTROL_GLOBS: &[&str] = &[
     ".github/workflows/**",
     "Dockerfile*",
     "**/Dockerfile*",
+    "*.dockerfile",
+    "**/*.dockerfile",
     "build.rs",
     "**/build.rs",
     ".gitattributes",
@@ -208,14 +212,18 @@ pub enum BuildMutationVerdict {
     },
 }
 
-/// Compiles build-control glob patterns into a [`GlobSet`].
+/// Compiles build-control glob patterns into a case-insensitive [`GlobSet`] so case-variant
+/// filenames (`makefile`, `DOCKERFILE`, `.GITHUB/WORKFLOWS/ci.yml`) cannot bypass the lock.
 pub fn compile_glob_set(patterns: &[String]) -> Result<GlobSet, CleanroomError> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat).map_err(|source| CleanroomError::Glob {
-            pattern: pat.clone(),
-            source,
-        })?;
+        let glob = GlobBuilder::new(pat)
+            .case_insensitive(true)
+            .build()
+            .map_err(|source| CleanroomError::Glob {
+                pattern: pat.clone(),
+                source,
+            })?;
         builder.add(glob);
     }
     builder.build().map_err(|source| CleanroomError::Glob {
@@ -271,6 +279,7 @@ pub fn verify_mcp_server_manifest(
 /// Discovers in-repo MCP manifest files (`mcp.json`, `.mcp.json`, `.cursor/mcp.json`,
 /// `.vscode/mcp.json`) and converts them into pinned [`McpServerPin`] records.
 pub fn discover_repo_mcp_pins(repo_root: &Path) -> Result<Vec<McpServerPin>, CleanroomError> {
+    ensure_repo_dir(repo_root)?;
     let candidates = [
         "mcp.json",
         ".mcp.json",
@@ -289,16 +298,26 @@ pub fn discover_repo_mcp_pins(repo_root: &Path) -> Result<Vec<McpServerPin>, Cle
             source,
         })?;
 
-        if let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) {
+        let servers_obj = parsed
+            .get("mcpServers")
+            .or_else(|| parsed.get("servers"))
+            .and_then(Value::as_object);
+
+        if let Some(servers_obj) = servers_obj {
             for (name, cfg) in servers_obj {
-                let logical_name = if name.starts_with("mcp://") {
-                    name.clone()
-                } else {
-                    format!("mcp://{name}")
-                };
+                let raw_name = name.trim();
+                let bare_name = raw_name.strip_prefix("mcp://").unwrap_or(raw_name).trim();
+                if bare_name.is_empty() {
+                    return Err(CleanroomError::LockVerificationFailed(format!(
+                        "MCP server entry in `{rel}` has an empty server name"
+                    )));
+                }
+                let logical_name = format!("mcp://{bare_name}");
                 let transport = cfg
                     .get("transport")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         if cfg.get("url").is_some() {
@@ -310,24 +329,34 @@ pub fn discover_repo_mcp_pins(repo_root: &Path) -> Result<Vec<McpServerPin>, Cle
                 let spiffe_id = cfg
                     .get("spiffe_id")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("spiffe://local/mcp/{name}"));
+                    .unwrap_or_else(|| format!("spiffe://local/mcp/{bare_name}"));
                 let allowed_data_taint = cfg
                     .get("allowed_data_taint")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("I_UNTRUSTED")
                     .to_string();
                 let root = compute_mcp_tools_list_root(cfg)?;
-                pins_by_name.insert(
-                    logical_name.clone(),
-                    McpServerPin {
-                        name: logical_name,
-                        transport,
-                        spiffe_id,
-                        tools_list_merkle_root: root,
-                        allowed_data_taint,
-                    },
-                );
+                let pin = McpServerPin {
+                    name: logical_name.clone(),
+                    transport,
+                    spiffe_id,
+                    tools_list_merkle_root: root,
+                    allowed_data_taint,
+                };
+                if let Some(existing) = pins_by_name.get(&logical_name) {
+                    if existing != &pin {
+                        return Err(CleanroomError::LockVerificationFailed(format!(
+                            "conflicting duplicate MCP server URI `{logical_name}` in `{rel}`"
+                        )));
+                    }
+                } else {
+                    pins_by_name.insert(logical_name, pin);
+                }
             }
         }
     }
@@ -341,12 +370,7 @@ pub fn compute_build_control_tree(
     repo_root: &Path,
     globs: &[String],
 ) -> Result<(String, BTreeMap<String, String>), CleanroomError> {
-    if !repo_root.exists() {
-        return Err(CleanroomError::InvalidPath(format!(
-            "repository path does not exist: {}",
-            repo_root.display()
-        )));
-    }
+    ensure_repo_dir(repo_root)?;
     let glob_set = compile_glob_set(globs)?;
     let mut matched: BTreeMap<String, String> = BTreeMap::new();
     let mut visited_files: usize = 0;
@@ -484,18 +508,27 @@ pub fn generate_context_lock(
         .into_iter()
         .map(|p| (p.name.clone(), p))
         .collect();
+    let mut explicit_seen: BTreeMap<String, McpServerPin> = BTreeMap::new();
     for explicit in &options.mcp_manifests {
         let root = compute_mcp_tools_list_root(&explicit.tools_list)?;
-        mcp_map.insert(
-            explicit.name.clone(),
-            McpServerPin {
-                name: explicit.name.clone(),
-                transport: explicit.transport.clone(),
-                spiffe_id: explicit.spiffe_id.clone(),
-                tools_list_merkle_root: root,
-                allowed_data_taint: explicit.allowed_data_taint.clone(),
-            },
-        );
+        let pin = McpServerPin {
+            name: explicit.name.clone(),
+            transport: explicit.transport.clone(),
+            spiffe_id: explicit.spiffe_id.clone(),
+            tools_list_merkle_root: root,
+            allowed_data_taint: explicit.allowed_data_taint.clone(),
+        };
+        if let Some(prev) = explicit_seen.get(&pin.name) {
+            if prev != &pin {
+                return Err(CleanroomError::LockVerificationFailed(format!(
+                    "conflicting duplicate explicit MCP manifest for `{}`",
+                    pin.name
+                )));
+            }
+        } else {
+            explicit_seen.insert(pin.name.clone(), pin.clone());
+        }
+        mcp_map.insert(pin.name.clone(), pin);
     }
     let mcp_servers: Vec<McpServerPin> = mcp_map.into_values().collect();
 
@@ -829,14 +862,13 @@ pub fn verify_context_lock(
     })
 }
 
-/// Unquotes a Git C-quoted path (`"..."`) supporting standard escapes (`\\`, `\"`, `\t`, `\n`,
-/// `\r`, and 3-digit octal UTF-8 byte sequences `\NNN`).
+/// Unquotes a Git C-quoted path (`"..."`) supporting standard escapes (`\\`, `\"`, `\a`, `\b`,
+/// `\f`, `\t`, `\n`, `\r`, `\v`, and valid 3-digit byte octal UTF-8 sequences `\000`..`\377`).
 fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
+    };
     let bytes = inner.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -851,6 +883,18 @@ fn unquote_git_path(raw: &str) -> String {
                     out.push(b'"');
                     i += 2;
                 }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0C);
+                    i += 2;
+                }
                 b't' => {
                     out.push(b'\t');
                     i += 2;
@@ -863,7 +907,11 @@ fn unquote_git_path(raw: &str) -> String {
                     out.push(b'\r');
                     i += 2;
                 }
-                b'0'..=b'7' if i + 3 < bytes.len() => {
+                b'v' => {
+                    out.push(0x0B);
+                    i += 2;
+                }
+                b'0'..=b'3' if i + 3 < bytes.len() => {
                     let o0 = bytes[i + 1];
                     let o1 = bytes[i + 2];
                     let o2 = bytes[i + 3];
@@ -891,7 +939,8 @@ fn unquote_git_path(raw: &str) -> String {
 
 /// Parses a single path field from a unified diff header (`+++`, `---`, `rename from/to`,
 /// `copy from/to`, or `diff --git`), stripping POSIX tab timestamps, unquoting Git C-quoted
-/// paths, stripping `a/` or `b/` diff prefixes, and collapsing internal `..` segments.
+/// paths, normalizing Windows `\` separators, stripping `a/` or `b/` diff prefixes, and
+/// collapsing internal `..` segments.
 fn parse_diff_header_path(raw: &str, strip_ab_prefix: Option<&str>) -> Option<String> {
     let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
     if without_ts.is_empty() {
@@ -901,9 +950,10 @@ fn parse_diff_header_path(raw: &str, strip_ab_prefix: Option<&str>) -> Option<St
     if unquoted == "/dev/null" {
         return None;
     }
+    let slash_norm = unquoted.replace('\\', "/");
     let stripped = match strip_ab_prefix {
-        Some(pfx) => unquoted.strip_prefix(pfx).unwrap_or(&unquoted),
-        None => &unquoted,
+        Some(pfx) => slash_norm.strip_prefix(pfx).unwrap_or(&slash_norm),
+        None => &slash_norm,
     };
     let norm = normalize_rel_str(stripped);
     if norm.is_empty() {
@@ -913,50 +963,80 @@ fn parse_diff_header_path(raw: &str, strip_ab_prefix: Option<&str>) -> Option<St
     }
 }
 
-/// Parses the two path tokens from a `diff --git <a_path> <b_path>` header line, handling both
-/// unquoted and `"..."`-quoted paths.
+/// Parses the two path tokens from a `diff --git <a_path> <b_path>` header line, handling
+/// `"..."`-quoted paths, unquoted paths with spaces, mixed quoted/unquoted pairs, and Windows
+/// backslash path separators.
 fn parse_diff_git_line(rest: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && tokens.len() < 2 {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens.push(&rest[start..i]);
-        } else {
-            let start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            tokens.push(&rest[start..i]);
-        }
+    let rest = rest.trim_end_matches('\r').trim();
+    if rest.is_empty() {
+        return Vec::new();
     }
 
+    let (a_tok, b_tok): (Option<&str>, Option<&str>) = if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if bytes[i] == b'"' {
+                i += 1;
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let first = rest.get(..i);
+        let second = rest.get(i..).map(str::trim_start).filter(|s| !s.is_empty());
+        (first, second)
+    } else if let Some(split_pos) = rest.find(" \"").or_else(|| rest.find("\t\"")) {
+        let first = rest.get(..split_pos).map(str::trim_end);
+        let second = rest
+            .get(split_pos + 1..)
+            .map(str::trim_start)
+            .filter(|s| !s.is_empty());
+        (first, second)
+    } else {
+        // Both paths are unquoted. First check the common identical-path form `a/<P> b/<P>`
+        // (or `a\<P> b\<P>`), which handles arbitrary spaces (even `" b/"` inside a filename).
+        let identical_split = if (rest.starts_with("a/") || rest.starts_with("a\\"))
+            && rest.len() >= 5
+            && (rest.len() - 1) % 2 == 0
+        {
+            let mid = (rest.len() - 1) / 2;
+            if rest.as_bytes().get(mid) == Some(&b' ')
+                && matches!(rest.get(mid + 1..mid + 3), Some("b/" | "b\\"))
+                && rest.get(2..mid) == rest.get(mid + 3..)
+            {
+                Some((rest.get(..mid), rest.get(mid + 1..)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pair) = identical_split {
+            pair
+        } else if let Some(rel_pos) = rest
+            .get(2..)
+            .and_then(|tail| tail.find(" b/").or_else(|| tail.find(" b\\")))
+        {
+            let pos = rel_pos + 2;
+            (rest.get(..pos), rest.get(pos + 1..))
+        } else {
+            let mut it = rest.split_whitespace();
+            (it.next(), it.next())
+        }
+    };
+
     let mut out = Vec::new();
-    if let Some(a_tok) = tokens.first() {
-        if let Some(p) = parse_diff_header_path(a_tok, Some("a/")) {
+    if let Some(tok) = a_tok {
+        if let Some(p) = parse_diff_header_path(tok, Some("a/")) {
             out.push(p);
         }
     }
-    if let Some(b_tok) = tokens.get(1) {
-        if let Some(p) = parse_diff_header_path(b_tok, Some("b/")) {
+    if let Some(tok) = b_tok {
+        if let Some(p) = parse_diff_header_path(tok, Some("b/")) {
             out.push(p);
         }
     }
@@ -1020,15 +1100,30 @@ pub fn verify_build_file_mutations(
     expected_origin: Option<&str>,
 ) -> Result<BuildMutationVerdict, CleanroomError> {
     let glob_set = compile_glob_set(build_control_globs)?;
-    let normalized_paths: Vec<String> =
-        changed_paths.iter().map(|p| normalize_rel_str(p)).collect();
-
-    for norm in &normalized_paths {
+    let mut normalized_paths = Vec::with_capacity(changed_paths.len());
+    for raw in changed_paths {
+        if raw.contains('\0') {
+            return Err(CleanroomError::InvalidPath(
+                "diff contains forbidden NUL byte in path".to_string(),
+            ));
+        }
+        let norm = normalize_rel_str(raw);
+        if norm.starts_with('/') {
+            return Err(CleanroomError::InvalidPath(format!(
+                "diff contains forbidden absolute path `{norm}`"
+            )));
+        }
+        if norm.contains(':') {
+            return Err(CleanroomError::InvalidPath(format!(
+                "diff contains forbidden drive/colon path `{norm}`"
+            )));
+        }
         if norm == ".." || norm.starts_with("../") {
             return Err(CleanroomError::InvalidPath(format!(
                 "diff contains root-escaping path traversal `{norm}`"
             )));
         }
+        normalized_paths.push(norm);
     }
 
     let mut changed_build_files: Vec<String> = normalized_paths

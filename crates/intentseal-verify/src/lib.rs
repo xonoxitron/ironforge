@@ -35,6 +35,7 @@ use alloc::string::String;
 pub use crate::error::IntentSealError;
 pub use crate::jcs::{
     canonicalize_jcs, canonicalize_jcs_value, canonicalize_jcs_without_keys, JcsError,
+    MAX_JCS_DEPTH,
 };
 #[cfg(feature = "signing")]
 pub use crate::signing::{
@@ -709,5 +710,467 @@ mod tests {
         let verified = verify_intent_seal(&seal, &golden_resolver(), &VerifyOptions::default())
             .expect("TIER_1_STANDARD verifies cleanly");
         assert_eq!(verified.action_tier, ActionTier::Tier1Standard);
+    }
+
+    #[test]
+    fn jcs_rejects_non_finite_f32_and_f64_instead_of_null() {
+        #[derive(serde::Serialize)]
+        struct WithF64 {
+            x: f64,
+        }
+        #[derive(serde::Serialize)]
+        struct WithF32 {
+            x: f32,
+        }
+        #[derive(serde::Serialize)]
+        struct NestedWithExcluded {
+            sig: &'static str,
+            nested: Vec<f64>,
+        }
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(canonicalize_jcs(&bad), Err(JcsError::NonFiniteNumber));
+            assert_eq!(
+                canonicalize_jcs(&WithF64 { x: bad }),
+                Err(JcsError::NonFiniteNumber)
+            );
+            assert_eq!(
+                canonicalize_jcs_without_keys(
+                    &NestedWithExcluded {
+                        sig: "drop",
+                        nested: vec![1.0, bad],
+                    },
+                    &["sig"]
+                ),
+                Err(JcsError::NonFiniteNumber)
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(canonicalize_jcs(&bad), Err(JcsError::NonFiniteNumber));
+            assert_eq!(
+                canonicalize_jcs(&WithF32 { x: bad }),
+                Err(JcsError::NonFiniteNumber)
+            );
+        }
+    }
+
+    #[test]
+    fn jcs_normalizes_negative_zero_es6_numbers_and_all_control_chars() {
+        #[derive(serde::Serialize)]
+        struct Numbers {
+            neg_zero_f64: f64,
+            neg_zero_f32: f32,
+            pos_zero: f64,
+            e20: f64,
+            e21: f64,
+            em6: f64,
+            em7: f64,
+            i_min: i64,
+            i_max: i64,
+            u_max: u64,
+        }
+        let n = Numbers {
+            neg_zero_f64: -0.0_f64,
+            neg_zero_f32: -0.0_f32,
+            pos_zero: 0.0_f64,
+            e20: 1e20_f64,
+            e21: 1e21_f64,
+            em6: 1e-6_f64,
+            em7: 1e-7_f64,
+            i_min: i64::MIN,
+            i_max: i64::MAX,
+            u_max: u64::MAX,
+        };
+        let out = canonicalize_jcs(&n).expect("valid numbers");
+        assert!(out.contains("\"neg_zero_f64\":0"));
+        assert!(out.contains("\"neg_zero_f32\":0"));
+        assert!(out.contains("\"pos_zero\":0"));
+        assert!(out.contains("\"e20\":100000000000000000000"));
+        assert!(out.contains("\"e21\":1e+21"));
+        assert!(out.contains("\"em6\":0.000001"));
+        assert!(out.contains("\"em7\":1e-7"));
+        assert!(out.contains("\"i_min\":-9223372036854775808"));
+        assert!(out.contains("\"i_max\":9223372036854775807"));
+        assert!(out.contains("\"u_max\":18446744073709551615"));
+
+        // Out-of-range i128/u128 rejected cleanly as UnsupportedNumber.
+        assert_eq!(
+            canonicalize_jcs(&i128::MAX),
+            Err(JcsError::UnsupportedNumber)
+        );
+        assert_eq!(
+            canonicalize_jcs(&u128::MAX),
+            Err(JcsError::UnsupportedNumber)
+        );
+
+        // Every ASCII control char 0x00..=0x1F must be escaped; `/` and U+007F stay unescaped.
+        let mut all_ctrl = String::new();
+        for code in 0u32..=0x1F {
+            all_ctrl.push(char::from_u32(code).expect("valid ctrl char"));
+        }
+        all_ctrl.push_str("/\"\\\u{007F}");
+        let escaped = canonicalize_jcs(&all_ctrl).expect("ctrl string");
+        assert_eq!(
+            escaped,
+            "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f/\\\"\\\\\u{007F}\""
+        );
+    }
+
+    #[test]
+    fn jcs_utf16_code_unit_ordering_rfc8785_section_3_2_3() {
+        // RFC 8785 §3.2.3 exact boundary:
+        // UTF-16 order: U+007F (0x007F) < U+D7FF (0xD7FF) < U+10000 (0xD800 0xDC00)
+        //               < U+1F600 (0xD83D 0xDE00) < U+10FFFF (0xDBFF 0xDFFF)
+        //               < U+E000 (0xE000) < U+FFFF (0xFFFF)
+        let mut map = alloc::collections::BTreeMap::new();
+        map.insert("\u{FFFF}", 7);
+        map.insert("\u{E000}", 6);
+        map.insert("\u{10FFFF}", 5);
+        map.insert("\u{1F600}", 4);
+        map.insert("\u{10000}", 3);
+        map.insert("\u{D7FF}", 2);
+        map.insert("\u{007F}", 1);
+        let jcs = canonicalize_jcs(&map).expect("UTF-16 JCS");
+        assert_eq!(
+            jcs,
+            "{\"\u{007F}\":1,\"\u{D7FF}\":2,\"\u{10000}\":3,\"\u{1F600}\":4,\"\u{10FFFF}\":5,\"\u{E000}\":6,\"\u{FFFF}\":7}"
+        );
+    }
+
+    #[test]
+    fn jcs_enforces_exact_max_nesting_depth_cap_and_root_object_check() {
+        fn build_nested_arrays(depth: usize) -> serde_json::Value {
+            let mut v = serde_json::Value::Number(1.into());
+            for _ in 0..depth {
+                v = serde_json::Value::Array(vec![v]);
+            }
+            v
+        }
+        fn build_nested_objects(depth: usize) -> serde_json::Value {
+            let mut v = serde_json::Value::Bool(true);
+            for _ in 0..depth {
+                let mut m = serde_json::Map::new();
+                m.insert(String::from("k"), v);
+                v = serde_json::Value::Object(m);
+            }
+            v
+        }
+
+        // Exact boundary: depth == MAX_JCS_DEPTH (128) succeeds; depth == 129 rejected cleanly!
+        let ok_arr = build_nested_arrays(MAX_JCS_DEPTH);
+        assert!(canonicalize_jcs_value(&ok_arr).is_ok());
+        assert!(canonicalize_jcs(&ok_arr).is_ok());
+
+        let too_deep_arr = build_nested_arrays(MAX_JCS_DEPTH + 1);
+        assert_eq!(
+            canonicalize_jcs_value(&too_deep_arr),
+            Err(JcsError::NestingDepthExceeded {
+                max_depth: MAX_JCS_DEPTH
+            })
+        );
+        assert_eq!(
+            canonicalize_jcs(&too_deep_arr),
+            Err(JcsError::NestingDepthExceeded {
+                max_depth: MAX_JCS_DEPTH
+            })
+        );
+
+        let ok_obj = build_nested_objects(MAX_JCS_DEPTH);
+        assert!(canonicalize_jcs_value(&ok_obj).is_ok());
+        let too_deep_obj = build_nested_objects(MAX_JCS_DEPTH + 1);
+        assert_eq!(
+            canonicalize_jcs_value(&too_deep_obj),
+            Err(JcsError::NestingDepthExceeded {
+                max_depth: MAX_JCS_DEPTH
+            })
+        );
+
+        // Non-object root rejected by canonicalize_jcs_without_keys.
+        assert_eq!(
+            canonicalize_jcs_without_keys(&vec![1, 2, 3], &["sig"]),
+            Err(JcsError::ExpectedObject)
+        );
+    }
+
+    #[test]
+    fn quorum_bounds_duplicate_resolved_pubkeys_and_clock_overflow_edge_cases() {
+        let resolver = golden_resolver();
+        let opts = VerifyOptions::default();
+
+        // threshold_m == 0 rejected
+        let mut zero_m = golden_seal_1b();
+        zero_m.quorum.threshold_m = 0;
+        assert!(matches!(
+            verify_intent_seal(&zero_m, &resolver, &opts),
+            Err(IntentSealError::InvalidQuorumBounds { threshold_m: 0, .. })
+        ));
+
+        // threshold_m > participants_n rejected
+        let mut m_gt_n = golden_seal_1c();
+        m_gt_n.quorum.threshold_m = 4;
+        m_gt_n.quorum.participants_n = 3;
+        assert!(matches!(
+            verify_intent_seal(&m_gt_n, &resolver, &opts),
+            Err(IntentSealError::InvalidQuorumBounds {
+                threshold_m: 4,
+                participants_n: 3,
+                ..
+            })
+        ));
+
+        // Empty signer DID rejected
+        let mut empty_did = golden_seal_1b();
+        empty_did.quorum.signers = vec![String::new()];
+        assert_eq!(
+            verify_intent_seal(&empty_did, &resolver, &opts),
+            Err(IntentSealError::EmptySigner)
+        );
+
+        // iat > exp rejected
+        let mut reversed_window = golden_seal_1b();
+        reversed_window.iat = 2_000_000_000;
+        reversed_window.exp = 1_999_999_999;
+        assert!(matches!(
+            verify_intent_seal(&reversed_window, &resolver, &opts),
+            Err(IntentSealError::InvalidValidityWindow { .. })
+        ));
+
+        // ED25519_THRESHOLD_MULTISIG MUST reject two DISTINCT DIDs resolving to the SAME pubkey!
+        let alice = SigningKey::from_bytes(&[0x11; 32]);
+        let mut alias_resolver = StaticKeyResolver::new();
+        alias_resolver.insert_signer_key(ALICE_DID, alice.verifying_key().to_bytes());
+        alias_resolver.insert_signer_key(
+            "did:caplock:acme:eng-alice-alias",
+            alice.verifying_key().to_bytes(),
+        );
+        let mut dup_pk_seal = golden_seal_1c();
+        dup_pk_seal.quorum.signers = vec![
+            ALICE_DID.to_string(),
+            "did:caplock:acme:eng-alice-alias".to_string(),
+        ];
+        let payload = signing_payload(&dup_pk_seal).expect("payload");
+        let sig_a = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            alice.sign(&payload).to_bytes(),
+        );
+        dup_pk_seal.sig = alloc::format!("ed25519-multisig:base64url:{sig_a},base64url:{sig_a}");
+        assert_eq!(
+            verify_intent_seal(&dup_pk_seal, &alias_resolver, &opts),
+            Err(IntentSealError::DuplicateSignerKey(
+                "did:caplock:acme:eng-alice-alias".to_string()
+            ))
+        );
+
+        // u64::MAX clock & skew arithmetic never overflows or panics!
+        let mut max_clock_seal = golden_seal_1b();
+        max_clock_seal.iat = u64::MAX - 1;
+        max_clock_seal.exp = u64::MAX;
+        let max_payload = signing_payload(&max_clock_seal).expect("payload");
+        max_clock_seal.sig = alloc::format!(
+            "ed25519:base64url:{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                alice.sign(&max_payload).to_bytes()
+            )
+        );
+        verify_intent_seal(
+            &max_clock_seal,
+            &resolver,
+            &VerifyOptions {
+                now_unix_sec: Some(u64::MAX),
+                max_clock_skew_sec: u64::MAX,
+                expected_relying_party_origin: None,
+            },
+        )
+        .expect("u64::MAX timestamp and skew verify without overflow");
+
+        // iat = 0 with huge skew never underflows!
+        let mut zero_iat_seal = golden_seal_1b();
+        zero_iat_seal.iat = 0;
+        zero_iat_seal.exp = 1;
+        let zero_payload = signing_payload(&zero_iat_seal).expect("payload");
+        zero_iat_seal.sig = alloc::format!(
+            "ed25519:base64url:{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                alice.sign(&zero_payload).to_bytes()
+            )
+        );
+        verify_intent_seal(
+            &zero_iat_seal,
+            &resolver,
+            &VerifyOptions {
+                now_unix_sec: Some(0),
+                max_clock_skew_sec: u64::MAX,
+                expected_relying_party_origin: None,
+            },
+        )
+        .expect("iat=0 with u64::MAX skew verifies without underflow");
+    }
+
+    #[test]
+    fn rejects_malleable_ed25519_sig_small_order_keys_and_non_canonical_b64() {
+        // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493 (little-endian).
+        const ED25519_L_LE: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+
+        let alice = SigningKey::from_bytes(&[0x11; 32]);
+        let mut malleable_seal = golden_seal_1b();
+        let payload = signing_payload(&malleable_seal).expect("payload");
+        let mut sig_bytes = alice.sign(&payload).to_bytes();
+
+        // Add L to S (bytes 32..64, little-endian) to construct a malleable (R, S + L) signature.
+        let mut carry: u16 = 0;
+        for i in 0..32 {
+            let sum = u16::from(sig_bytes[32 + i]) + u16::from(ED25519_L_LE[i]) + carry;
+            sig_bytes[32 + i] = (sum & 0xFF) as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0, "S + L must fit in 256 bits since S < L < 2^253");
+
+        malleable_seal.sig = alloc::format!(
+            "ed25519:base64url:{}",
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, sig_bytes)
+        );
+        assert_eq!(
+            verify_intent_seal(
+                &malleable_seal,
+                &golden_resolver(),
+                &VerifyOptions::default()
+            ),
+            Err(IntentSealError::SignatureVerificationFailed)
+        );
+
+        // Reject all low-order Ed25519 torsion points (orders 1, 2, 4, 8).
+        let small_order_pks: [[u8; 32]; 4] = [
+            // Order 1: (0, 1)
+            [
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+            // Order 2: (0, -1)
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // Order 4: (sqrt(-1), 0)
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+            // Order 8 torsion point
+            [
+                0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+                0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+                0x92, 0xac, 0x03, 0x7a,
+            ],
+        ];
+        for pk in small_order_pks {
+            let mut r = StaticKeyResolver::new();
+            r.insert_signer_key(ALICE_DID, pk);
+            let res = verify_intent_seal(&golden_seal_1b(), &r, &VerifyOptions::default());
+            assert!(
+                matches!(
+                    res,
+                    Err(IntentSealError::SignatureVerificationFailed
+                        | IntentSealError::InvalidPublicKey)
+                ),
+                "small-order pubkey must be rejected: got {res:?}"
+            );
+        }
+
+        // Non-canonical base64url trailing bits on 64-byte signature (86th char has 4 low bits).
+        let mut non_canon_sig = golden_seal_1b();
+        let mut chars: Vec<char> = non_canon_sig.sig.chars().collect();
+        // Flip lowest bit of 86th base64url char ('w' -> 'x' sets non-zero trailing bit).
+        *chars.last_mut().expect("non-empty") = 'x';
+        non_canon_sig.sig = chars.into_iter().collect();
+        assert!(matches!(
+            verify_intent_seal(
+                &non_canon_sig,
+                &golden_resolver(),
+                &VerifyOptions::default()
+            ),
+            Err(IntentSealError::InvalidSignatureFormat(_))
+        ));
+
+        // Unknown signer key & unknown FROST group key rejected cleanly.
+        let empty_resolver = StaticKeyResolver::new();
+        assert_eq!(
+            verify_intent_seal(
+                &golden_seal_1b(),
+                &empty_resolver,
+                &VerifyOptions::default()
+            ),
+            Err(IntentSealError::UnknownSignerKey(ALICE_DID.to_string()))
+        );
+        assert_eq!(
+            verify_intent_seal(
+                &golden_seal_1a(),
+                &empty_resolver,
+                &VerifyOptions::default()
+            ),
+            Err(IntentSealError::UnknownFrostGroupKey)
+        );
+    }
+
+    #[cfg(feature = "signing")]
+    #[test]
+    fn signing_helpers_reject_scheme_mismatch_and_invalid_bounds() {
+        let alice = SigningKey::from_bytes(&[0x11; 32]);
+        let mut seal_frost = golden_seal_1a();
+        assert!(matches!(
+            sign_ed25519_single(&mut seal_frost, &alice),
+            Err(IntentSealError::SigningFailed(_))
+        ));
+        assert!(matches!(
+            sign_ed25519_multisig(&mut seal_frost, &[&alice, &alice]),
+            Err(IntentSealError::SigningFailed(_))
+        ));
+
+        let mut seal_ms = golden_seal_1c();
+        assert!(matches!(
+            sign_ed25519_multisig(&mut seal_ms, &[&alice]),
+            Err(IntentSealError::SignatureCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+
+        let mut rng = ChaCha20Rng::from_seed([0x88; 32]);
+        assert!(matches!(
+            frost_generate_dealer_keys(3, 1, &mut rng),
+            Err(IntentSealError::SigningFailed(_))
+        ));
+        let frost_keys = frost_generate_dealer_keys(3, 2, &mut rng).expect("keygen");
+        let one_pkg: Vec<_> = frost_keys.key_packages.values().take(1).collect();
+        assert!(matches!(
+            sign_frost_ed25519(
+                &mut seal_frost,
+                &one_pkg,
+                &frost_keys.public_key_package,
+                &mut rng
+            ),
+            Err(IntentSealError::InvalidQuorumBounds {
+                threshold_m: 2,
+                signer_count: 1,
+                ..
+            })
+        ));
+        let mut seal_single = golden_seal_1b();
+        let two_pkgs: Vec<_> = frost_keys.key_packages.values().take(2).collect();
+        assert!(matches!(
+            sign_frost_ed25519(
+                &mut seal_single,
+                &two_pkgs,
+                &frost_keys.public_key_package,
+                &mut rng
+            ),
+            Err(IntentSealError::SigningFailed(_))
+        ));
     }
 }

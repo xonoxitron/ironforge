@@ -427,6 +427,10 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
         return None;
     }
     let file = File::open(path).ok()?;
+    // Re-verify opened fd is a regular file (defends against FIFO/device swap).
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
     let limit = max_bytes.saturating_add(1);
     file.take(limit).read_to_end(&mut bytes).ok()?;
@@ -458,6 +462,7 @@ pub fn extract_from_memory(
 fn is_test_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     lower.starts_with("tests/")
+        || lower.starts_with("__tests__/")
         || lower.contains("/tests/")
         || lower.contains("/__tests__/")
         || lower.ends_with("_test.go")
@@ -584,48 +589,79 @@ impl ExtractorState {
     // -------------------------------------------------------------------------
     fn scan_python(&mut self, rel: &str, content: &str) {
         let lines: Vec<&str> = content.lines().collect();
+        let mut sanitizer = LineSanitizer::new(SourceLanguage::Python);
         let mut i = 0;
 
         while i < lines.len() {
-            let line = lines[i];
-            let trimmed = line.trim();
+            let (code_no_comments, code_no_strings) = sanitizer.sanitize_line(lines[i]);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
 
-            // Django `path("route/", view_fn)` / `re_path(...)`
-            if let Some(re) = re_django_path() {
-                if let Some(caps) = re.captures(trimmed) {
-                    let raw_path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
-                    let view = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    let route = format!("ANY /{}", raw_path.trim_start_matches('/'));
-                    let entry_id = make_entry_id(rel, &route);
-                    let entry = SbmEntry {
-                        id: entry_id,
-                        trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                        route,
-                        file: rel.to_string(),
-                    };
-                    self.pending_routes.push(PendingRoute {
-                        entry,
-                        handler_name: Some(view.rsplit('.').next().unwrap_or(view).to_string()),
-                        handler_node_id: None,
-                        barrier_names: Vec::new(),
-                        file: rel.to_string(),
-                    });
+            if trimmed_no_str.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            // Django `path("route/", view_fn)` / `re_path(...)` (must appear in real code, not strings/comments)
+            if trimmed_no_str.contains("path(") {
+                if let Some(re) = re_django_path() {
+                    if let Some(caps) = re.captures(trimmed_code) {
+                        let raw_path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
+                        let view = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let route = format!("ANY /{}", raw_path.trim_start_matches('/'));
+                        let entry_id = make_entry_id(rel, &route);
+                        let entry = SbmEntry {
+                            id: entry_id,
+                            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                            route,
+                            file: rel.to_string(),
+                        };
+                        self.pending_routes.push(PendingRoute {
+                            entry,
+                            handler_name: Some(view.rsplit('.').next().unwrap_or(view).to_string()),
+                            handler_node_id: None,
+                            barrier_names: Vec::new(),
+                            file: rel.to_string(),
+                        });
+                    }
                 }
             }
 
-            // Collect contiguous decorators before `def` / `async def`
-            if trimmed.starts_with('@') {
+            // Collect contiguous (including multi-line balanced-paren) decorators before `def` / `async def`
+            if trimmed_code.starts_with('@') {
                 let dec_start = i;
+                let mut dec_sanitizer = LineSanitizer::new(SourceLanguage::Python);
                 let mut decorators = Vec::new();
-                while i < lines.len() && lines[i].trim().starts_with('@') {
-                    decorators.push(lines[i].trim().to_string());
-                    i += 1;
+                let mut j = i;
+                while j < lines.len() {
+                    let (nc, ns) = dec_sanitizer.sanitize_line(lines[j]);
+                    let tc = nc.trim();
+                    if tc.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    if !tc.starts_with('@') {
+                        break;
+                    }
+                    let mut full_dec = tc.to_string();
+                    let mut paren_depth = paren_delta(&ns);
+                    j += 1;
+                    while paren_depth > 0 && j < lines.len() {
+                        let (nc2, ns2) = dec_sanitizer.sanitize_line(lines[j]);
+                        paren_depth += paren_delta(&ns2);
+                        let tc2 = nc2.trim();
+                        if !tc2.is_empty() {
+                            full_dec.push(' ');
+                            full_dec.push_str(tc2);
+                        }
+                        j += 1;
+                    }
+                    decorators.push(full_dec);
                 }
-                while i < lines.len() && lines[i].trim().is_empty() {
-                    i += 1;
-                }
-                if i < lines.len() {
-                    if let Some((fn_name, fn_line, body, next_idx)) = extract_python_def(&lines, i)
+
+                if j < lines.len() {
+                    if let Some((fn_name, fn_line, body, sig_header, next_idx)) =
+                        extract_python_def(&lines, j)
                     {
                         self.process_python_function(
                             rel,
@@ -633,8 +669,11 @@ impl ExtractorState {
                             fn_line,
                             &body,
                             &decorators,
-                            lines[i],
+                            &sig_header,
                         );
+                        for line in &lines[dec_start + 1..next_idx] {
+                            let _ = sanitizer.sanitize_line(line);
+                        }
                         i = next_idx;
                         continue;
                     }
@@ -644,8 +683,13 @@ impl ExtractorState {
             }
 
             // Undecorated `def` / `async def`
-            if let Some((fn_name, fn_line, body, next_idx)) = extract_python_def(&lines, i) {
-                self.process_python_function(rel, &fn_name, fn_line, &body, &[], lines[i]);
+            if let Some((fn_name, fn_line, body, sig_header, next_idx)) =
+                extract_python_def(&lines, i)
+            {
+                self.process_python_function(rel, &fn_name, fn_line, &body, &[], &sig_header);
+                for line in &lines[i + 1..next_idx] {
+                    let _ = sanitizer.sanitize_line(line);
+                }
                 i = next_idx;
                 continue;
             }
@@ -661,7 +705,7 @@ impl ExtractorState {
         fn_line: u32,
         body: &str,
         decorators: &[String],
-        sig_line: &str,
+        sig_header: &str,
     ) {
         let fn_id = format!("fn::{rel}::{fn_name}");
         let mut route_spec: Option<String> = None;
@@ -678,7 +722,7 @@ impl ExtractorState {
             }
             extract_async_consume_topics(dec, &mut async_consumes);
         }
-        extract_python_depends_barriers(sig_line, &mut barrier_names);
+        extract_python_depends_barriers(sig_header, &mut barrier_names);
 
         let is_barrier_def = is_barrier_function_name(fn_name);
         if is_barrier_def {
@@ -735,13 +779,23 @@ impl ExtractorState {
     // -------------------------------------------------------------------------
     fn scan_ts_js(&mut self, rel: &str, content: &str) {
         let lines: Vec<&str> = content.lines().collect();
+        let mut sanitizer = LineSanitizer::new(SourceLanguage::TypeScriptJavaScript);
 
         // 1. Named functions & arrow functions
         let mut i = 0;
         while i < lines.len() {
-            let trimmed = lines[i].trim();
+            let (code_no_comments, code_no_strings) = sanitizer.sanitize_line(lines[i]);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
 
-            if let Some((fn_name, fn_line, body, next_idx)) = extract_ts_function(&lines, i) {
+            if trimmed_no_str.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            if let Some((fn_name, fn_line, body, next_idx)) =
+                extract_ts_function(&lines, i, trimmed_no_str)
+            {
                 let fn_id = format!("fn::{rel}::{fn_name}");
                 let is_nextjs_route = is_nextjs_api_route(rel)
                     && matches!(
@@ -797,30 +851,113 @@ impl ExtractorState {
                     });
                 }
 
+                for line in &lines[i + 1..next_idx] {
+                    let _ = sanitizer.sanitize_line(line);
+                }
                 i = next_idx;
                 continue;
             }
 
             // 2. Express / Fastify route registrations: `app.post("/path", authMw, handler)` or inline arrow
-            if let Some(re) = re_express_route() {
-                if let Some(caps) = re.captures(trimmed) {
-                    let method = caps
-                        .get(1)
-                        .map(|m| m.as_str().to_ascii_uppercase())
-                        .unwrap_or_else(|| "ANY".to_string());
-                    let path = caps.get(2).map(|m| m.as_str()).unwrap_or("/");
-                    let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    let route = format!("{method} {path}");
-                    let entry_id = make_entry_id(rel, &route);
-                    let line_no = (i + 1) as u32;
+            if re_express_route().is_some_and(|re| re.is_match(trimmed_no_str)) {
+                if let Some(re) = re_express_route() {
+                    if let Some(caps) = re.captures(trimmed_code) {
+                        let method = caps
+                            .get(1)
+                            .map(|m| m.as_str().to_ascii_uppercase())
+                            .unwrap_or_else(|| "ANY".to_string());
+                        let path = caps.get(2).map(|m| m.as_str()).unwrap_or("/");
+                        let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                        let route = format!("{method} {path}");
+                        let entry_id = make_entry_id(rel, &route);
+                        let line_no = (i + 1) as u32;
 
-                    let (barriers, named_handler, has_inline_body) = parse_express_route_args(rest);
+                        let (barriers, named_handler, has_inline_body) =
+                            parse_express_route_args(rest);
 
-                    if has_inline_body {
-                        let (body, end_idx) = extract_brace_block(&lines, i);
-                        let synth_name = format!("route_handler_L{line_no}");
+                        if has_inline_body {
+                            let inline_has_brace = inline_handler_opens_brace(
+                                trimmed_no_str,
+                                &lines,
+                                i,
+                                SourceLanguage::TypeScriptJavaScript,
+                            );
+                            let (body, end_idx) = if inline_has_brace {
+                                extract_brace_block(&lines, i, false)
+                            } else {
+                                (lines[i].to_string(), i + 1)
+                            };
+                            let synth_name = format!("route_handler_L{line_no}");
+                            let synth_id = format!("fn::{rel}::{synth_name}");
+                            let mut func = self.analyze_function_body(
+                                synth_id.clone(),
+                                synth_name,
+                                rel,
+                                line_no,
+                                SourceLanguage::TypeScriptJavaScript,
+                                &body,
+                                false,
+                                true,
+                            );
+                            func.barrier_names.extend(barriers.clone());
+                            self.functions.push(func);
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: None,
+                                handler_node_id: Some(synth_id),
+                                barrier_names: barriers,
+                                file: rel.to_string(),
+                            });
+                            let next_i = end_idx.max(i + 1);
+                            for line in &lines[i + 1..next_i] {
+                                let _ = sanitizer.sanitize_line(line);
+                            }
+                            i = next_i;
+                            continue;
+                        } else {
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: named_handler,
+                                handler_node_id: None,
+                                barrier_names: barriers,
+                                file: rel.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. MCP TypeScript SDK: `server.tool("tool_name", ...)` / `registerTool(...)`
+            if re_mcp_ts_tool().is_some_and(|re| re.is_match(trimmed_no_str)) {
+                if let Some(re) = re_mcp_ts_tool() {
+                    if let Some(caps) = re.captures(trimmed_code) {
+                        let tool_name = caps.get(1).map(|m| m.as_str()).unwrap_or("unknown");
+                        let route = format!("MCP {tool_name}");
+                        let entry_id = make_entry_id(rel, &route);
+                        let line_no = (i + 1) as u32;
+                        let has_brace = has_inline_brace_in_call(
+                            &lines,
+                            i,
+                            SourceLanguage::TypeScriptJavaScript,
+                        );
+                        let (body, end_idx) = if has_brace {
+                            extract_brace_block(&lines, i, false)
+                        } else {
+                            (lines[i].to_string(), i + 1)
+                        };
+                        let synth_name = format!("mcp_tool_{tool_name}");
                         let synth_id = format!("fn::{rel}::{synth_name}");
-                        let mut func = self.analyze_function_body(
+                        let func = self.analyze_function_body(
                             synth_id.clone(),
                             synth_name,
                             rel,
@@ -830,7 +967,6 @@ impl ExtractorState {
                             false,
                             true,
                         );
-                        func.barrier_names.extend(barriers.clone());
                         self.functions.push(func);
                         self.pending_routes.push(PendingRoute {
                             entry: SbmEntry {
@@ -841,63 +977,16 @@ impl ExtractorState {
                             },
                             handler_name: None,
                             handler_node_id: Some(synth_id),
-                            barrier_names: barriers,
+                            barrier_names: Vec::new(),
                             file: rel.to_string(),
                         });
-                        i = end_idx.max(i + 1);
+                        let next_i = end_idx.max(i + 1);
+                        for line in &lines[i + 1..next_i] {
+                            let _ = sanitizer.sanitize_line(line);
+                        }
+                        i = next_i;
                         continue;
-                    } else {
-                        self.pending_routes.push(PendingRoute {
-                            entry: SbmEntry {
-                                id: entry_id,
-                                trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                                route,
-                                file: rel.to_string(),
-                            },
-                            handler_name: named_handler,
-                            handler_node_id: None,
-                            barrier_names: barriers,
-                            file: rel.to_string(),
-                        });
                     }
-                }
-            }
-
-            // 3. MCP TypeScript SDK: `server.tool("tool_name", ...)` / `registerTool(...)`
-            if let Some(re) = re_mcp_ts_tool() {
-                if let Some(caps) = re.captures(trimmed) {
-                    let tool_name = caps.get(1).map(|m| m.as_str()).unwrap_or("unknown");
-                    let route = format!("MCP {tool_name}");
-                    let entry_id = make_entry_id(rel, &route);
-                    let line_no = (i + 1) as u32;
-                    let (body, end_idx) = extract_brace_block(&lines, i);
-                    let synth_name = format!("mcp_tool_{tool_name}");
-                    let synth_id = format!("fn::{rel}::{synth_name}");
-                    let func = self.analyze_function_body(
-                        synth_id.clone(),
-                        synth_name,
-                        rel,
-                        line_no,
-                        SourceLanguage::TypeScriptJavaScript,
-                        &body,
-                        false,
-                        true,
-                    );
-                    self.functions.push(func);
-                    self.pending_routes.push(PendingRoute {
-                        entry: SbmEntry {
-                            id: entry_id,
-                            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                            route,
-                            file: rel.to_string(),
-                        },
-                        handler_name: None,
-                        handler_node_id: Some(synth_id),
-                        barrier_names: Vec::new(),
-                        file: rel.to_string(),
-                    });
-                    i = end_idx.max(i + 1);
-                    continue;
                 }
             }
 
@@ -913,72 +1002,128 @@ impl ExtractorState {
 
         // Pass 1: Capture all Axum `.route(...)` registrations anywhere in non-test code
         // (including inside `fn router()` / `fn main()`).
+        let mut p1_san = LineSanitizer::new(SourceLanguage::Rust);
         let mut r_idx = 0;
         while r_idx < lines.len() {
-            let trimmed = lines[r_idx].trim();
-            if trimmed.starts_with("#[cfg(test)]") {
-                let (_, end_idx) = extract_brace_block(&lines, r_idx);
-                r_idx = end_idx.max(r_idx + 1);
+            let (code_no_comments, code_no_strings) = p1_san.sanitize_line(lines[r_idx]);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
+
+            if trimmed_no_str.is_empty() {
+                r_idx += 1;
                 continue;
             }
-            if let Some(re) = re_axum_route() {
-                for caps in re.captures_iter(trimmed) {
-                    let path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
-                    let method = caps
-                        .get(2)
-                        .map(|m| m.as_str().to_ascii_uppercase())
-                        .unwrap_or_else(|| "ANY".to_string());
-                    let handler = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    let route = format!("{method} {path}");
-                    let entry_id = make_entry_id(rel, &route);
-                    let mut barriers = Vec::new();
-                    if let Some(re_layer) = re_axum_layer() {
-                        if let Some(lcaps) = re_layer.captures(trimmed) {
-                            if let Some(m) = lcaps.get(1) {
-                                barriers.push(m.as_str().to_string());
+            if trimmed_code.starts_with("#[cfg(test)]") {
+                let next_idx = skip_rust_cfg_test_item(&lines, r_idx);
+                for line in &lines[r_idx + 1..next_idx] {
+                    let _ = p1_san.sanitize_line(line);
+                }
+                r_idx = next_idx;
+                continue;
+            }
+            if trimmed_no_str.contains(".route(") {
+                if let Some(re) = re_axum_route() {
+                    for caps in re.captures_iter(trimmed_code) {
+                        let path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
+                        let method = caps
+                            .get(2)
+                            .map(|m| m.as_str().to_ascii_uppercase())
+                            .unwrap_or_else(|| "ANY".to_string());
+                        let handler = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                        let route = format!("{method} {path}");
+                        let entry_id = make_entry_id(rel, &route);
+                        let mut barriers = Vec::new();
+                        if let Some(re_layer) = re_axum_layer() {
+                            if let Some(lcaps) = re_layer.captures(trimmed_code) {
+                                if let Some(m) = lcaps.get(1) {
+                                    barriers.push(m.as_str().to_string());
+                                }
+                            } else if let Some(next_line) = lines.get(r_idx + 1) {
+                                let next_trim = next_line.trim();
+                                if next_trim.starts_with(".layer(")
+                                    || next_trim.starts_with(".route_layer(")
+                                {
+                                    if let Some(lcaps) = re_layer.captures(next_trim) {
+                                        if let Some(m) = lcaps.get(1) {
+                                            barriers.push(m.as_str().to_string());
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-                    self.pending_routes.push(PendingRoute {
-                        entry: SbmEntry {
-                            id: entry_id,
-                            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                            route,
+                        self.pending_routes.push(PendingRoute {
+                            entry: SbmEntry {
+                                id: entry_id,
+                                trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                route,
+                                file: rel.to_string(),
+                            },
+                            handler_name: Some(
+                                handler.rsplit("::").next().unwrap_or(handler).to_string(),
+                            ),
+                            handler_node_id: None,
+                            barrier_names: barriers,
                             file: rel.to_string(),
-                        },
-                        handler_name: Some(
-                            handler.rsplit("::").next().unwrap_or(handler).to_string(),
-                        ),
-                        handler_node_id: None,
-                        barrier_names: barriers,
-                        file: rel.to_string(),
-                    });
+                        });
+                    }
                 }
             }
             r_idx += 1;
         }
 
         // Pass 2: Extract Rust function definitions, Actix/MCP route attributes, and barriers.
+        let mut p2_san = LineSanitizer::new(SourceLanguage::Rust);
         let mut i = 0;
         while i < lines.len() {
-            let trimmed = lines[i].trim();
+            let (code_no_comments, code_no_strings) = p2_san.sanitize_line(lines[i]);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
 
-            // Skip `#[cfg(test)]` module tails when scanning non-test production code
-            if trimmed.starts_with("#[cfg(test)]") {
-                let (_, end_idx) = extract_brace_block(&lines, i);
-                i = end_idx.max(i + 1);
+            if trimmed_no_str.is_empty() {
+                i += 1;
                 continue;
             }
 
-            // Collect Actix / MCP attributes before `fn`
+            // Skip `#[cfg(test)]` items cleanly without swallowing following production functions
+            if trimmed_code.starts_with("#[cfg(test)]") {
+                let next_idx = skip_rust_cfg_test_item(&lines, i);
+                for line in &lines[i + 1..next_idx] {
+                    let _ = p2_san.sanitize_line(line);
+                }
+                i = next_idx;
+                continue;
+            }
+
+            // Collect Actix / MCP attributes before `fn` (allowing doc comments and blank lines between)
             let mut attrs = Vec::new();
             let attr_start = i;
-            while i < lines.len() && lines[i].trim().starts_with("#[") {
-                attrs.push(lines[i].trim().to_string());
-                i += 1;
+            let mut j = i;
+            if trimmed_code.starts_with("#[") {
+                let mut attr_san = LineSanitizer::new(SourceLanguage::Rust);
+                while j < lines.len() {
+                    let (nc, ns) = attr_san.sanitize_line(lines[j]);
+                    let tc = nc.trim();
+                    if tc.starts_with("#[") {
+                        attrs.push(tc.to_string());
+                        j += 1;
+                    } else if ns.trim().is_empty() {
+                        // Blank or comment/doc-comment line between attribute and `fn`
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-            if i < lines.len() {
-                if let Some((fn_name, fn_line, body, next_idx)) = extract_rust_fn(&lines, i) {
+            if j < lines.len() {
+                let fn_trimmed = if j == i {
+                    trimmed_code.to_string()
+                } else {
+                    let mut tmp_san = LineSanitizer::new(SourceLanguage::Rust);
+                    tmp_san.sanitize_line(lines[j]).0.trim().to_string()
+                };
+                if let Some((fn_name, fn_line, body, next_idx)) =
+                    extract_rust_fn(&lines, j, &fn_trimmed)
+                {
                     let fn_id = format!("fn::{rel}::{fn_name}");
                     let mut route_spec: Option<String> = None;
                     let mut barriers = Vec::new();
@@ -992,8 +1137,9 @@ impl ExtractorState {
                         }
                     }
 
-                    // Check Rust extractor-based auth parameters (`AdminUser`, `AuthUser`, `VerifiedClaims`)
-                    let sig_header = lines[i];
+                    // Check Rust extractor-based auth parameters across the FULL function signature
+                    // (before the opening `{`), supporting multi-line parameter lists.
+                    let sig_header = body.split('{').next().unwrap_or(&body);
                     for extractor_guard in [
                         "AdminUser",
                         "AuthUser",
@@ -1052,6 +1198,9 @@ impl ExtractorState {
                         });
                     }
 
+                    for line in &lines[attr_start + 1..next_idx] {
+                        let _ = p2_san.sanitize_line(line);
+                    }
                     i = next_idx;
                     continue;
                 }
@@ -1069,69 +1218,147 @@ impl ExtractorState {
 
         // Pass 1: Capture all `HandleFunc` and Gin/Echo route registrations anywhere in the file
         // (typically inside `func main()` / `func setup(r *gin.Engine)`).
-        for line in &lines {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
+        let mut p1_san = LineSanitizer::new(SourceLanguage::Go);
+        for (idx, line) in lines.iter().enumerate() {
+            let (code_no_comments, code_no_strings) = p1_san.sanitize_line(line);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
+            if trimmed_no_str.is_empty() {
                 continue;
             }
-            if let Some(re) = re_go_handle_func() {
-                if let Some(caps) = re.captures(trimmed) {
-                    let raw_path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
-                    let handler = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    let route = if raw_path.contains(' ') {
-                        raw_path.to_string()
-                    } else {
-                        format!("ANY {raw_path}")
-                    };
-                    let entry_id = make_entry_id(rel, &route);
-                    self.pending_routes.push(PendingRoute {
-                        entry: SbmEntry {
-                            id: entry_id,
-                            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                            route,
-                            file: rel.to_string(),
-                        },
-                        handler_name: Some(
-                            handler.rsplit('.').next().unwrap_or(handler).to_string(),
-                        ),
-                        handler_node_id: None,
-                        barrier_names: Vec::new(),
-                        file: rel.to_string(),
-                    });
+            if trimmed_no_str.contains(".HandleFunc(") {
+                if let Some(re) = re_go_handle_func() {
+                    if let Some(caps) = re.captures(trimmed_code) {
+                        let raw_path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
+                        let handler = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let route = if raw_path.contains(' ') {
+                            raw_path.to_string()
+                        } else {
+                            format!("ANY {raw_path}")
+                        };
+                        let entry_id = make_entry_id(rel, &route);
+                        let is_inline_anon = handler == "func"
+                            && has_inline_brace_in_call(&lines, idx, SourceLanguage::Go);
+                        if is_inline_anon {
+                            let line_no = (idx + 1) as u32;
+                            let (body, _) = extract_brace_block(&lines, idx, false);
+                            let synth_name = format!("go_handler_L{line_no}");
+                            let synth_id = format!("fn::{rel}::{synth_name}");
+                            let func = self.analyze_function_body(
+                                synth_id.clone(),
+                                synth_name,
+                                rel,
+                                line_no,
+                                SourceLanguage::Go,
+                                &body,
+                                false,
+                                true,
+                            );
+                            self.functions.push(func);
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: None,
+                                handler_node_id: Some(synth_id),
+                                barrier_names: Vec::new(),
+                                file: rel.to_string(),
+                            });
+                        } else {
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: Some(
+                                    handler.rsplit('.').next().unwrap_or(handler).to_string(),
+                                ),
+                                handler_node_id: None,
+                                barrier_names: Vec::new(),
+                                file: rel.to_string(),
+                            });
+                        }
+                    }
                 }
             }
 
-            if let Some(re) = re_go_gin_route() {
-                if let Some(caps) = re.captures(trimmed) {
-                    let method = caps
-                        .get(1)
-                        .map(|m| m.as_str().to_ascii_uppercase())
-                        .unwrap_or_else(|| "ANY".to_string());
-                    let path = caps.get(2).map(|m| m.as_str()).unwrap_or("/");
-                    let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    let route = format!("{method} {path}");
-                    let entry_id = make_entry_id(rel, &route);
-                    let (barriers, named_handler, _) = parse_express_route_args(rest);
-                    self.pending_routes.push(PendingRoute {
-                        entry: SbmEntry {
-                            id: entry_id,
-                            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
-                            route,
-                            file: rel.to_string(),
-                        },
-                        handler_name: named_handler,
-                        handler_node_id: None,
-                        barrier_names: barriers,
-                        file: rel.to_string(),
-                    });
+            if re_go_gin_route().is_some_and(|re| re.is_match(trimmed_no_str)) {
+                if let Some(re) = re_go_gin_route() {
+                    if let Some(caps) = re.captures(trimmed_code) {
+                        let method = caps
+                            .get(1)
+                            .map(|m| m.as_str().to_ascii_uppercase())
+                            .unwrap_or_else(|| "ANY".to_string());
+                        let path = caps.get(2).map(|m| m.as_str()).unwrap_or("/");
+                        let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                        let route = format!("{method} {path}");
+                        let entry_id = make_entry_id(rel, &route);
+                        let (barriers, named_handler, has_inline) = parse_express_route_args(rest);
+                        if has_inline && has_inline_brace_in_call(&lines, idx, SourceLanguage::Go) {
+                            let line_no = (idx + 1) as u32;
+                            let (body, _) = extract_brace_block(&lines, idx, false);
+                            let synth_name = format!("gin_handler_L{line_no}");
+                            let synth_id = format!("fn::{rel}::{synth_name}");
+                            let mut func = self.analyze_function_body(
+                                synth_id.clone(),
+                                synth_name,
+                                rel,
+                                line_no,
+                                SourceLanguage::Go,
+                                &body,
+                                false,
+                                true,
+                            );
+                            func.barrier_names.extend(barriers.clone());
+                            self.functions.push(func);
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: None,
+                                handler_node_id: Some(synth_id),
+                                barrier_names: barriers,
+                                file: rel.to_string(),
+                            });
+                        } else {
+                            self.pending_routes.push(PendingRoute {
+                                entry: SbmEntry {
+                                    id: entry_id,
+                                    trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                                    route,
+                                    file: rel.to_string(),
+                                },
+                                handler_name: named_handler,
+                                handler_node_id: None,
+                                barrier_names: barriers,
+                                file: rel.to_string(),
+                            });
+                        }
+                    }
                 }
             }
         }
 
         // Pass 2: Extract Go function definitions & middleware barriers.
+        let mut p2_san = LineSanitizer::new(SourceLanguage::Go);
         let mut i = 0;
         while i < lines.len() {
-            if let Some((fn_name, fn_line, body, next_idx)) = extract_go_func(&lines, i) {
+            let (code_no_comments, code_no_strings) = p2_san.sanitize_line(lines[i]);
+            if code_no_strings.trim().is_empty() {
+                i += 1;
+                continue;
+            }
+            if let Some((fn_name, fn_line, body, next_idx)) =
+                extract_go_func(&lines, i, code_no_comments.trim())
+            {
                 let fn_id = format!("fn::{rel}::{fn_name}");
                 let is_barrier_def = is_barrier_function_name(&fn_name);
                 if is_barrier_def {
@@ -1160,6 +1387,9 @@ impl ExtractorState {
                     false,
                 );
                 self.functions.push(func);
+                for line in &lines[i + 1..next_idx] {
+                    let _ = p2_san.sanitize_line(line);
+                }
                 i = next_idx;
                 continue;
             }
@@ -1172,17 +1402,23 @@ impl ExtractorState {
     // -------------------------------------------------------------------------
     fn scan_terraform(&mut self, rel: &str, content: &str) {
         let lines: Vec<&str> = content.lines().collect();
+        let mut sanitizer = LineSanitizer::new(SourceLanguage::Terraform);
         let mut i = 0;
 
         while i < lines.len() {
-            let trimmed = lines[i].trim();
+            let (code_no_comments, code_no_strings) = sanitizer.sanitize_line(lines[i]);
+            let trimmed = code_no_comments.trim();
+            if code_no_strings.trim().is_empty() {
+                i += 1;
+                continue;
+            }
             if let Some(re) = re_tf_block() {
                 if let Some(caps) = re.captures(trimmed) {
                     let kind = caps.get(1).map(|m| m.as_str()).unwrap_or("resource");
                     let res_type = caps.get(2).map(|m| m.as_str()).unwrap_or("");
                     let res_name = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                     let line_no = (i + 1) as u32;
-                    let (block, end_idx) = extract_brace_block(&lines, i);
+                    let (block, end_idx) = extract_brace_block(&lines, i, false);
 
                     if res_type.starts_with("aws_iam_") || res_type.contains("iam_policy") {
                         let has_wildcard = block.contains("\"*\"")
@@ -1193,19 +1429,25 @@ impl ExtractorState {
                         let iac_arn = extract_arn_from_text(&block)
                             .unwrap_or_else(|| format!("terraform://{rel}#{res_type}.{res_name}"));
                         let sink_id = format!("sink::iac::{rel}::{res_type}::{res_name}");
+                        let tier = if has_wildcard || res_type.contains("policy") {
+                            SinkTier::Tier0Iam
+                        } else {
+                            SinkTier::Tier1Standard
+                        };
+                        let sensitivity = if tier.is_tier0() {
+                            SinkSensitivityTier::Tier0
+                        } else {
+                            SinkSensitivityTier::Tier1
+                        };
                         self.add_sink(ExtractedSinkDetail {
                             sink: SbmSink {
                                 id: sink_id,
-                                tier: if has_wildcard || res_type.contains("policy") {
-                                    SinkTier::Tier0Iam
-                                } else {
-                                    SinkTier::Tier1Standard
-                                },
+                                tier,
                                 resource,
                                 iac_arn,
                             },
                             category: SinkCategory::IamPolicy,
-                            sensitivity: SinkSensitivityTier::Tier0,
+                            sensitivity,
                             file: rel.to_string(),
                             line: line_no,
                             snippet: trimmed.to_string(),
@@ -1229,7 +1471,11 @@ impl ExtractorState {
                         });
                     }
 
-                    i = end_idx.max(i + 1);
+                    let next_i = end_idx.max(i + 1);
+                    for line in &lines[i + 1..next_i] {
+                        let _ = sanitizer.sanitize_line(line);
+                    }
+                    i = next_i;
                     continue;
                 }
             }
@@ -1280,8 +1526,15 @@ impl ExtractorState {
                 let op_security = op_val.get("security").or(root_security);
                 let mut barriers = Vec::new();
 
+                // In OpenAPI 3.x, `security: []`, `security: [{}]`, or `security: [{ bearerAuth: [] }, {}]`
+                // permit anonymous/unauthenticated access; only treat as guarded when non-empty AND
+                // every security requirement object requires at least one scheme.
                 if let Some(sec_arr) = op_security.and_then(|v| v.as_array()) {
-                    if !sec_arr.is_empty() {
+                    let requires_auth = !sec_arr.is_empty()
+                        && sec_arr
+                            .iter()
+                            .all(|req| req.as_object().is_some_and(|m| !m.is_empty()));
+                    if requires_auth {
                         let barrier_name = format!("openapi_sec_{m_lower}_{}", sanitize_id(path));
                         let barrier_id = format!("barrier::{rel}::{barrier_name}");
                         let sec_text = op_security.map(|v| v.to_string()).unwrap_or_default();
@@ -1368,8 +1621,7 @@ impl ExtractorState {
                     });
                 }
                 "ClusterRole" | "Role" => {
-                    let serialized = val.to_string();
-                    if serialized.contains("\"*\"") || serialized.contains("\"secrets\"") {
+                    if k8s_role_grants_wildcard_or_secrets(&val) {
                         let sink_id = format!("sink::k8s::{rel}::{kind}::{name}::{doc_idx}");
                         self.add_sink(ExtractedSinkDetail {
                             sink: SbmSink {
@@ -1387,12 +1639,12 @@ impl ExtractorState {
                     }
                 }
                 "Deployment" | "Pod" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob" => {
-                    let serialized = val.to_string();
-                    if serialized.contains("\"privileged\":true")
-                        || serialized.contains("\"hostPID\":true")
-                        || serialized.contains("\"allowPrivilegeEscalation\":true")
-                    {
-                        let sink_id = format!("sink::k8s::{rel}::{kind}::{name}::privileged");
+                    if json_has_true_bool_key(
+                        &val,
+                        &["privileged", "hostPID", "allowPrivilegeEscalation"],
+                    ) {
+                        let sink_id =
+                            format!("sink::k8s::{rel}::{kind}::{name}::{doc_idx}::privileged");
                         self.add_sink(ExtractedSinkDetail {
                             sink: SbmSink {
                                 id: sink_id,
@@ -1471,29 +1723,29 @@ impl ExtractorState {
         let mut async_produces = Vec::new();
         let mut async_consumes = Vec::new();
 
+        let mut sanitizer = LineSanitizer::new(language);
         for (offset, raw_line) in body.lines().enumerate() {
             let line_no = start_line + offset as u32;
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
-            {
+            let (code_no_comments, code_no_strings) = sanitizer.sanitize_line(raw_line);
+            let trimmed_code = code_no_comments.trim();
+            let trimmed_no_str = code_no_strings.trim();
+            if trimmed_no_str.is_empty() {
                 continue;
             }
 
             let is_decl_header = offset == 0
-                && (trimmed.starts_with("def ")
-                    || trimmed.starts_with("async def ")
-                    || trimmed.starts_with("fn ")
-                    || trimmed.starts_with("pub fn ")
-                    || trimmed.starts_with("pub async fn ")
-                    || trimmed.starts_with("async fn ")
-                    || trimmed.starts_with("func ")
-                    || (trimmed.starts_with("function ") && !trimmed.contains("=>")));
+                && (trimmed_no_str.starts_with("def ")
+                    || trimmed_no_str.starts_with("async def ")
+                    || trimmed_no_str.starts_with("fn ")
+                    || trimmed_no_str.starts_with("pub fn ")
+                    || trimmed_no_str.starts_with("pub async fn ")
+                    || trimmed_no_str.starts_with("async fn ")
+                    || trimmed_no_str.starts_with("func ")
+                    || (trimmed_no_str.starts_with("function ") && !trimmed_no_str.contains("=>")));
 
             // Detect Tier-0 / Tier-1 / Tier-2 sinks inside this line (skip pure signature headers)
             if !is_decl_header {
-                for hit in detect_line_sinks(trimmed, rel, line_no) {
+                for hit in detect_line_sinks(trimmed_no_str, trimmed_code, raw_line, rel, line_no) {
                     let sid = self.add_sink(hit);
                     if !direct_sinks.contains(&sid) {
                         direct_sinks.push(sid);
@@ -1501,7 +1753,7 @@ impl ExtractorState {
                 }
 
                 // Detect opaque / dynamic escapes (`eval`, `exec`, `Function(`, `getattr`, `reflect`)
-                for esc in detect_line_opaque_escapes(trimmed, rel, line_no) {
+                for esc in detect_line_opaque_escapes(trimmed_no_str, raw_line, rel, line_no) {
                     let eid = self.add_escape(esc, Some(&fn_id));
                     if !direct_escapes.contains(&eid) {
                         direct_escapes.push(eid);
@@ -1509,13 +1761,20 @@ impl ExtractorState {
                 }
             }
 
-            // Detect async message bus publish / consume topics
-            extract_async_produce_topics(trimmed, &mut async_produces);
-            extract_async_consume_topics(trimmed, &mut async_consumes);
+            // Detect async message bus publish / consume topics (only when call syntax is in real code)
+            if has_async_produce_verb(trimmed_no_str) {
+                extract_async_produce_topics(trimmed_code, &mut async_produces);
+            }
+            if has_async_consume_verb(trimmed_no_str) {
+                extract_async_consume_topics(trimmed_code, &mut async_consumes);
+            }
 
-            // Extract function call targets (`foo(`, `obj.bar(`, `mod::baz(`)
-            if offset > 0 || !trimmed.starts_with("def ") && !trimmed.starts_with("fn ") {
-                extract_line_callees(trimmed, &fn_name, line_no, &mut raw_callees);
+            // Extract function call targets ONLY from comment- and string-stripped code (prevents
+            // barrier spoofing via comments or string literals like `// verify_admin()` or `"verify_admin()"`!)
+            if offset > 0
+                || !trimmed_no_str.starts_with("def ") && !trimmed_no_str.starts_with("fn ")
+            {
+                extract_line_callees(trimmed_no_str, &fn_name, line_no, &mut raw_callees);
             }
         }
 
@@ -1757,12 +2016,19 @@ impl ExtractorState {
 // Static Sink & Opaque-Escape Matchers
 // =============================================================================
 
-fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDetail> {
+fn detect_line_sinks(
+    code_no_strings: &str,
+    code_no_comments: &str,
+    raw_line: &str,
+    rel: &str,
+    line_no: u32,
+) -> Vec<ExtractedSinkDetail> {
     let mut hits = Vec::new();
-    let lower = line.to_ascii_lowercase();
+    let lower = code_no_strings.to_ascii_lowercase();
+    let lower_with_strings = code_no_comments.to_ascii_lowercase();
 
     // 1. Tier-0 IAM / Cloud Policy Mutations
-    if line.contains("AssumeRole")
+    if code_no_strings.contains("AssumeRole")
         || lower.contains("assume_role")
         || lower.contains("aws:iam:")
         || lower.contains("create_policy")
@@ -1772,8 +2038,8 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
         || lower.contains("grant_admin")
         || lower.contains("clusterrolebinding")
     {
-        let arn = extract_arn_from_text(line).unwrap_or_default();
-        let resource = if line.contains("AssumeRole") || lower.contains("assume_role") {
+        let arn = extract_arn_from_text(code_no_comments).unwrap_or_default();
+        let resource = if code_no_strings.contains("AssumeRole") || lower.contains("assume_role") {
             "aws:iam:AssumeRole".to_string()
         } else if lower.contains("attach_role_policy") {
             "aws:iam:AttachRolePolicy".to_string()
@@ -1798,7 +2064,7 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
             sensitivity: SinkSensitivityTier::Tier0,
             file: rel.to_string(),
             line: line_no,
-            snippet: truncate_snippet(line),
+            snippet: truncate_snippet(raw_line),
         });
     }
 
@@ -1812,17 +2078,17 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
         || lower.contains("child_process")
         || lower.contains("execsync(")
         || lower.contains("spawnsync(")
-        || line.contains("Command::new(")
-        || line.contains("exec.Command(")
+        || code_no_strings.contains("Command::new(")
+        || code_no_strings.contains("exec.Command(")
         || lower.contains("runtime.getruntime().exec")
     {
         let resource = if lower.contains("subprocess") {
             "shell:subprocess".to_string()
         } else if lower.contains("os.system") || lower.contains("os.popen") {
             "shell:os.system".to_string()
-        } else if line.contains("Command::new") {
+        } else if code_no_strings.contains("Command::new") {
             "shell:std::process::Command".to_string()
-        } else if line.contains("exec.Command") {
+        } else if code_no_strings.contains("exec.Command") {
             "shell:os/exec.Command".to_string()
         } else {
             "shell:child_process".to_string()
@@ -1839,21 +2105,22 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
             sensitivity: SinkSensitivityTier::Tier0,
             file: rel.to_string(),
             line: line_no,
-            snippet: truncate_snippet(line),
+            snippet: truncate_snippet(raw_line),
         });
     }
 
     // 3. Tier-0 Secrets / KMS / Vault / Env Secret Reads
     if lower.contains("get_secret_value")
-        || line.contains("GetSecretValue")
+        || code_no_strings.contains("GetSecretValue")
         || lower.contains("secretsmanager")
         || lower.contains("kms.decrypt")
         || lower.contains("vault.read")
         || lower.contains("os.environ[")
+        || lower.contains("os.environ.get(")
         || lower.contains("os.getenv(")
         || lower.contains("process.env.")
-        || line.contains("std::env::var(")
-        || line.contains("os.Getenv(")
+        || code_no_strings.contains("std::env::var(")
+        || code_no_strings.contains("os.Getenv(")
     {
         let resource = if lower.contains("secretsmanager") || lower.contains("secret_value") {
             "secret:aws:secretsmanager".to_string()
@@ -1870,13 +2137,13 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
                 id: sink_id,
                 tier: SinkTier::Tier0Secret,
                 resource,
-                iac_arn: extract_arn_from_text(line).unwrap_or_default(),
+                iac_arn: extract_arn_from_text(code_no_comments).unwrap_or_default(),
             },
             category: SinkCategory::SecretsAccess,
             sensitivity: SinkSensitivityTier::Tier0,
             file: rel.to_string(),
             line: line_no,
-            snippet: truncate_snippet(line),
+            snippet: truncate_snippet(raw_line),
         });
     }
 
@@ -1902,13 +2169,14 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
         || lower.contains("prisma.$executeraw");
 
     if is_ledger_or_billing || is_raw_sql {
-        let is_mutating_sql = lower.contains("insert into")
-            || lower.contains("update ")
-            || lower.contains("delete from")
-            || lower.contains("drop table")
-            || lower.contains("ledger")
-            || lower.contains("accounts")
-            || lower.contains("payments");
+        // Inspect SQL query strings (without comments) once a real SQL execution call matched.
+        let is_mutating_sql = lower_with_strings.contains("insert into")
+            || lower_with_strings.contains("update ")
+            || lower_with_strings.contains("delete from")
+            || lower_with_strings.contains("drop table")
+            || lower_with_strings.contains("ledger")
+            || lower_with_strings.contains("accounts")
+            || lower_with_strings.contains("payments");
 
         let (tier, sensitivity, resource) = if is_ledger_or_billing || is_mutating_sql {
             (
@@ -1939,7 +2207,7 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
             sensitivity,
             file: rel.to_string(),
             line: line_no,
-            snippet: truncate_snippet(line),
+            snippet: truncate_snippet(raw_line),
         });
     }
 
@@ -1955,8 +2223,8 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
         || lower.contains("axios.get(")
         || lower.contains("axios.post(")
         || lower.contains("reqwest::")
-        || line.contains("http.Get(")
-        || line.contains("http.Post(")
+        || code_no_strings.contains("http.Get(")
+        || code_no_strings.contains("http.Post(")
         || contains_word_token(&lower, "curl ")
     {
         let sink_id = format!("sink::egress::{rel}::L{line_no}");
@@ -1971,14 +2239,19 @@ fn detect_line_sinks(line: &str, rel: &str, line_no: u32) -> Vec<ExtractedSinkDe
             sensitivity: SinkSensitivityTier::Tier1,
             file: rel.to_string(),
             line: line_no,
-            snippet: truncate_snippet(line),
+            snippet: truncate_snippet(raw_line),
         });
     }
 
     hits
 }
 
-fn detect_line_opaque_escapes(line: &str, rel: &str, line_no: u32) -> Vec<SbmOpaqueEscape> {
+fn detect_line_opaque_escapes(
+    code_no_strings: &str,
+    raw_line: &str,
+    rel: &str,
+    line_no: u32,
+) -> Vec<SbmOpaqueEscape> {
     let mut escapes = Vec::new();
     let patterns: &[(&str, &str)] = &[
         ("eval(", "eval"),
@@ -1995,25 +2268,23 @@ fn detect_line_opaque_escapes(line: &str, rel: &str, line_no: u32) -> Vec<SbmOpa
     ];
 
     for &(needle, tag) in patterns {
-        let matched = if needle.starts_with('.') {
-            line.contains(needle)
-        } else {
-            contains_word_token(line, needle)
+        let matched = match needle {
+            s if s.starts_with('.') => code_no_strings.contains(s),
+            // Avoid matching `cursor.exec(` / `db.exec(` / `re.exec(` as standalone `exec(`,
+            // while still detecting `db.exec(q); exec(user_code)` on the same line!
+            "exec(" => contains_word_token_not_after(code_no_strings, "exec(", "."),
+            // Avoid double-counting `new Function(` as both `new_Function` and `Function`,
+            // while still detecting `new Function(a); Function(b)`!
+            "Function(" => contains_word_token_not_after(code_no_strings, "Function(", "new "),
+            _ => contains_word_token(code_no_strings, needle),
         };
         if matched {
-            // Avoid false-matching `cursor.exec(` / `db.exec(` / `re.exec(` as Python `exec(`
-            if needle == "exec(" && line.contains(".exec(") {
-                continue;
-            }
-            if needle == "Function(" && line.contains("new Function(") {
-                continue;
-            }
             let id = format!("escape::{rel}::L{line_no}::{tag}");
             escapes.push(SbmOpaqueEscape {
                 id,
                 file: rel.to_string(),
                 line: line_no,
-                expression: truncate_snippet(line),
+                expression: truncate_snippet(raw_line),
                 sink_hint: Some(tag.to_string()),
             });
         }
@@ -2022,20 +2293,30 @@ fn detect_line_opaque_escapes(line: &str, rel: &str, line_no: u32) -> Vec<SbmOpa
     escapes
 }
 
-/// Returns `true` if `haystack` contains `needle` starting on a non-identifier boundary.
+/// Returns `true` if `haystack` contains `needle` starting on a Unicode non-identifier boundary.
 fn contains_word_token(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
+    contains_word_token_not_after(haystack, needle, "")
+}
+
+/// Returns `true` if `haystack` contains `needle` starting on a Unicode non-identifier boundary
+/// and (when `forbidden_prefix` is non-empty) NOT immediately preceded by `forbidden_prefix`.
+fn contains_word_token_not_after(haystack: &str, needle: &str, forbidden_prefix: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(rel_idx) = haystack[start..].find(needle) {
         let abs_idx = start + rel_idx;
-        let boundary_ok = abs_idx == 0 || {
-            let prev = bytes[abs_idx - 1];
-            !(prev.is_ascii_alphanumeric() || prev == b'_')
-        };
-        if boundary_ok {
+        let before = &haystack[..abs_idx];
+        let boundary_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !(prev.is_alphanumeric() || prev == '_'));
+        let prefix_ok = forbidden_prefix.is_empty() || !before.ends_with(forbidden_prefix);
+        if boundary_ok && prefix_ok {
             return true;
         }
-        start = abs_idx + needle.len().max(1);
+        start = abs_idx + needle.len();
     }
     false
 }
@@ -2102,7 +2383,7 @@ fn re_axum_layer() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     static_regex(
         &RE,
-        r#"\.(?:route_)?layer\([^)]*(?:from_fn\()?\s*([A-Za-z_][A-Za-z0-9_]*(?:auth|admin|guard|jwt|rbac|verify|tenant)[A-Za-z0-9_]*)"#,
+        r#"(?i)\.(?:route_)?layer\([^)]*\b((?:[A-Za-z_][A-Za-z0-9_]*)?(?:auth|admin|guard|jwt|rbac|verify|tenant)[A-Za-z0-9_]*)\b"#,
     )
 }
 
@@ -2132,7 +2413,7 @@ fn re_tf_block() -> Option<&'static Regex> {
 
 fn re_call_site() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static_regex(&RE, r#"\b([A-Za-z_][A-Za-z0-9_]*)\s*\("#)
+    static_regex(&RE, r#"\b([\p{L}_][\p{L}\p{N}_]*)\s*\("#)
 }
 
 fn re_arn() -> Option<&'static Regex> {
@@ -2208,6 +2489,8 @@ fn parse_python_route_decorator(dec: &str, fn_name: &str) -> Option<String> {
                     "DELETE"
                 } else if dec.contains("PUT") {
                     "PUT"
+                } else if dec.contains("PATCH") {
+                    "PATCH"
                 } else {
                     "GET"
                 }
@@ -2263,7 +2546,10 @@ fn extract_python_depends_barriers(text: &str, out: &mut Vec<String>) {
     }
 }
 
-fn extract_python_def(lines: &[&str], start: usize) -> Option<(String, u32, String, usize)> {
+fn extract_python_def(
+    lines: &[&str],
+    start: usize,
+) -> Option<(String, u32, String, String, usize)> {
     let line = lines.get(start)?;
     let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
     let trimmed = line.trim();
@@ -2272,24 +2558,37 @@ fn extract_python_def(lines: &[&str], start: usize) -> Option<(String, u32, Stri
         .or_else(|| trimmed.strip_prefix("def "))?;
     let fn_name: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
     if fn_name.is_empty() {
         return None;
     }
 
+    let mut sig_san = LineSanitizer::new(SourceLanguage::Python);
+    let (first_code, _) = sig_san.sanitize_line(line);
+    let mut sig_header = first_code.trim().to_string();
     let mut end = start + 1;
-    // Handle multi-line signature until `:`
-    let mut sig_complete = trimmed.ends_with(':');
+    // Handle multi-line signature until `:` (ignoring trailing `#` comments)
+    let mut sig_complete = first_code.trim().ends_with(':');
     while !sig_complete && end < lines.len() {
-        if lines[end].trim().ends_with(':') {
+        let (code_l, _) = sig_san.sanitize_line(lines[end]);
+        let tc = code_l.trim();
+        if !tc.is_empty() {
+            sig_header.push(' ');
+            sig_header.push_str(tc);
+        }
+        if tc.ends_with(':') {
             sig_complete = true;
         }
         end += 1;
     }
+    let mut body_san = LineSanitizer::new(SourceLanguage::Python);
     while end < lines.len() {
         let l = lines[end];
-        if l.trim().is_empty() {
+        let l_trimmed = l.trim();
+        let was_in_triple = body_san.in_py_triple.is_some();
+        let _ = body_san.sanitize_line(l);
+        if was_in_triple || l_trimmed.is_empty() || l_trimmed.starts_with('#') {
             end += 1;
             continue;
         }
@@ -2300,13 +2599,15 @@ fn extract_python_def(lines: &[&str], start: usize) -> Option<(String, u32, Stri
         end += 1;
     }
     let body = lines[start..end].join("\n");
-    Some((fn_name, (start + 1) as u32, body, end))
+    Some((fn_name, (start + 1) as u32, body, sig_header, end))
 }
 
-fn extract_ts_function(lines: &[&str], start: usize) -> Option<(String, u32, String, usize)> {
-    let trimmed = lines.get(start)?.trim();
-
-    // `export async function name(` or `function name(`
+fn extract_ts_function(
+    lines: &[&str],
+    start: usize,
+    trimmed: &str,
+) -> Option<(String, u32, String, usize)> {
+    // `export async function name(` or `function name(` (single-line or multi-line params)
     if let Some(pos) = trimmed.find("function ") {
         let before = &trimmed[..pos];
         if before.is_empty()
@@ -2317,10 +2618,16 @@ fn extract_ts_function(lines: &[&str], start: usize) -> Option<(String, u32, Str
             let rest = &trimmed[pos + "function ".len()..];
             let name: String = rest
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
                 .collect();
-            if !name.is_empty() && trimmed.contains('{') {
-                let (body, end) = extract_brace_block(lines, start);
+            if !name.is_empty()
+                && has_opening_brace_before_semicolon(
+                    lines,
+                    start,
+                    SourceLanguage::TypeScriptJavaScript,
+                )
+            {
+                let (body, end) = extract_brace_block(lines, start, false);
                 return Some((name, (start + 1) as u32, body, end));
             }
         }
@@ -2335,52 +2642,63 @@ fn extract_ts_function(lines: &[&str], start: usize) -> Option<(String, u32, Str
     if !after_kw.contains("=>") {
         return None;
     }
-    let (lhs, _) = after_kw.split_once('=')?;
+    let (lhs, rhs) = after_kw.split_once('=')?;
     let name = lhs.split(':').next().unwrap_or(lhs).trim();
     if name.is_empty()
         || !name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
     {
         return None;
     }
-    if trimmed.contains('{') {
-        let (body, end) = extract_brace_block(lines, start);
+    let after_arrow = rhs.split_once("=>").map(|(_, tail)| tail).unwrap_or("");
+    if after_arrow.contains('{') {
+        let (body, end) = extract_brace_block(lines, start, false);
         Some((name.to_string(), (start + 1) as u32, body, end))
     } else {
         Some((
             name.to_string(),
             (start + 1) as u32,
-            trimmed.to_string(),
+            lines[start].trim().to_string(),
             start + 1,
         ))
     }
 }
 
-fn extract_rust_fn(lines: &[&str], start: usize) -> Option<(String, u32, String, usize)> {
-    let trimmed = lines.get(start)?.trim();
+fn extract_rust_fn(
+    lines: &[&str],
+    start: usize,
+    trimmed: &str,
+) -> Option<(String, u32, String, usize)> {
     let pos = trimmed.find("fn ")?;
     let before = &trimmed[..pos];
-    let valid_prefix = before
-        .split_whitespace()
-        .all(|w| matches!(w, "pub" | "async" | "const" | "extern") || w.starts_with("pub("));
+    let valid_prefix = before.split_whitespace().all(|w| {
+        matches!(w, "pub" | "async" | "const" | "extern" | "unsafe") || w.starts_with("pub(")
+    });
     if !valid_prefix {
         return None;
     }
     let rest = &trimmed[pos + 3..];
     let name: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
     if name.is_empty() {
         return None;
     }
-    let (body, end) = extract_brace_block(lines, start);
+    // Skip trait method signatures / extern fn declarations ending in `;` with no `{` body
+    if !has_opening_brace_before_semicolon(lines, start, SourceLanguage::Rust) {
+        return None;
+    }
+    let (body, end) = extract_brace_block(lines, start, true);
     Some((name, (start + 1) as u32, body, end))
 }
 
-fn extract_go_func(lines: &[&str], start: usize) -> Option<(String, u32, String, usize)> {
-    let trimmed = lines.get(start)?.trim();
+fn extract_go_func(
+    lines: &[&str],
+    start: usize,
+    trimmed: &str,
+) -> Option<(String, u32, String, usize)> {
     let rest = trimmed.strip_prefix("func ")?;
     let after_recv = if rest.starts_with('(') {
         let (_, after) = rest.split_once(')')?;
@@ -2390,18 +2708,22 @@ fn extract_go_func(lines: &[&str], start: usize) -> Option<(String, u32, String,
     };
     let name: String = after_recv
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
     if name.is_empty() {
         return None;
     }
-    let (body, end) = extract_brace_block(lines, start);
+    if !has_opening_brace_before_semicolon(lines, start, SourceLanguage::Go) {
+        return None;
+    }
+    let (body, end) = extract_brace_block(lines, start, false);
     Some((name, (start + 1) as u32, body, end))
 }
 
-fn extract_brace_block(lines: &[&str], start: usize) -> (String, usize) {
+fn extract_brace_block(lines: &[&str], start: usize, is_rust: bool) -> (String, usize) {
     let mut depth: i32 = 0;
     let mut seen_open = false;
+    let mut in_block_comment = false;
     let mut end = start;
 
     while end < lines.len() {
@@ -2411,9 +2733,25 @@ fn extract_brace_block(lines: &[&str], start: usize) -> (String, usize) {
         let mut idx = 0;
         while idx < bytes.len() {
             let b = bytes[idx];
-            if let Some(q) = in_str {
-                if b == b'\\' {
+            if in_block_comment {
+                if b == b'*' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                    in_block_comment = false;
                     idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if let Some(q) = in_str {
+                if b == b'\\' && q != b'`' {
+                    idx += 1;
+                    if idx < bytes.len() {
+                        if let Some(ch) = line[idx..].chars().next() {
+                            idx += ch.len_utf8();
+                        } else {
+                            idx += 1;
+                        }
+                    }
                     continue;
                 }
                 if b == q {
@@ -2425,13 +2763,29 @@ fn extract_brace_block(lines: &[&str], start: usize) -> (String, usize) {
             if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
                 break;
             }
-            if b == b'"' || b == b'\'' || b == b'`' {
+            if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+                in_block_comment = true;
+                idx += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if is_rust {
+                    if let Some(char_end) = rust_char_literal_end(line, idx) {
+                        idx = char_end;
+                        continue;
+                    }
+                    // Rust lifetime (`'a`, `'static`) — never enters string mode!
+                    idx += 1;
+                    continue;
+                }
+                in_str = Some(b);
+            } else if b == b'"' || b == b'`' {
                 in_str = Some(b);
             } else if b == b'{' {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 seen_open = true;
-            } else if b == b'}' {
-                depth -= 1;
+            } else if b == b'}' && seen_open {
+                depth = depth.saturating_sub(1);
             }
             idx += 1;
         }
@@ -2444,67 +2798,584 @@ fn extract_brace_block(lines: &[&str], start: usize) -> (String, usize) {
     (lines[start..end].join("\n"), end)
 }
 
-fn parse_express_route_args(rest: &str) -> (Vec<String>, Option<String>, bool) {
-    let has_inline =
-        rest.contains("=>") || rest.contains("function(") || rest.contains("function (");
-    let prefix = if let Some((before, _)) = rest.split_once("=>") {
-        // Drop parameter list of inline arrow `(req, res)`
-        before.rsplit_once(',').map(|(p, _)| p).unwrap_or("")
-    } else if let Some((before, _)) = rest.split_once("function") {
-        before
-    } else {
-        rest.trim_end_matches([')', ';', ' '])
-    };
+/// Splits top-level comma-separated route arguments (respecting nested `()`, `{}`, `[]`, and
+/// quoted strings) and stops at the closing `)` of the route registration call.
+fn split_top_level_route_args(rest: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut paren: usize = 0;
+    let mut brace: usize = 0;
+    let mut bracket: usize = 0;
+    let mut in_str: Option<u8> = None;
+    let mut start = 0;
+    let mut i = 0;
 
-    // Also inspect Fastify `{ preHandler: [verifyJwt] }`
-    let mut barriers = Vec::new();
-    if prefix.contains("preHandler") || prefix.contains("onRequest") {
-        for tok in tokenize_canonical(prefix) {
-            if is_barrier_function_name(&tok) {
-                barriers.push(tok);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && q != b'`' {
+                i += 1;
+                if i < bytes.len() {
+                    if let Some(ch) = rest[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
             }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
         }
+
+        match b {
+            b'"' | b'\'' | b'`' => in_str = Some(b),
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 && brace == 0 && bracket == 0 {
+                    let piece = rest[start..i].trim();
+                    if !piece.is_empty() {
+                        args.push(piece);
+                    }
+                    return args;
+                }
+                paren = paren.saturating_sub(1);
+            }
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+                let piece = rest[start..i].trim();
+                if !piece.is_empty() {
+                    args.push(piece);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
     }
 
-    let args: Vec<&str> = prefix
-        .split(',')
-        .map(|s| s.trim().trim_end_matches([')', ';', '{', '}']).trim())
-        .filter(|s| !s.is_empty() && !s.starts_with('{'))
-        .collect();
+    let tail = rest[start..].trim().trim_end_matches(';').trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+fn parse_express_route_args(rest: &str) -> (Vec<String>, Option<String>, bool) {
+    let args = split_top_level_route_args(rest);
+    if args.is_empty() {
+        return (Vec::new(), None, false);
+    }
+
+    let last = args[args.len() - 1];
+    let has_inline = last.contains("=>")
+        || last.starts_with("function(")
+        || last.starts_with("function (")
+        || last.starts_with("async function")
+        || last.starts_with("func(")
+        || last.starts_with("func (");
+
+    let mut barriers = Vec::new();
+    let mw_slice = &args[..args.len() - 1];
+    for &mw in mw_slice {
+        if mw.starts_with('{') {
+            if mw.contains("preHandler") || mw.contains("onRequest") {
+                for tok in tokenize_canonical(mw) {
+                    if is_barrier_function_name(&tok) && !barriers.contains(&tok) {
+                        barriers.push(tok);
+                    }
+                }
+            }
+            continue;
+        }
+        let leaf = mw.rsplit('.').next().unwrap_or(mw).trim();
+        if !leaf.is_empty()
+            && leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !barriers.contains(&leaf.to_string())
+        {
+            barriers.push(leaf.to_string());
+        }
+    }
 
     if has_inline {
-        for arg in args {
-            let leaf = arg.rsplit('.').next().unwrap_or(arg);
-            if leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !leaf.is_empty()
-                && !barriers.contains(&leaf.to_string())
-            {
-                barriers.push(leaf.to_string());
-            }
-        }
         (barriers, None, true)
-    } else if args.len() >= 2 {
-        let handler = args
-            .last()
-            .copied()
-            .map(|h| h.rsplit('.').next().unwrap_or(h).to_string());
-        for &mw in &args[..args.len() - 1] {
-            let leaf = mw.rsplit('.').next().unwrap_or(mw);
-            if leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !leaf.is_empty()
-                && !barriers.contains(&leaf.to_string())
-            {
-                barriers.push(leaf.to_string());
-            }
-        }
-        (barriers, handler, false)
     } else {
-        let handler = args
-            .first()
-            .copied()
-            .map(|h| h.rsplit('.').next().unwrap_or(h).to_string());
+        let handler = last
+            .trim_end_matches([')', ';', ' '])
+            .rsplit('.')
+            .next()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
         (barriers, handler, false)
     }
+}
+
+/// Stateful per-language sanitizer producing `(code_no_comments, code_no_strings)` for each line.
+///
+/// - `code_no_comments` strips line comments, block comments, and hash comments (outside strings)
+///   while retaining string literal contents (needed for ARNs, SQL keywords, and route/topic URIs).
+/// - `code_no_strings` additionally replaces string literal interiors with `"_"` (and omits lines
+///   inside multiline Python triple-quoted docstrings) so code-level matchers never trigger on
+///   comments or strings and attackers cannot spoof auth barriers via comments/strings.
+struct LineSanitizer {
+    lang: SourceLanguage,
+    in_block_comment: bool,
+    in_py_triple: Option<u8>,
+}
+
+impl LineSanitizer {
+    fn new(lang: SourceLanguage) -> Self {
+        Self {
+            lang,
+            in_block_comment: false,
+            in_py_triple: None,
+        }
+    }
+
+    fn sanitize_line(&mut self, line: &str) -> (String, String) {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut no_comments = String::with_capacity(len);
+        let mut no_strings = String::with_capacity(len);
+        let mut i = 0;
+
+        let supports_c_comments = matches!(
+            self.lang,
+            SourceLanguage::TypeScriptJavaScript
+                | SourceLanguage::Rust
+                | SourceLanguage::Go
+                | SourceLanguage::Terraform
+        );
+        let supports_hash_comments = matches!(
+            self.lang,
+            SourceLanguage::Python | SourceLanguage::Terraform
+        );
+        let is_python = self.lang == SourceLanguage::Python;
+        let is_rust = self.lang == SourceLanguage::Rust;
+        let is_go = self.lang == SourceLanguage::Go;
+
+        while i < len {
+            let b = bytes[i];
+
+            if self.in_block_comment {
+                if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    self.in_block_comment = false;
+                    no_comments.push(' ');
+                    no_strings.push(' ');
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if let Some(q) = self.in_py_triple {
+                if b == b'\\' && i + 1 < len {
+                    if let Some(ch) = line[i..].chars().next() {
+                        no_comments.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < len {
+                        if let Some(ch) = line[i..].chars().next() {
+                            no_comments.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                    continue;
+                }
+                if b == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                    self.in_py_triple = None;
+                    no_comments.push(q as char);
+                    no_comments.push(q as char);
+                    no_comments.push(q as char);
+                    no_strings.push(' ');
+                    i += 3;
+                    continue;
+                }
+                if let Some(ch) = line[i..].chars().next() {
+                    no_comments.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            // Python triple-quoted string / docstring
+            if is_python
+                && (b == b'"' || b == b'\'')
+                && i + 2 < len
+                && bytes[i + 1] == b
+                && bytes[i + 2] == b
+            {
+                let q = b;
+                no_comments.push(q as char);
+                no_comments.push(q as char);
+                no_comments.push(q as char);
+                i += 3;
+                // Check if closing triple quote is on the same line; otherwise enter multiline mode.
+                let mut closed_same_line = false;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        if let Some(ch) = line[i..].chars().next() {
+                            no_comments.push(ch);
+                            i += ch.len_utf8();
+                        }
+                        if i < len {
+                            if let Some(ch) = line[i..].chars().next() {
+                                no_comments.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                        continue;
+                    }
+                    if c == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                        no_comments.push(q as char);
+                        no_comments.push(q as char);
+                        no_comments.push(q as char);
+                        i += 3;
+                        closed_same_line = true;
+                        break;
+                    }
+                    if let Some(ch) = line[i..].chars().next() {
+                        no_comments.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !closed_same_line {
+                    self.in_py_triple = Some(q);
+                } else if !no_strings.trim().is_empty() {
+                    // Inline triple-quoted expression (not a standalone docstring line)
+                    no_strings.push(q as char);
+                    no_strings.push('_');
+                    no_strings.push(q as char);
+                }
+                continue;
+            }
+
+            // Line comment `//`
+            if supports_c_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                break;
+            }
+
+            // Block comment `/*`
+            if supports_c_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                self.in_block_comment = true;
+                no_comments.push(' ');
+                no_strings.push(' ');
+                i += 2;
+                continue;
+            }
+
+            // Hash comment `#`
+            if supports_hash_comments && b == b'#' {
+                break;
+            }
+
+            // Rust single-quote: char literal vs lifetime (`'a`, `'static`)
+            if is_rust && b == b'\'' {
+                if let Some(char_end) = rust_char_literal_end(line, i) {
+                    no_comments.push_str(&line[i..char_end]);
+                    no_strings.push_str("'_'");
+                    i = char_end;
+                } else {
+                    no_comments.push('\'');
+                    no_strings.push('\'');
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Single/double/backtick string literals
+            if b == b'"' || b == b'\'' || b == b'`' {
+                let q = b;
+                let allow_escape = !(is_go && q == b'`');
+                no_comments.push(q as char);
+                no_strings.push(q as char);
+                i += 1;
+                let mut had_inner = false;
+                while i < len {
+                    let c = bytes[i];
+                    if allow_escape && c == b'\\' && i + 1 < len {
+                        had_inner = true;
+                        if let Some(ch) = line[i..].chars().next() {
+                            no_comments.push(ch);
+                            i += ch.len_utf8();
+                        }
+                        if i < len {
+                            if let Some(ch) = line[i..].chars().next() {
+                                no_comments.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(ch) = line[i..].chars().next() {
+                        no_comments.push(ch);
+                        i += ch.len_utf8();
+                        if c == q {
+                            break;
+                        }
+                        had_inner = true;
+                    } else {
+                        break;
+                    }
+                }
+                if had_inner {
+                    no_strings.push('_');
+                }
+                no_strings.push(q as char);
+                continue;
+            }
+
+            if let Some(ch) = line[i..].chars().next() {
+                no_comments.push(ch);
+                no_strings.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        (no_comments, no_strings)
+    }
+}
+
+/// If `line[quote_pos..]` begins a valid Rust char literal (`'x'`, `'\n'`, `'\x7f'`, `'\u{1f600}'`),
+/// returns the byte index immediately after the closing `'`. Returns `None` for lifetimes (`'a`, `'static`).
+fn rust_char_literal_end(line: &str, quote_pos: usize) -> Option<usize> {
+    let rest = line.get(quote_pos + 1..)?;
+    if let Some(after_esc) = rest.strip_prefix('\\') {
+        let mut chars = after_esc.chars();
+        let esc = chars.next()?;
+        let consumed = match esc {
+            'x' => {
+                // \xNN'
+                let h1 = chars.next()?;
+                let h2 = chars.next()?;
+                if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                    return None;
+                }
+                if chars.next() != Some('\'') {
+                    return None;
+                }
+                1 + 1 + 2 + 1
+            }
+            'u' => {
+                // \u{HEX}'
+                if chars.next() != Some('{') {
+                    return None;
+                }
+                let mut len = 3; // \u{
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    len += ch.len_utf8();
+                    if ch == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if !(ch.is_ascii_hexdigit() || ch == '_') {
+                        return None;
+                    }
+                }
+                if !closed || chars.next() != Some('\'') {
+                    return None;
+                }
+                len + 1
+            }
+            other => {
+                if chars.next() != Some('\'') {
+                    return None;
+                }
+                1 + other.len_utf8() + 1
+            }
+        };
+        Some(quote_pos + 1 + consumed)
+    } else {
+        let mut chars = rest.chars();
+        let ch = chars.next()?;
+        if ch == '\'' || ch == '\n' || ch == '\r' {
+            return None;
+        }
+        if chars.next() == Some('\'') {
+            Some(quote_pos + 1 + ch.len_utf8() + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn paren_delta(code_no_strings: &str) -> i32 {
+    let mut delta: i32 = 0;
+    for b in code_no_strings.bytes() {
+        match b {
+            b'(' => delta = delta.saturating_add(1),
+            b')' => delta = delta.saturating_sub(1),
+            _ => {}
+        }
+    }
+    delta
+}
+
+/// Returns `true` if a declaration starting at `start` opens a `{` body before hitting a
+/// top-level `;` (preventing trait signatures, `#[cfg(test)] use ...;`, or brace-less calls
+/// from swallowing subsequent functions).
+fn has_opening_brace_before_semicolon(lines: &[&str], start: usize, lang: SourceLanguage) -> bool {
+    let mut san = LineSanitizer::new(lang);
+    let mut paren_depth: usize = 0;
+    let limit = (start + 24).min(lines.len());
+    for line in &lines[start..limit] {
+        let (_, ns) = san.sanitize_line(line);
+        for b in ns.bytes() {
+            match b {
+                b'(' => paren_depth = paren_depth.saturating_add(1),
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'{' if paren_depth == 0 => return true,
+                b';' if paren_depth == 0 => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if a call expression starting at `start` (e.g., `server.tool("x", async () => {`
+/// or `http.HandleFunc("/x", func(...) {`) contains an inline `{` block before the outer call closes.
+fn has_inline_brace_in_call(lines: &[&str], start: usize, lang: SourceLanguage) -> bool {
+    let mut san = LineSanitizer::new(lang);
+    let mut seen_paren = false;
+    let mut paren_depth: usize = 0;
+    let limit = (start + 8).min(lines.len());
+    for line in &lines[start..limit] {
+        let (_, ns) = san.sanitize_line(line);
+        for b in ns.bytes() {
+            match b {
+                b'(' => {
+                    seen_paren = true;
+                    paren_depth = paren_depth.saturating_add(1);
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if seen_paren && paren_depth == 0 {
+                        return false;
+                    }
+                }
+                b'{' => return true,
+                b';' if paren_depth == 0 => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether an inline Express/Fastify handler (`=>` or `function(...)`) opens a `{` block
+/// (vs a single-line brace-less expression arrow like `(req, res) => res.send("ok");`).
+fn inline_handler_opens_brace(
+    trimmed_no_str: &str,
+    lines: &[&str],
+    start: usize,
+    lang: SourceLanguage,
+) -> bool {
+    if let Some((_, after_arrow)) = trimmed_no_str.split_once("=>") {
+        let tail = after_arrow.trim();
+        if tail.starts_with('{') {
+            return true;
+        }
+        if !tail.is_empty() {
+            // Expression arrow on the same line (e.g., `=> res.send("ok");`)
+            return false;
+        }
+        // Arrow at end of line: peek next non-empty line
+        if let Some(next_line) = lines.get(start + 1) {
+            return next_line.trim_start().starts_with('{');
+        }
+        return false;
+    }
+    has_inline_brace_in_call(lines, start, lang)
+}
+
+/// Skips a `#[cfg(test)]` item cleanly: consumes a `{ ... }` block for `mod tests { ... }` or
+/// stops at the `;` line for `#[cfg(test)] use ...;` / `#[cfg(test)] mod tests;`.
+fn skip_rust_cfg_test_item(lines: &[&str], start: usize) -> usize {
+    if has_opening_brace_before_semicolon(lines, start, SourceLanguage::Rust) {
+        let (_, end_idx) = extract_brace_block(lines, start, true);
+        return end_idx.max(start + 1);
+    }
+    let mut san = LineSanitizer::new(SourceLanguage::Rust);
+    let mut idx = start;
+    while idx < lines.len() {
+        let (_, ns) = san.sanitize_line(lines[idx]);
+        idx += 1;
+        if ns.contains(';') {
+            break;
+        }
+    }
+    idx.max(start + 1)
+}
+
+fn k8s_role_grants_wildcard_or_secrets(val: &serde_json::Value) -> bool {
+    let Some(rules) = val.get("rules").and_then(|r| r.as_array()) else {
+        return false;
+    };
+    for rule in rules {
+        for field in ["verbs", "resources", "apiGroups"] {
+            if let Some(arr) = rule.get(field).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if s == "*" || s.eq_ignore_ascii_case("secrets") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn json_has_true_bool_key(val: &serde_json::Value, keys: &[&str]) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if keys.contains(&k.as_str()) && v.as_bool() == Some(true) {
+                    return true;
+                }
+                if json_has_true_bool_key(v, keys) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(|v| json_has_true_bool_key(v, keys)),
+        _ => false,
+    }
+}
+
+fn has_async_produce_verb(code_no_strings: &str) -> bool {
+    code_no_strings.contains("publish(")
+        || code_no_strings.contains("send(")
+        || code_no_strings.contains("produce(")
+        || code_no_strings.contains("enqueue(")
+        || code_no_strings.contains("xadd(")
+}
+
+fn has_async_consume_verb(code_no_strings: &str) -> bool {
+    code_no_strings.contains("subscribe(")
+        || code_no_strings.contains("consume(")
+        || code_no_strings.contains("consumer(")
+        || code_no_strings.contains("on_message(")
+        || code_no_strings.contains("listen(")
 }
 
 fn parse_actix_attr(attr: &str, fn_name: &str) -> Option<String> {
@@ -2609,15 +3480,19 @@ fn make_entry_id(rel: &str, route: &str) -> String {
 }
 
 fn sanitize_id(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | ':' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | ':' | '.') {
+            out.push(c);
+        } else if !c.is_ascii() {
+            let _ = write!(out, "_u{:x}_", c as u32);
+        } else {
+            out.push('_');
+        }
+    }
+    out
 }
 
 fn truncate_snippet(line: &str) -> String {

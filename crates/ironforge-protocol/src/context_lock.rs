@@ -4,7 +4,7 @@
 //! files, locked build/CI control files, MCP `tools/list` Merkle roots, allowed coding models,
 //! and per-version `PkgGate` quarantine policies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use intentseal_verify::canonicalize_jcs;
 use serde::{Deserialize, Serialize};
@@ -195,10 +195,16 @@ impl ContextLockV1 {
                 "build_control_files.globs must not be empty",
             ));
         }
+        let mut seen_rule_paths: BTreeSet<&str> = BTreeSet::new();
         for rule in &self.rules_files {
             if !is_safe_repo_relative_path(&rule.path) {
                 return Err(ProtocolError::InvalidContextLock(
                     "rules_files entry path must be a safe repository-relative path without `..` or absolute prefix",
+                ));
+            }
+            if !seen_rule_paths.insert(rule.path.as_str()) {
+                return Err(ProtocolError::InvalidContextLock(
+                    "rules_files contains duplicate path entry",
                 ));
             }
             if !is_valid_prefixed_digest(&rule.digest, BLAKE3_PREFIX) {
@@ -208,10 +214,16 @@ impl ContextLockV1 {
                 });
             }
         }
+        let mut seen_mcp_names: BTreeSet<&str> = BTreeSet::new();
         for mcp in &self.mcp_servers {
             if mcp.name.is_empty() || mcp.spiffe_id.is_empty() {
                 return Err(ProtocolError::InvalidContextLock(
                     "mcp_servers entry requires non-empty name and spiffe_id",
+                ));
+            }
+            if !seen_mcp_names.insert(mcp.name.as_str()) {
+                return Err(ProtocolError::InvalidContextLock(
+                    "mcp_servers contains duplicate server name",
                 ));
             }
             if !is_valid_prefixed_digest(&mcp.tools_list_merkle_root, BLAKE3_PREFIX) {
@@ -227,7 +239,7 @@ impl ContextLockV1 {
 
 fn is_safe_repo_relative_path(path: &str) -> bool {
     if path.is_empty()
-        || path.contains('\0')
+        || path.chars().any(char::is_control)
         || path.starts_with('/')
         || path.starts_with('\\')
         || path.contains(':')
@@ -235,6 +247,9 @@ fn is_safe_repo_relative_path(path: &str) -> bool {
         return false;
     }
     let normalized = path.replace('\\', "/");
+    if normalized.ends_with('/') {
+        return false;
+    }
     let mut has_normal = false;
     for seg in normalized.split('/') {
         if seg == ".." {

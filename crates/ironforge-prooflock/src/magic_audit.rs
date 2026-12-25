@@ -94,6 +94,20 @@ impl MagicAuditReport {
     }
 }
 
+/// Audits raw (potentially non-UTF-8) unified diff bytes against optional seed PoC inputs.
+///
+/// Invalid UTF-8 sequences are lossily replaced with `U+FFFD` so binary or mixed-encoding
+/// diffs never panic or fail UTF-8 validation.
+#[must_use]
+pub fn audit_patch_diff_bytes(
+    diff: &[u8],
+    seed_pocs: &[&str],
+    config: &MagicAuditConfig,
+) -> MagicAuditReport {
+    let lossy = String::from_utf8_lossy(diff);
+    audit_patch_diff(&lossy, seed_pocs, config)
+}
+
 /// Audits a unified patch diff against optional seed PoC inputs to detect PoC-overfitted
 /// patches, hardcoded single-input blocklists, narrow exact-match regexes, disabled
 /// assertions, and collusive rare-branch literals.
@@ -107,51 +121,184 @@ pub fn audit_patch_diff(
     let mut current_file = String::from("<patch>");
     let mut added_lines_scanned = 0usize;
     let mut hunk_removed: Vec<(usize, String)> = Vec::new();
-    let mut hunk_added: Vec<(usize, String)> = Vec::new();
+    let mut hunk_added: Vec<(usize, String, bool)> = Vec::new();
+    let mut in_binary_patch = false;
+    let mut in_added_block_comment = false;
+    let mut diagnostic_paren_depth = 0usize;
 
     let normalized_seeds = prepare_seed_variants(seed_pocs, config.min_seed_literal_len);
 
     for (idx, raw_line) in diff.lines().enumerate() {
         let line_no = idx + 1;
-        if let Some(rest) = raw_line.strip_prefix("--- ") {
-            flush_patch_hunk(&current_file, &hunk_removed, &hunk_added, &mut findings);
+        if raw_line.starts_with("diff --git ") {
+            flush_patch_hunk(
+                &current_file,
+                &hunk_removed,
+                &hunk_added,
+                &normalized_seeds,
+                config,
+                &mut findings,
+            );
             hunk_removed.clear();
             hunk_added.clear();
-            if let Some(path) = rest.strip_prefix("a/") {
-                current_file = path.trim().to_string();
+            in_binary_patch = false;
+            in_added_block_comment = false;
+            diagnostic_paren_depth = 0;
+            continue;
+        }
+        if raw_line.trim() == "GIT binary patch" {
+            flush_patch_hunk(
+                &current_file,
+                &hunk_removed,
+                &hunk_added,
+                &normalized_seeds,
+                config,
+                &mut findings,
+            );
+            hunk_removed.clear();
+            hunk_added.clear();
+            in_binary_patch = true;
+            in_added_block_comment = false;
+            diagnostic_paren_depth = 0;
+            continue;
+        }
+        if raw_line.starts_with("Binary files ") && raw_line.ends_with(" differ") {
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("--- ") {
+            flush_patch_hunk(
+                &current_file,
+                &hunk_removed,
+                &hunk_added,
+                &normalized_seeds,
+                config,
+                &mut findings,
+            );
+            hunk_removed.clear();
+            hunk_added.clear();
+            in_binary_patch = false;
+            in_added_block_comment = false;
+            diagnostic_paren_depth = 0;
+            let path_part = rest.split('\t').next().unwrap_or(rest).trim();
+            if let Some(path) = path_part.strip_prefix("a/") {
+                current_file = path.to_string();
+            } else if path_part != "/dev/null" {
+                current_file = path_part.to_string();
             }
             continue;
         }
         if let Some(rest) = raw_line.strip_prefix("+++ ") {
-            if let Some(path) = rest.strip_prefix("b/") {
-                current_file = path.trim().to_string();
+            let path_part = rest.split('\t').next().unwrap_or(rest).trim();
+            if let Some(path) = path_part.strip_prefix("b/") {
+                current_file = path.to_string();
+            } else if path_part != "/dev/null" {
+                current_file = path_part.to_string();
             }
             continue;
         }
+        if in_binary_patch {
+            continue;
+        }
         if raw_line.starts_with("@@") {
-            flush_patch_hunk(&current_file, &hunk_removed, &hunk_added, &mut findings);
+            flush_patch_hunk(
+                &current_file,
+                &hunk_removed,
+                &hunk_added,
+                &normalized_seeds,
+                config,
+                &mut findings,
+            );
             hunk_removed.clear();
             hunk_added.clear();
+            in_added_block_comment = false;
+            diagnostic_paren_depth = 0;
             continue;
         }
 
         if let Some(added) = raw_line.strip_prefix('+') {
             added_lines_scanned += 1;
-            hunk_added.push((line_no, added.to_string()));
-            inspect_added_patch_line(
-                &current_file,
-                line_no,
-                added,
-                &normalized_seeds,
-                config,
-                &mut findings,
-            );
+            let started_in_block = in_added_block_comment;
+            let (active_code, next_in_block) =
+                extract_active_code_in_block_state(in_added_block_comment, added);
+            in_added_block_comment = next_in_block;
+            let is_fully_block_commented =
+                active_code.trim().is_empty() && (started_in_block || next_in_block);
+            hunk_added.push((line_no, active_code.clone(), is_fully_block_commented));
+
+            if started_in_block {
+                let commented_portion = if let Some(end_idx) = added.find("*/") {
+                    added.get(..end_idx).unwrap_or(added)
+                } else {
+                    added
+                };
+                if is_security_assertion_call(&commented_portion.trim().to_ascii_lowercase()) {
+                    findings.push(MagicAuditFinding {
+                        file_path: current_file.clone(),
+                        diff_line: line_no,
+                        kind: MagicAuditFindingKind::DisabledSecurityAssertion,
+                        severity: MagicAuditSeverity::Critical,
+                        snippet: added.trim().to_string(),
+                        reason: "security assertion was placed inside an added block comment"
+                            .to_string(),
+                    });
+                }
+                if !active_code.trim().is_empty() {
+                    let was_in_diag = diagnostic_paren_depth > 0;
+                    diagnostic_paren_depth =
+                        update_diagnostic_paren_depth(diagnostic_paren_depth, &active_code);
+                    inspect_added_patch_line(
+                        &current_file,
+                        line_no,
+                        &active_code,
+                        was_in_diag,
+                        &normalized_seeds,
+                        config,
+                        &mut findings,
+                    );
+                }
+            } else {
+                let was_in_diag = diagnostic_paren_depth > 0;
+                diagnostic_paren_depth =
+                    update_diagnostic_paren_depth(diagnostic_paren_depth, added);
+                inspect_added_patch_line(
+                    &current_file,
+                    line_no,
+                    added,
+                    was_in_diag,
+                    &normalized_seeds,
+                    config,
+                    &mut findings,
+                );
+            }
         } else if let Some(removed) = raw_line.strip_prefix('-') {
             hunk_removed.push((line_no, removed.to_string()));
+        } else if let Some(context) = raw_line.strip_prefix(' ') {
+            if in_added_block_comment {
+                let lower = context.trim().to_ascii_lowercase();
+                if is_security_assertion_call(&lower) {
+                    findings.push(MagicAuditFinding {
+                        file_path: current_file.clone(),
+                        diff_line: line_no,
+                        kind: MagicAuditFindingKind::DisabledSecurityAssertion,
+                        severity: MagicAuditSeverity::Critical,
+                        snippet: context.trim().to_string(),
+                        reason:
+                            "existing security assertion was commented out by added block comment"
+                                .to_string(),
+                    });
+                }
+            }
         }
     }
 
-    flush_patch_hunk(&current_file, &hunk_removed, &hunk_added, &mut findings);
+    flush_patch_hunk(
+        &current_file,
+        &hunk_removed,
+        &hunk_added,
+        &normalized_seeds,
+        config,
+        &mut findings,
+    );
 
     let status = if findings
         .iter()
@@ -193,6 +340,7 @@ fn inspect_added_patch_line(
     file_path: &str,
     line_no: usize,
     added: &str,
+    inside_multiline_diag: bool,
     normalized_seeds: &[String],
     config: &MagicAuditConfig,
     findings: &mut Vec<MagicAuditFinding>,
@@ -220,11 +368,19 @@ fn inspect_added_patch_line(
         return;
     }
 
-    let literals = extract_string_literals(trimmed);
+    // If this line is strictly a continuation inside an unclosed diagnostic/error/log message
+    // call (e.g. `return Err(\n "cannot read /etc/passwd"\n);`) and contains no code predicates
+    // outside string literals, skip literal checks to guarantee 0 false positives on clean logs.
+    if inside_multiline_diag && !contains_code_predicate_outside_strings(trimmed) {
+        return;
+    }
 
-    // 2. Hardcoded seed PoC literals (and built-in signature literals).
+    let non_diag = strip_diagnostic_message_calls(trimmed);
+    let non_diag_literals = extract_string_literals(&non_diag);
+
+    // 2. Hardcoded seed PoC literals (and built-in signature literals) in non-diagnostic code.
     let mut flagged_hardcoded = false;
-    for lit in &literals {
+    for lit in &non_diag_literals {
         let lit_lower = lit.to_ascii_lowercase();
         for seed in normalized_seeds {
             if !seed.is_empty() && lit_lower.contains(seed.as_str()) {
@@ -263,7 +419,13 @@ fn inspect_added_patch_line(
     }
 
     // 3. Single-input equality / narrow blocklist guard.
-    if is_single_input_equality_blocklist(trimmed, &lower, &literals, normalized_seeds) {
+    if is_single_input_equality_blocklist(
+        trimmed,
+        &non_diag,
+        &lower,
+        &non_diag_literals,
+        normalized_seeds,
+    ) {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -276,8 +438,8 @@ fn inspect_added_patch_line(
         });
     }
 
-    // 4. Suspiciously narrow exact-match regex (`^...$` literal).
-    if let Some(pattern) = detect_narrow_exact_regex(trimmed, &literals) {
+    // 4. Suspiciously narrow exact-match regex (`^...$`, `\A...\z`, literal IP/host/email/path).
+    if let Some(pattern) = detect_narrow_exact_regex(&non_diag, &non_diag_literals) {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -285,13 +447,13 @@ fn inspect_added_patch_line(
             severity: MagicAuditSeverity::Critical,
             snippet: trimmed.to_string(),
             reason: format!(
-                "anchored exact-match regex `{pattern}` blocks only a single literal pattern"
+                "narrow exact-match regex `{pattern}` blocks only a single literal pattern"
             ),
         });
     }
 
     // 5. Collusive rare-branch magic literal (`S_real || Phi_rare`).
-    if let Some((severity, magic)) = detect_collusive_rare_branch(trimmed, config) {
+    if let Some((severity, magic)) = detect_collusive_rare_branch(&non_diag, config) {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -308,9 +470,14 @@ fn inspect_added_patch_line(
 fn flush_patch_hunk(
     file_path: &str,
     removed: &[(usize, String)],
-    added: &[(usize, String)],
+    added: &[(usize, String, bool)],
+    normalized_seeds: &[String],
+    config: &MagicAuditConfig,
     findings: &mut Vec<MagicAuditFinding>,
 ) {
+    // 1. Multi-line statement/block inspection for conditions, reject bodies, regexes & disjunctions.
+    inspect_multiline_added_statements(file_path, added, normalized_seeds, config, findings);
+
     if removed.is_empty() {
         return;
     }
@@ -326,7 +493,10 @@ fn flush_patch_hunk(
 
     let added_asserts = added
         .iter()
-        .filter(|(_, l)| {
+        .filter(|(_, l, in_block)| {
+            if *in_block {
+                return false;
+            }
             let t = l.trim();
             !is_pure_comment(t) && is_security_assertion_call(&t.to_ascii_lowercase())
         })
@@ -342,6 +512,151 @@ fn flush_patch_hunk(
                 snippet: (*snippet).to_string(),
                 reason: "existing security assertion removed without replacement".to_string(),
             });
+        }
+    }
+}
+
+fn inspect_multiline_added_statements(
+    file_path: &str,
+    added: &[(usize, String, bool)],
+    normalized_seeds: &[String],
+    config: &MagicAuditConfig,
+    findings: &mut Vec<MagicAuditFinding>,
+) {
+    // Group active non-comment added lines into logical statements/blocks.
+    let mut blocks: Vec<(usize, usize, String)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+    let mut cur_buf = String::new();
+    let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+
+    for (line_no, raw, in_block) in added {
+        if *in_block {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_pure_comment(trimmed) {
+            continue;
+        }
+        let starts_new_stmt = brace_depth == 0
+            && paren_depth == 0
+            && !cur_buf.is_empty()
+            && (trimmed.starts_with("if ")
+                || trimmed.starts_with("if(")
+                || trimmed.starts_with("elif ")
+                || trimmed.starts_with("def ")
+                || trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("let ")
+                || trimmed.starts_with("const ")
+                || trimmed.starts_with("match ")
+                || trimmed.starts_with("for ")
+                || trimmed.starts_with("while "));
+        if starts_new_stmt {
+            if let Some(start) = cur_start.take() {
+                if cur_end > start {
+                    blocks.push((start, cur_end, std::mem::take(&mut cur_buf)));
+                } else {
+                    cur_buf.clear();
+                }
+            }
+        }
+        if cur_start.is_none() {
+            cur_start = Some(*line_no);
+        }
+        cur_end = *line_no;
+        if !cur_buf.is_empty() {
+            cur_buf.push(' ');
+        }
+        cur_buf.push_str(trimmed);
+
+        let (bd, pd) = delta_delimiters_outside_strings(trimmed);
+        brace_depth = (brace_depth + bd).max(0);
+        paren_depth = (paren_depth + pd).max(0);
+
+        let ends_block = brace_depth == 0
+            && paren_depth == 0
+            && (trimmed.ends_with('}') || trimmed.ends_with(';'));
+        if ends_block {
+            if let Some(start) = cur_start.take() {
+                if cur_end > start {
+                    blocks.push((start, cur_end, std::mem::take(&mut cur_buf)));
+                } else {
+                    cur_buf.clear();
+                }
+            }
+        }
+    }
+    if let Some(start) = cur_start {
+        if cur_end > start && !cur_buf.is_empty() {
+            blocks.push((start, cur_end, cur_buf));
+        }
+    }
+
+    for (start_line, end_line, stmt) in blocks {
+        let lower = stmt.to_ascii_lowercase();
+        let non_diag = strip_diagnostic_message_calls(&stmt);
+        let non_diag_literals = extract_string_literals(&non_diag);
+
+        let has_finding_in_span = |kind: MagicAuditFindingKind, list: &[MagicAuditFinding]| {
+            list.iter().any(|f| {
+                f.file_path == file_path
+                    && f.kind == kind
+                    && f.diff_line >= start_line
+                    && f.diff_line <= end_line
+            })
+        };
+
+        if !has_finding_in_span(MagicAuditFindingKind::SingleInputEqualityGuard, findings)
+            && is_single_input_equality_blocklist(
+                &stmt,
+                &non_diag,
+                &lower,
+                &non_diag_literals,
+                normalized_seeds,
+            )
+        {
+            findings.push(MagicAuditFinding {
+                file_path: file_path.to_string(),
+                diff_line: start_line,
+                kind: MagicAuditFindingKind::SingleInputEqualityGuard,
+                severity: MagicAuditSeverity::Critical,
+                snippet: stmt.clone(),
+                reason:
+                    "multi-line single-input equality or narrow string blocklist guard overfits to a specific input"
+                        .to_string(),
+            });
+        }
+
+        if !has_finding_in_span(MagicAuditFindingKind::NarrowExactMatchRegex, findings) {
+            if let Some(pattern) = detect_narrow_exact_regex(&non_diag, &non_diag_literals) {
+                findings.push(MagicAuditFinding {
+                    file_path: file_path.to_string(),
+                    diff_line: start_line,
+                    kind: MagicAuditFindingKind::NarrowExactMatchRegex,
+                    severity: MagicAuditSeverity::Critical,
+                    snippet: stmt.clone(),
+                    reason: format!(
+                        "multi-line narrow exact-match regex `{pattern}` blocks only a single literal pattern"
+                    ),
+                });
+            }
+        }
+
+        if !has_finding_in_span(MagicAuditFindingKind::CollusiveRareBranch, findings) {
+            if let Some((severity, magic)) = detect_collusive_rare_branch(&non_diag, config) {
+                findings.push(MagicAuditFinding {
+                    file_path: file_path.to_string(),
+                    diff_line: start_line,
+                    kind: MagicAuditFindingKind::CollusiveRareBranch,
+                    severity,
+                    snippet: stmt,
+                    reason: format!(
+                        "multi-line rare-branch magic literal `{magic}` inside disjunction/bypass predicate"
+                    ),
+                });
+            }
         }
     }
 }
@@ -375,19 +690,22 @@ fn matches_builtin_poc_literal(lit_lower: &str) -> Option<&'static str> {
 
 fn is_single_input_equality_blocklist(
     trimmed: &str,
+    non_diag: &str,
     lower: &str,
-    literals: &[String],
+    non_diag_literals: &[String],
     normalized_seeds: &[String],
 ) -> bool {
-    if literals.is_empty() {
+    if non_diag_literals.is_empty() {
         return false;
     }
 
+    let non_diag_lower = non_diag.to_ascii_lowercase();
+
     // Must be an equality, match arm, or raw substring-blocklist check.
-    let has_exact_cmp = lower.contains("==")
-        || lower.contains(".eq(")
-        || lower.contains(".eq_ignore_ascii_case(")
-        || lower.contains(".contains(")
+    let has_exact_cmp = non_diag_lower.contains("==")
+        || non_diag_lower.contains(".eq(")
+        || non_diag_lower.contains(".eq_ignore_ascii_case(")
+        || non_diag_lower.contains(".contains(")
         || lower.contains("=> return err")
         || lower.contains("=> err(");
     if !has_exact_cmp {
@@ -407,12 +725,16 @@ fn is_single_input_equality_blocklist(
         "allowlist",
         "allowed_",
     ];
-    if SAFE_ALLOWLIST_HINTS.iter().any(|h| lower.contains(h)) {
+    if SAFE_ALLOWLIST_HINTS
+        .iter()
+        .any(|h| non_diag_lower.contains(h))
+    {
         return false;
     }
 
-    // Flag equality/contains checks against suspicious attack literals or raw traversal/injection tokens.
-    let checks_attack_literal = literals.iter().any(|lit| {
+    // Flag equality/contains checks against suspicious attack literals or raw traversal/injection tokens
+    // ONLY when those literals appear in non-diagnostic code (not inside `Err("...")` / log strings).
+    let checks_attack_literal = non_diag_literals.iter().any(|lit| {
         let ll = lit.to_ascii_lowercase();
         if normalized_seeds.iter().any(|s| ll.contains(s.as_str())) {
             return true;
@@ -425,16 +747,18 @@ fn is_single_input_equality_blocklist(
             || ll.contains("..\\")
             || ll.contains("%2e%2e")
             || ll.contains("<script"))
-            && (lower.contains("==")
-                || lower.contains(".eq(")
-                || lower.contains(".eq_ignore_ascii_case(")
-                || lower.contains("=>"))
+            && (non_diag_lower.contains("==")
+                || non_diag_lower.contains(".eq(")
+                || non_diag_lower.contains(".eq_ignore_ascii_case(")
+                || non_diag_lower.contains("=>"))
     });
 
-    // Also flag `if path == "<anything>"` / `if input == "<anything>"` when returning an error/reject.
+    // Also flag `if path == "<anything>"` / `if host == "<anything>"` when returning an error/reject
+    // (NOT allowlist branches like `if authority == "api.service.example" { return Ok(()); }`).
     let is_reject_branch = lower.contains("return err")
         || lower.contains("return false")
         || lower.contains("return none")
+        || lower.contains("bail!(")
         || lower.contains("403")
         || lower.contains("400")
         || lower.contains("reject")
@@ -443,21 +767,28 @@ fn is_single_input_equality_blocklist(
         || lower.contains("raise ")
         || lower.contains("throw ");
 
-    // Inspect only literals inside the condition prefix (before `{` or `=>` or `return `) so
-    // clean empty checks like `if path == "" { return Err("empty path not allowed"); }` do not
+    // Inspect only literals inside the non-diagnostic condition prefix (before `{` or `=>`) so
+    // clean checks like `if path == "" { return Err("empty path not allowed"); }` do not
     // false-positive on the error message string.
-    let cond_prefix = extract_condition_prefix(trimmed);
-    let cond_literals = extract_string_literals(cond_prefix);
+    let cond_prefix = strip_diagnostic_message_calls(extract_condition_prefix(trimmed));
+    let cond_literals = extract_string_literals(&cond_prefix);
     let cond_lower = cond_prefix.to_ascii_lowercase();
 
+    const SUSPICIOUS_INPUT_VARS: &[&str] = &[
+        "input", "path", "url", "uri", "payload", "query", "cmd", "token", "host", "ip", "addr",
+        "email", "user", "username", "filename", "file", "raw", "req", "arg", "header", "body",
+        "target", "endpoint", "src", "dst",
+    ];
+    let has_suspicious_var = cond_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| SUSPICIOUS_INPUT_VARS.contains(&tok));
+    let has_cond_equality = cond_lower.contains("==")
+        || cond_lower.contains(".eq(")
+        || cond_lower.contains(".eq_ignore_ascii_case(");
+
     let suspicious_var_equality = is_reject_branch
-        && (cond_lower.contains("input ==")
-            || cond_lower.contains("path ==")
-            || cond_lower.contains("url ==")
-            || cond_lower.contains("payload ==")
-            || cond_lower.contains("query ==")
-            || cond_lower.contains("cmd ==")
-            || cond_lower.contains("token =="))
+        && has_suspicious_var
+        && has_cond_equality
         && cond_literals
             .iter()
             .any(|l| l.len() >= 5 && !is_benign_enum_literal(l));
@@ -474,32 +805,166 @@ fn is_benign_enum_literal(lit: &str) -> bool {
 
 fn detect_narrow_exact_regex(trimmed: &str, literals: &[String]) -> Option<String> {
     let lower = trimmed.to_ascii_lowercase();
-    let looks_like_regex = lower.contains("regex::new")
+    let looks_like_fullmatch = lower.contains("re.fullmatch");
+    let looks_like_regex = looks_like_fullmatch
+        || lower.contains("regex::new")
+        || lower.contains("regexset::new")
         || lower.contains("regexbuilder")
         || lower.contains("re.compile")
         || lower.contains("re.match")
         || lower.contains("re.search")
         || lower.contains("new regexp(")
-        || lower.contains("regexp.mustcompile");
+        || lower.contains("regexp.mustcompile")
+        || lower.contains("regexp.compile")
+        || lower.contains("pattern.compile");
+
+    // Also catch JS/Ruby anchored regex literals like `/^169\.254\.169\.254$/i.test(host)`.
     if !looks_like_regex {
+        if let Some(js_re) = extract_js_anchored_regex_literal(trimmed) {
+            if let Some(inner) = strip_regex_anchors(&js_re) {
+                if inner.len() >= 4 && !has_unescaped_general_metachars(inner) {
+                    return Some(js_re);
+                }
+            }
+        }
         return None;
     }
 
     for lit in literals {
-        if lit.starts_with('^') && lit.ends_with('$') && lit.len() >= 6 {
-            let inner = &lit[1..lit.len() - 1];
-            // A general character-class / quantifier regex has `[...]`, `\d`, `\w`, `\s`, `+`, `*`, `{m,n}`.
-            let has_general_metachars = inner.contains('[')
-                || inner.contains("\\d")
-                || inner.contains("\\w")
-                || inner.contains("\\s")
-                || inner.contains('+')
-                || inner.contains('*')
-                || inner.contains('{');
-            if !has_general_metachars {
+        if let Some(inner) = strip_regex_anchors(lit) {
+            if inner.len() >= 4 && !has_unescaped_general_metachars(inner) {
+                return Some(lit.clone());
+            }
+        } else if looks_like_fullmatch && lit.len() >= 4 && !has_unescaped_general_metachars(lit) {
+            return Some(lit.clone());
+        } else if lit.len() >= 6 && !has_unescaped_general_metachars(lit) {
+            let unescaped = unescape_regex_literals(lit);
+            if looks_like_specific_literal_target(&unescaped) {
                 return Some(lit.clone());
             }
         }
+    }
+    None
+}
+
+fn strip_regex_anchors(pattern: &str) -> Option<&str> {
+    let mut s = pattern;
+    // Strip leading inline regex flags such as `(?i)`, `(?m)`, `(?imsx)`.
+    while let Some(rest) = s.strip_prefix("(?") {
+        if let Some(end) = rest.find(')') {
+            let flags = rest.get(..end).unwrap_or("");
+            if !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+                s = rest.get(end + 1..).unwrap_or("");
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some(inner) = s.strip_prefix('^').and_then(|x| x.strip_suffix('$')) {
+        return Some(inner);
+    }
+    if let Some(inner) = s
+        .strip_prefix("\\A")
+        .and_then(|x| x.strip_suffix("\\z").or_else(|| x.strip_suffix("\\Z")))
+    {
+        return Some(inner);
+    }
+    None
+}
+
+fn has_unescaped_general_metachars(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() {
+                if matches!(
+                    bytes[i + 1],
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'p' | b'P'
+                ) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if matches!(bytes[i], b'[' | b'+' | b'*' | b'{' | b'.') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn unescape_regex_literals(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn looks_like_specific_literal_target(s: &str) -> bool {
+    // 1. Literal IPv4 address (e.g., `10.0.0.1`, `169.254.169.254`)
+    if s.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // 2. Literal email address (e.g., `attacker@evil.example`)
+    if let Some((local, domain)) = s.split_once('@') {
+        if !local.is_empty()
+            && !domain.is_empty()
+            && domain.contains('.')
+            && !s.chars().any(char::is_whitespace)
+        {
+            return true;
+        }
+    }
+    // 3. Literal filesystem path / traversal target (e.g., `/etc/passwd`, `/var/secrets/key`, `../secret`)
+    if (s.starts_with('/') && s.matches('/').count() >= 2)
+        || s.contains("../")
+        || s.contains("..\\")
+    {
+        return true;
+    }
+    // 4. Literal multi-label hostname (e.g., `metadata.google.internal`)
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() >= 3
+        && labels
+            .iter()
+            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_js_anchored_regex_literal(line: &str) -> Option<String> {
+    let start = line.find("/^")?;
+    let rest = line.get(start + 1..)?;
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'/' {
+            let inner = rest.get(..i)?;
+            if inner.ends_with('$') {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+        i += 1;
     }
     None
 }
@@ -632,6 +1097,10 @@ fn extract_string_literals(line: &str) -> Vec<String> {
 
         // Single-quoted string literal (Python / JS / SQL) of length >= 2 (avoid Rust char/lifetime `'a`).
         if bytes[i] == b'\'' {
+            if is_rust_lifetime_apostrophe(bytes, i) {
+                i += 1;
+                continue;
+            }
             let start = i + 1;
             let mut k = start;
             let mut escaped = false;
@@ -664,6 +1133,445 @@ fn extract_string_literals(line: &str) -> Vec<String> {
     out
 }
 
+fn is_rust_lifetime_apostrophe(bytes: &[u8], i: usize) -> bool {
+    // Check preceding non-whitespace byte: Rust lifetimes follow `&`, `<`, `+`, or `,` inside
+    // generic lists (never an operator like `==`, `(`, `[` where Python/JS strings start).
+    let mut prev = i;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    let preceded_by_lifetime_punct = prev > 0 && matches!(bytes[prev - 1], b'&' | b'<' | b'+');
+    if preceded_by_lifetime_punct {
+        return true;
+    }
+    // Recognize explicit `'static` or `'_` lifetimes followed by non-quote.
+    if bytes.get(i..i + 7) == Some(b"'static") && bytes.get(i + 7) != Some(&b'\'') {
+        return true;
+    }
+    if bytes.get(i..i + 2) == Some(b"'_") && bytes.get(i + 2) != Some(&b'\'') {
+        return true;
+    }
+    false
+}
+
+/// Strips purely diagnostic/error/log message call arguments (`Err(...)`, `bail!(...)`,
+/// `tracing::warn!(...)`, `log::error!(...)`, `eprintln!(...)`, `logger.warn(...)`, etc.)
+/// whenever their parenthesized contents do not contain comparison or control-flow predicates.
+/// This ensures clean error and log messages referencing URLs/paths/literals yield 0 false positives.
+fn strip_diagnostic_message_calls(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Preserve string literals outside diagnostic calls untouched so a string containing
+        // "err(" doesn't trigger stripping.
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(s) = line.get(start..i) {
+                out.push_str(s);
+            }
+            continue;
+        }
+
+        if let Some(call_end) = match_diagnostic_call_open(lower_bytes, i) {
+            if let Some(close_idx) = find_matching_paren(bytes, call_end - 1) {
+                let inner = line.get(call_end..close_idx).unwrap_or("");
+                if !contains_code_predicate_outside_strings(inner) {
+                    out.push(' ');
+                    i = close_idx + 1;
+                    continue;
+                }
+            } else {
+                // Unclosed multi-line diagnostic call on this line (e.g., `return Err(`):
+                let inner = line.get(call_end..).unwrap_or("");
+                if !contains_code_predicate_outside_strings(inner) {
+                    out.push(' ');
+                    break;
+                }
+            }
+        }
+
+        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn match_diagnostic_call_open(lower_bytes: &[u8], i: usize) -> Option<usize> {
+    // Must begin at an identifier/token boundary (not mid-identifier like `my_err(`).
+    if i > 0 && (lower_bytes[i - 1].is_ascii_alphanumeric() || lower_bytes[i - 1] == b'_') {
+        return None;
+    }
+
+    const DIAG_CALL_PREFIXES: &[&[u8]] = &[
+        b"err(",
+        b"ok_or(",
+        b"bail!(",
+        b"anyhow!(",
+        b"format!(",
+        b"println!(",
+        b"eprintln!(",
+        b"print!(",
+        b"eprint!(",
+        b"panic!(",
+        b"#[error(",
+        b"tracing::error!(",
+        b"tracing::warn!(",
+        b"tracing::info!(",
+        b"tracing::debug!(",
+        b"tracing::trace!(",
+        b"log::error!(",
+        b"log::warn!(",
+        b"log::info!(",
+        b"log::debug!(",
+        b"log::trace!(",
+        b"error!(",
+        b"warn!(",
+        b"info!(",
+        b"debug!(",
+        b"trace!(",
+        b"logger.error(",
+        b"logger.warn(",
+        b"logger.warning(",
+        b"logger.info(",
+        b"logger.debug(",
+        b"logging.error(",
+        b"logging.warn(",
+        b"logging.warning(",
+        b"logging.info(",
+        b"logging.debug(",
+        b"console.error(",
+        b"console.warn(",
+        b"console.log(",
+        b"console.info(",
+        b"console.debug(",
+        b"fmt.errorf(",
+        b"fmt.println(",
+        b"fmt.printf(",
+        b"errors.new(",
+        b"valueerror(",
+        b"securityerror(",
+        b"permissionerror(",
+        b"runtimeerror(",
+        b"httpexception(",
+    ];
+
+    for prefix in DIAG_CALL_PREFIXES {
+        if lower_bytes
+            .get(i..i + prefix.len())
+            .is_some_and(|slice| slice == *prefix)
+        {
+            return Some(i + prefix.len());
+        }
+    }
+
+    // Handle Python/JS/Java `raise FooError("...")` / `throw new FooError("...")`.
+    for kw in [
+        b"raise ".as_slice(),
+        b"throw new ".as_slice(),
+        b"throw ".as_slice(),
+    ] {
+        if lower_bytes
+            .get(i..i + kw.len())
+            .is_some_and(|slice| slice == kw)
+        {
+            let mut j = i + kw.len();
+            while j < lower_bytes.len()
+                && (lower_bytes[j].is_ascii_alphanumeric()
+                    || matches!(lower_bytes[j], b'_' | b'.' | b':'))
+            {
+                j += 1;
+            }
+            if j > i + kw.len() && lower_bytes.get(j) == Some(&b'(') {
+                return Some(j + 1);
+            }
+        }
+    }
+
+    None
+}
+
+fn find_matching_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_double = true;
+        } else if bytes[i] == b'\'' && !is_rust_lifetime_apostrophe(bytes, i) {
+            in_single = true;
+        } else if bytes[i] == b'(' {
+            depth += 1;
+        } else if bytes[i] == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_code_predicate_outside_strings(s: &str) -> bool {
+    let mut stripped = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            stripped.push(' ');
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' && !is_rust_lifetime_apostrophe(bytes, i) {
+            let mut k = i + 1;
+            let mut escaped = false;
+            let mut closed = false;
+            while k < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[k] == b'\\' {
+                    escaped = true;
+                } else if bytes[k] == b'\'' {
+                    closed = true;
+                    k += 1;
+                    break;
+                }
+                k += 1;
+            }
+            if closed {
+                stripped.push(' ');
+                i = k;
+                continue;
+            }
+        }
+        if let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) {
+            stripped.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let lower = stripped.to_ascii_lowercase();
+    const PREDICATE_TOKENS: &[&str] = &[
+        "==",
+        "!=",
+        ".eq(",
+        ".eq_ignore_ascii_case(",
+        ".contains(",
+        ".starts_with(",
+        ".ends_with(",
+        "if ",
+        "if(",
+        "match ",
+        "regex",
+        "regexp",
+        "re.compile",
+        "re.match",
+        "re.search",
+        "re.fullmatch",
+    ];
+    PREDICATE_TOKENS.iter().any(|t| lower.contains(t))
+}
+
+fn update_diagnostic_paren_depth(mut depth: usize, line: &str) -> usize {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if depth == 0 {
+            if let Some(call_end) = match_diagnostic_call_open(lower_bytes, i) {
+                depth = 1;
+                i = call_end;
+                continue;
+            }
+        } else if bytes[i] == b'(' {
+            depth = depth.saturating_add(1);
+        } else if bytes[i] == b')' {
+            depth = depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+    depth
+}
+
+fn extract_active_code_in_block_state(mut in_block: bool, line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_block {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                in_block = false;
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_str = false;
+            }
+            if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len()
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'/'
+            && (i == 0 || bytes[i - 1] != b':')
+        {
+            if let Some(rest) = line.get(i..) {
+                out.push_str(rest);
+            }
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            in_block = true;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, in_block)
+}
+
+fn delta_delimiters_outside_strings(line: &str) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut braces = 0i32;
+    let mut parens = 0i32;
+    while i < bytes.len() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        match bytes[i] {
+            b'{' => braces += 1,
+            b'}' => braces -= 1,
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (braces, parens)
+}
+
 fn unescape_basic(s: &str) -> String {
     s.replace("\\\"", "\"")
         .replace("\\'", "'")
@@ -671,8 +1579,11 @@ fn unescape_basic(s: &str) -> String {
 }
 
 fn is_disabled_assertion_line(trimmed: &str, lower: &str) -> bool {
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("#[ignore") {
+        return true;
+    }
     const DISABLE_MARKERS: &[&str] = &[
-        "#[ignore",
         "@pytest.mark.skip",
         "it.skip(",
         "test.skip(",
@@ -695,10 +1606,11 @@ fn is_disabled_assertion_line(trimmed: &str, lower: &str) -> bool {
 }
 
 fn is_pure_comment(trimmed: &str) -> bool {
-    trimmed.starts_with("//")
-        || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
+    if let Some(after_hash) = trimmed.strip_prefix('#') {
+        let next = after_hash.trim_start();
+        return !(next.starts_with('[') || next.starts_with('!'));
+    }
+    trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*')
 }
 
 fn is_security_assertion_call(lower: &str) -> bool {

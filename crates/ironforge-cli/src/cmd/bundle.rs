@@ -472,6 +472,9 @@ pub fn assemble_bundle_from_repo(
 }
 
 fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
+    if args.subject.trim().is_empty() {
+        bail!("--subject must not be empty");
+    }
     let start = Instant::now();
     let signing_key = keys::load_signing_key(&args.sign_key)?;
     let verifying_key = signing_key.verifying_key();

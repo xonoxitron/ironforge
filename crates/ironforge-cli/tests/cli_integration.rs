@@ -961,3 +961,594 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
         "bundle create must reject TR39 hostile rules"
     );
 }
+
+#[test]
+fn cli_strict_exit_codes_and_0600_overwrite_of_0644_secret_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Repo with ONLY a MEDIUM finding (`Dockerfile` running `npm install` without --ignore-scripts).
+    let med_repo = tmp.path().join("medium-only-repo");
+    fs::create_dir_all(&med_repo).expect("mkdir");
+    fs::write(
+        med_repo.join("Dockerfile"),
+        "FROM node:22-slim\nRUN npm install\n",
+    )
+    .expect("write dockerfile");
+
+    let doc_default = run_cli(&["doctor", med_repo.to_str().unwrap(), "--json"]);
+    assert_eq!(doc_default.status.code(), Some(0));
+    let jdd = parse_stdout_json(&doc_default);
+    assert_eq!(jdd["grade"], "WARN");
+    assert_eq!(jdd["passed"], true);
+    assert!(jdd["summary"]["medium"].as_u64().unwrap() >= 1);
+
+    let doc_strict = run_cli(&["doctor", med_repo.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(doc_strict.status.code(), Some(1));
+    let jds = parse_stdout_json(&doc_strict);
+    assert_eq!(jds["grade"], "FAIL");
+    assert_eq!(jds["passed"], false);
+
+    let ver_default = run_cli(&["verify", med_repo.to_str().unwrap(), "--json"]);
+    assert_eq!(ver_default.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&ver_default)["passed"], true);
+
+    let ver_strict = run_cli(&["verify", med_repo.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(ver_strict.status.code(), Some(1));
+    let jvs = parse_stdout_json(&ver_strict);
+    assert_eq!(jvs["passed"], false);
+    assert_eq!(jvs["gate1_passed"], false);
+
+    // 2. Overwriting an existing 0o644 file with `seal init` MUST enforce 0o600 permissions on Unix
+    //    AND refuse to write secret material through a symlink!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        for scheme in ["ed25519", "frost"] {
+            let ks_path = tmp.path().join(format!("existing-{scheme}.json"));
+            fs::write(&ks_path, "world-readable-stale-file").expect("precreate");
+            fs::set_permissions(&ks_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            assert_eq!(
+                fs::metadata(&ks_path).expect("meta").permissions().mode() & 0o777,
+                0o644
+            );
+
+            let out = run_cli(&[
+                "seal",
+                "init",
+                "--scheme",
+                scheme,
+                "--out",
+                ks_path.to_str().unwrap(),
+                "--json",
+            ]);
+            assert_eq!(out.status.code(), Some(0));
+            let mode = fs::metadata(&ks_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwriting existing 0644 file with {scheme} keyset must enforce 0600"
+            );
+        }
+
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "do-not-overwrite").expect("victim");
+        let link = tmp.path().join("evil-link.json");
+        symlink(&victim, &link).expect("symlink");
+        let sym_out = run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--out",
+            link.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_ne!(sym_out.status.code(), Some(0));
+        let jsym = parse_stdout_json(&sym_out);
+        assert!(jsym["error"].as_str().unwrap().contains("symlink"));
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "do-not-overwrite"
+        );
+    }
+}
+
+#[test]
+fn cli_every_subcommand_error_paths_emit_valid_json_and_nonzero_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp.path().join("does-not-exist.json");
+    let corrupt = tmp.path().join("corrupt.json");
+    fs::write(&corrupt, "{not valid json!!!").expect("write corrupt");
+    let clean = workspace_root().join("examples/clean_repo");
+    let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    let error_cases: Vec<(&str, Vec<&str>)> = vec![
+        // doctor
+        (
+            "doctor missing repo",
+            vec!["doctor", missing.to_str().unwrap(), "--json"],
+        ),
+        (
+            "doctor corrupt context.lock",
+            vec![
+                "doctor",
+                clean.to_str().unwrap(),
+                "--context-lock",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        // lock
+        (
+            "lock verify missing file",
+            vec![
+                "lock",
+                clean.to_str().unwrap(),
+                "--verify",
+                "--out",
+                missing.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "lock verify corrupt file",
+            vec![
+                "lock",
+                clean.to_str().unwrap(),
+                "--verify",
+                "--out",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        // scan
+        (
+            "scan missing anchor",
+            vec![
+                "scan",
+                clean.to_str().unwrap(),
+                "--anchor",
+                missing.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "scan corrupt anchor",
+            vec![
+                "scan",
+                clean.to_str().unwrap(),
+                "--anchor",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "scan corrupt observed-edges",
+            vec![
+                "scan",
+                clean.to_str().unwrap(),
+                "--observed-edges",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "scan waiver without anchor",
+            vec![
+                "scan",
+                clean.to_str().unwrap(),
+                "--waiver",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        // verify-patch
+        (
+            "verify-patch mutations < 60",
+            vec!["verify-patch", "--mutations", "59", "--json"],
+        ),
+        (
+            "verify-patch mutations > 200",
+            vec!["verify-patch", "--mutations", "201", "--json"],
+        ),
+        (
+            "verify-patch missing diff",
+            vec![
+                "verify-patch",
+                "--diff",
+                missing.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "verify-patch bad spec-origin",
+            vec!["verify-patch", "--spec-origin", "bogus", "--json"],
+        ),
+        (
+            "verify-patch spec-seal without pubkey",
+            vec![
+                "verify-patch",
+                "--spec-seal",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        // bundle create & verify
+        (
+            "bundle create empty subject",
+            vec![
+                "bundle",
+                "create",
+                "--repo",
+                clean.to_str().unwrap(),
+                "--subject",
+                "   ",
+                "--subject-sha256",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "--sign-key",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        (
+            "bundle create bad sha256",
+            vec![
+                "bundle",
+                "create",
+                "--repo",
+                clean.to_str().unwrap(),
+                "--subject",
+                "oci://acme/app:v1",
+                "--subject-sha256",
+                "not-hex",
+                "--sign-key",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        (
+            "bundle create corrupt proof-lock",
+            vec![
+                "bundle",
+                "create",
+                "--repo",
+                clean.to_str().unwrap(),
+                "--subject",
+                "oci://acme/app:v1",
+                "--subject-sha256",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "--sign-key",
+                sk_hex,
+                "--proof-lock",
+                corrupt.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "bundle verify missing file",
+            vec![
+                "bundle",
+                "verify",
+                missing.to_str().unwrap(),
+                "--pubkey",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        (
+            "bundle verify corrupt json",
+            vec![
+                "bundle",
+                "verify",
+                corrupt.to_str().unwrap(),
+                "--pubkey",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        // seal init, sign, verify
+        (
+            "seal init unsupported scheme",
+            vec!["seal", "init", "--scheme", "rsa", "--json"],
+        ),
+        (
+            "seal init frost threshold 1",
+            vec![
+                "seal",
+                "init",
+                "--scheme",
+                "frost",
+                "--threshold",
+                "1",
+                "--participants",
+                "3",
+                "--json",
+            ],
+        ),
+        (
+            "seal init frost threshold > participants",
+            vec![
+                "seal",
+                "init",
+                "--scheme",
+                "frost",
+                "--threshold",
+                "4",
+                "--participants",
+                "3",
+                "--json",
+            ],
+        ),
+        (
+            "seal init duplicate signer-did",
+            vec![
+                "seal",
+                "init",
+                "--scheme",
+                "frost",
+                "--signer-did",
+                "did:dup",
+                "--signer-did",
+                "did:dup",
+                "--json",
+            ],
+        ),
+        ("seal sign missing key", vec!["seal", "sign", "--json"]),
+        (
+            "seal sign invalid action-type",
+            vec![
+                "seal",
+                "sign",
+                "--sign-key",
+                sk_hex,
+                "--action-type",
+                "INVALID_ACTION",
+                "--json",
+            ],
+        ),
+        (
+            "seal verify missing file",
+            vec![
+                "seal",
+                "verify",
+                missing.to_str().unwrap(),
+                "--pubkey",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        (
+            "seal verify corrupt json",
+            vec![
+                "seal",
+                "verify",
+                corrupt.to_str().unwrap(),
+                "--pubkey",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        // cra-report
+        (
+            "cra-report missing bundle",
+            vec![
+                "cra-report",
+                "--repo",
+                clean.to_str().unwrap(),
+                "--bundle",
+                missing.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        (
+            "cra-report corrupt bundle",
+            vec![
+                "cra-report",
+                "--repo",
+                clean.to_str().unwrap(),
+                "--bundle",
+                corrupt.to_str().unwrap(),
+                "--pubkey",
+                sk_hex,
+                "--json",
+            ],
+        ),
+        // verify
+        (
+            "verify missing repo",
+            vec!["verify", missing.to_str().unwrap(), "--json"],
+        ),
+    ];
+
+    for (label, args) in error_cases {
+        let out = run_cli(&args);
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "expected non-zero exit for `{label}`"
+        );
+        let json = parse_stdout_json(&out);
+        assert!(
+            json.get("error").is_some() || json.get("verified") == Some(&Value::Bool(false)),
+            "expected structured JSON error for `{label}`, got: {json}"
+        );
+    }
+
+    // Also verify `cra-report --allow-unverified-bundle` works cleanly on a valid DSSE envelope
+    // and marks `bundle_signature_verified: false`.
+    let bundle_path = tmp.path().join("valid.dsse.json");
+    assert_eq!(
+        run_cli(&[
+            "bundle",
+            "create",
+            "--repo",
+            clean.to_str().unwrap(),
+            "--subject",
+            "oci://acme/clean:v1.0.0",
+            "--subject-sha256",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "--sign-key",
+            sk_hex,
+            "--out",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let cra_unver = run_cli(&[
+        "cra-report",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--bundle",
+        bundle_path.to_str().unwrap(),
+        "--allow-unverified-bundle",
+        "--json",
+    ]);
+    assert_eq!(cra_unver.status.code(), Some(0));
+    let jcu = parse_stdout_json(&cra_unver);
+    assert_eq!(jcu["bundle_signature_verified"], false);
+}
+
+#[test]
+fn verify_patch_all_property_classes_and_valid_frost_spec_seal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for prop in [
+        "path-confinement",
+        "query-parameterization",
+        "command-argument-isolation",
+        "url-host-allowlist",
+        "auth-header-policy",
+        "html-output-encoding",
+        "schema-deserialization",
+        "integer-boundary",
+    ] {
+        let out = run_cli(&[
+            "verify-patch",
+            "--property-class",
+            prop,
+            "--mutations",
+            "60",
+            "--json",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "verify-patch failed for class `{prop}`: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let j = parse_stdout_json(&out);
+        assert_eq!(j["passed"], true);
+        assert_eq!(j["mutant_oracle"]["total_mutants_run"], 60);
+    }
+
+    // Mint a valid non-expired 2-of-3 FROST IRONFORGE_SPEC_LOCK and pass it via --spec-seal!
+    let frost_ks = tmp.path().join("spec-frost.json");
+    let frost_pub = tmp.path().join("spec-frost.pub");
+    let spec_seal = tmp.path().join("spec.seal.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "frost",
+            "--out",
+            frost_ks.to_str().unwrap(),
+            "--out-pubkey",
+            frost_pub.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    // 1. Unbound IRONFORGE_SPEC_LOCK (missing --bundle-digest) MUST be rejected!
+    let unbound_seal = tmp.path().join("spec-unbound.seal.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--action-type",
+            "IRONFORGE_SPEC_LOCK",
+            "--origin",
+            "https://ironforge.acme.internal",
+            "--summary",
+            "Unbound spec lock must be rejected",
+            "--out",
+            unbound_seal.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let vp_unbound = run_cli(&[
+        "verify-patch",
+        "--spec-seal",
+        unbound_seal.to_str().unwrap(),
+        "--spec-pubkey",
+        frost_pub.to_str().unwrap(),
+        "--spec-origin-url",
+        "https://ironforge.acme.internal",
+        "--mutations",
+        "60",
+        "--json",
+    ]);
+    assert_eq!(vp_unbound.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&vp_unbound)["spec_authority_passed"],
+        false
+    );
+
+    // 2. Properly bound 2-of-3 FROST IRONFORGE_SPEC_LOCK passes verify-patch cleanly!
+    let seed_digest = ironforge_protocol::blake3_digest(b"../../etc/passwd");
+    let expected_spec_bytes = format!("spec::invariant::PathConfinement::seed={seed_digest}");
+    let expected_spec_digest = ironforge_protocol::blake3_digest(expected_spec_bytes.as_bytes());
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--action-type",
+            "IRONFORGE_SPEC_LOCK",
+            "--origin",
+            "https://ironforge.acme.internal",
+            "--bundle-digest",
+            &expected_spec_digest,
+            "--summary",
+            "Lock PathConfinement acceptance invariant",
+            "--out",
+            spec_seal.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let vp_frost = run_cli(&[
+        "verify-patch",
+        "--spec-seal",
+        spec_seal.to_str().unwrap(),
+        "--spec-pubkey",
+        frost_pub.to_str().unwrap(),
+        "--spec-origin-url",
+        "https://ironforge.acme.internal",
+        "--mutations",
+        "60",
+        "--json",
+    ]);
+    assert_eq!(
+        vp_frost.status.code(),
+        Some(0),
+        "valid FROST spec seal should pass verify-patch: {}",
+        String::from_utf8_lossy(&vp_frost.stdout)
+    );
+    let jvf = parse_stdout_json(&vp_frost);
+    assert_eq!(jvf["passed"], true);
+    assert_eq!(jvf["spec_authority_passed"], true);
+}

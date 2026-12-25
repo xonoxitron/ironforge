@@ -334,8 +334,8 @@ pub struct DatalogEngine {
     clone_families: BTreeSet<(String, String, bool)>,
     anchor_unguarded: BTreeSet<(String, String)>,
     anchor_barriers: BTreeMap<String, (String, String)>,
-    async_consumers_by_topic: BTreeMap<String, Vec<String>>,
-    async_producers_by_topic: BTreeMap<String, Vec<String>>,
+    async_consumers_by_topic: BTreeMap<String, BTreeSet<String>>,
+    async_producers_by_topic: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl DatalogEngine {
@@ -376,16 +376,22 @@ impl DatalogEngine {
                 self.add_node_opaque_escape(&func.id, eid);
             }
             for topic in &func.async_produces {
-                self.async_producers_by_topic
-                    .entry(normalize_topic(topic))
-                    .or_default()
-                    .push(func.id.clone());
+                let norm = normalize_topic(topic);
+                if !norm.is_empty() {
+                    self.async_producers_by_topic
+                        .entry(norm)
+                        .or_default()
+                        .insert(func.id.clone());
+                }
             }
             for topic in &func.async_consumes {
-                self.async_consumers_by_topic
-                    .entry(normalize_topic(topic))
-                    .or_default()
-                    .push(func.id.clone());
+                let norm = normalize_topic(topic);
+                if !norm.is_empty() {
+                    self.async_consumers_by_topic
+                        .entry(norm)
+                        .or_default()
+                        .insert(func.id.clone());
+                }
             }
         }
         for edge in &graph.call_edges {
@@ -495,7 +501,9 @@ impl DatalogEngine {
     pub fn ingest_observed_edges(&mut self, edges: &[ObservedEdgeV1]) -> Result<(), LedgerError> {
         for edge in edges {
             edge.validate()?;
-            self.observed_edges_raw.push(edge.clone());
+            if !self.observed_edges_raw.contains(edge) {
+                self.observed_edges_raw.push(edge.clone());
+            }
 
             // 1. Resolve or synthesize source entry ID from `source_entry_hint` / `source_proc`
             let entry_id = self.resolve_or_synth_entry_for_observed_edge(edge);
@@ -505,13 +513,16 @@ impl DatalogEngine {
             let mut stitched_async_consumers = false;
             if edge.sink_kind == ObservedSinkKind::AsyncBus {
                 let topic_key = normalize_topic(&edge.sink_uri);
-                let mut matching_consumers = Vec::new();
-                for (ctopic, cnodes) in &self.async_consumers_by_topic {
-                    if topic_key == *ctopic
-                        || topic_key.ends_with(&format!("/{ctopic}"))
-                        || ctopic.ends_with(&format!("/{topic_key}"))
-                    {
-                        matching_consumers.extend(cnodes.iter().cloned());
+                let mut matching_consumers = BTreeSet::new();
+                if !topic_key.is_empty() {
+                    for (ctopic, cnodes) in &self.async_consumers_by_topic {
+                        if !ctopic.is_empty()
+                            && (topic_key == *ctopic
+                                || topic_key.ends_with(&format!("/{ctopic}"))
+                                || ctopic.ends_with(&format!("/{topic_key}")))
+                        {
+                            matching_consumers.extend(cnodes.iter().cloned());
+                        }
                     }
                 }
                 if !matching_consumers.is_empty() {
@@ -550,33 +561,50 @@ impl DatalogEngine {
                     .insert((entry_id, sink_id, untrusted_bypass));
             }
         }
+        // Keep `observed_edges_raw` deterministically ordered regardless of telemetry arrival order.
+        self.observed_edges_raw.sort_by(|a, b| {
+            a.trace_id
+                .cmp(&b.trace_id)
+                .then_with(|| a.source_proc.cmp(&b.source_proc))
+                .then_with(|| a.sink_uri.cmp(&b.sink_uri))
+                .then_with(|| a.observed_at_ms.cmp(&b.observed_at_ms))
+                .then_with(|| a.source_entry_hint.cmp(&b.source_entry_hint))
+                .then_with(|| a.count.cmp(&b.count))
+        });
         Ok(())
     }
 
     fn resolve_or_synth_entry_for_observed_edge(&mut self, edge: &ObservedEdgeV1) -> String {
-        if let Some(ref hint) = edge.source_entry_hint {
+        let clean_hint = edge
+            .source_entry_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+
+        if let Some(hint) = clean_hint {
             // Exact ID or route match
             if let Some((id, _)) = self
                 .entries
                 .iter()
-                .find(|(id, e)| *id == hint || e.route.eq_ignore_ascii_case(hint))
+                .find(|(id, e)| id.as_str() == hint || e.route.eq_ignore_ascii_case(hint))
             {
                 return id.clone();
             }
-            // Route suffix match (e.g., `POST /v2/refund` vs `/v2/refund`)
-            if let Some((id, _)) = self
-                .entries
-                .iter()
-                .find(|(_, e)| e.route.contains(hint.as_str()) || hint.contains(e.route.as_str()))
-            {
+            // Exact path component match (e.g., `POST /v2/refund` <-> `/v2/refund`), avoiding
+            // empty-string or substring collisions like `/` or `/v2/pay` vs `/v2/payout`.
+            let hint_path = hint.split_once(' ').map(|(_, p)| p);
+            if let Some((id, _)) = self.entries.iter().find(|(_, e)| {
+                let entry_path = e.route.split_once(' ').map(|(_, p)| p);
+                entry_path.is_some_and(|ep| ep == hint)
+                    || hint_path.is_some_and(|hp| hp == e.route.as_str())
+            }) {
                 return id.clone();
             }
         }
 
         // Fallback: synthesize runtime-observed external entry
-        let route = edge
-            .source_entry_hint
-            .clone()
+        let route = clean_hint
+            .map(str::to_string)
             .unwrap_or_else(|| format!("PROC {}", edge.source_proc));
         let synth_id = format!(
             "entry::runtime::{}",
@@ -943,7 +971,8 @@ impl DatalogEngine {
             if !*has_b {
                 if let Some(&(guarded, total)) = family_counts.get(fam.as_str()) {
                     if guarded >= CLONE_AUTHZ_DRIFT_MIN_GUARDED
-                        && guarded * 100 >= total * usize::from(CLONE_AUTHZ_DRIFT_THRESHOLD_PCT)
+                        && guarded.saturating_mul(100)
+                            >= total.saturating_mul(usize::from(CLONE_AUTHZ_DRIFT_THRESHOLD_PCT))
                     {
                         clone_drift.push(CloneDriftFact {
                             fn_missing: fn_id.clone(),
@@ -1258,6 +1287,8 @@ fn infer_sink_tier_from_observed_edge(edge: &ObservedEdgeV1) -> SinkTier {
 }
 
 fn format_tsv<'a>(rows: impl Iterator<Item = Vec<&'a str>>) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     for cols in rows {
         for (idx, col) in cols.iter().enumerate() {
@@ -1265,10 +1296,22 @@ fn format_tsv<'a>(rows: impl Iterator<Item = Vec<&'a str>>) -> String {
                 out.push('\t');
             }
             for ch in col.chars() {
-                if ch == '\t' || ch == '\n' || ch == '\r' {
-                    out.push(' ');
-                } else {
-                    out.push(ch);
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\0' => out.push_str("\\0"),
+                    c if c.is_control() => {
+                        let code = c as u32;
+                        if code <= 0xFF {
+                            let _ = write!(out, "\\x{code:02x}");
+                        } else {
+                            let _ = write!(out, "\\u{{{code:x}}}");
+                        }
+                    }
+                    c => out.push(c),
                 }
             }
         }

@@ -116,13 +116,8 @@ pub(crate) fn sign_ed25519_bytes(payload: &[u8], signing_key: &SigningKey) -> St
     )
 }
 
-/// Verifies `"ed25519:base64url:<86-char>"` strictly over arbitrary payload bytes.
-pub(crate) fn verify_ed25519_sig_bytes(
-    payload: &[u8],
-    sig_str: &str,
-    pk_bytes: &[u8; 32],
-    context: &'static str,
-) -> Result<(), ProofLockError> {
+/// Validates and decodes an `"ed25519:base64url:<86-char>"` wire signature without verifying it.
+pub(crate) fn decode_ed25519_sig(sig_str: &str) -> Result<Signature, ProofLockError> {
     let encoded =
         sig_str
             .strip_prefix(ED25519_SIG_PREFIX)
@@ -144,8 +139,21 @@ pub(crate) fn verify_ed25519_sig_bytes(
     let raw: [u8; 64] = decoded.try_into().map_err(|_| {
         ProofLockError::InvalidSignatureFormat("decoded Ed25519 signature must be 64 bytes")
     })?;
-    let sig = Signature::from_bytes(&raw);
+    Ok(Signature::from_bytes(&raw))
+}
+
+/// Verifies `"ed25519:base64url:<86-char>"` strictly over arbitrary payload bytes.
+pub(crate) fn verify_ed25519_sig_bytes(
+    payload: &[u8],
+    sig_str: &str,
+    pk_bytes: &[u8; 32],
+    context: &'static str,
+) -> Result<(), ProofLockError> {
+    let sig = decode_ed25519_sig(sig_str)?;
     let vk = VerifyingKey::from_bytes(pk_bytes).map_err(|_| ProofLockError::InvalidPublicKey)?;
+    if vk.is_weak() {
+        return Err(ProofLockError::InvalidPublicKey);
+    }
     vk.verify_strict(payload, &sig)
         .map_err(|_| ProofLockError::SignatureVerificationFailed { context })
 }

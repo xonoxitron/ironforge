@@ -186,18 +186,18 @@ fn load_statement_from_file(
             .context("failed to parse BuildTrustBundle/v1 statement inside DSSE payload")?;
         return Ok((stmt, false));
     }
-    if !allow_unverified {
-        bail!(
-            "unsigned BuildTrustBundle/v1 statement `{}` requires `--allow-unverified-bundle` to evaluate without a DSSE signature",
-            path.display()
-        );
-    }
     let stmt = serde_json::from_str::<BuildTrustBundleStatement>(&raw).with_context(|| {
         format!(
             "file `{}` is neither a DSSE envelope nor a BuildTrustBundle/v1 statement",
             path.display()
         )
     })?;
+    if !allow_unverified {
+        bail!(
+            "unsigned BuildTrustBundle/v1 statement `{}` requires `--allow-unverified-bundle` to evaluate without a DSSE signature",
+            path.display()
+        );
+    }
     Ok((stmt, false))
 }
 

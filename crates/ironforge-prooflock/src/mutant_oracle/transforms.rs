@@ -111,7 +111,7 @@ impl VariantCollector {
         Self {
             target_count,
             seen: BTreeSet::new(),
-            cases: Vec::with_capacity(target_count),
+            cases: Vec::with_capacity(target_count.min(4096)),
         }
     }
 
@@ -644,14 +644,16 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
     // Empty quote pair inserted at midpoint to test naive tokenizer normalization.
     if seed.len() >= 2 {
         let mid = seed.floor_char_boundary_compat(seed.len() / 2);
-        c.push(
-            MutationStrategy::LexicalEquivalence,
-            format!("{}\"\"{}", &seed[..mid], &seed[mid..]),
-        );
-        c.push(
-            MutationStrategy::LexicalEquivalence,
-            format!("{}''{}", &seed[..mid], &seed[mid..]),
-        );
+        if let (Some(left), Some(right)) = (seed.get(..mid), seed.get(mid..)) {
+            c.push(
+                MutationStrategy::LexicalEquivalence,
+                format!("{left}\"\"{right}"),
+            );
+            c.push(
+                MutationStrategy::LexicalEquivalence,
+                format!("{left}''{right}"),
+            );
+        }
     }
 
     // 3. Case variations.
@@ -741,25 +743,8 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
     let mut alt_urls: Vec<String> = vec![seed.to_string()];
 
     if let Some((start, end, ip)) = ipv4_span {
-        let prefix = &seed[..start];
-        let suffix = &seed[end..];
-        for (is_v6, rep) in ipv4_alternate_representations(ip) {
-            let candidate = format!("{prefix}{rep}{suffix}");
-            let strategy = if is_v6 {
-                MutationStrategy::Ipv6MappedRepresentation
-            } else {
-                MutationStrategy::IpCanonicalRepresentation
-            };
-            if c.push(strategy, candidate.clone()) {
-                alt_urls.push(candidate);
-            }
-        }
-    } else if seed.to_ascii_lowercase().contains("localhost") {
-        let lower = seed.to_ascii_lowercase();
-        if let Some(pos) = lower.find("localhost") {
-            let prefix = &seed[..pos];
-            let suffix = &seed[pos + "localhost".len()..];
-            for (is_v6, rep) in ipv4_alternate_representations(Ipv4Addr::LOCALHOST) {
+        if let (Some(prefix), Some(suffix)) = (seed.get(..start), seed.get(end..)) {
+            for (is_v6, rep) in ipv4_alternate_representations(ip) {
                 let candidate = format!("{prefix}{rep}{suffix}");
                 let strategy = if is_v6 {
                     MutationStrategy::Ipv6MappedRepresentation
@@ -768,6 +753,25 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
                 };
                 if c.push(strategy, candidate.clone()) {
                     alt_urls.push(candidate);
+                }
+            }
+        }
+    } else if seed.to_ascii_lowercase().contains("localhost") {
+        let lower = seed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("localhost") {
+            if let (Some(prefix), Some(suffix)) =
+                (seed.get(..pos), seed.get(pos + "localhost".len()..))
+            {
+                for (is_v6, rep) in ipv4_alternate_representations(Ipv4Addr::LOCALHOST) {
+                    let candidate = format!("{prefix}{rep}{suffix}");
+                    let strategy = if is_v6 {
+                        MutationStrategy::Ipv6MappedRepresentation
+                    } else {
+                        MutationStrategy::IpCanonicalRepresentation
+                    };
+                    if c.push(strategy, candidate.clone()) {
+                        alt_urls.push(candidate);
+                    }
                 }
             }
         }
@@ -806,7 +810,7 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         );
 
         let (authority, path_tail) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
+            Some(i) => (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("")),
             None => (rest, ""),
         };
         let host_only = authority.split(':').next().unwrap_or(authority);
@@ -912,7 +916,7 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         let mut v = if let Some((_, rest)) = base.split_once("://") {
             let sch = schemes[(rng.next_u32() as usize) % schemes.len()];
             let (auth, tail) = match rest.find('/') {
-                Some(i) => (&rest[..i], &rest[i..]),
+                Some(i) => (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("")),
                 None => (rest, ""),
             };
             let port = if auth.contains(':') && !auth.ends_with(']') {
@@ -1342,15 +1346,15 @@ fn emit_integer_boundary(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
     // 1. If the seed embeds an integer inside a template (e.g., `"qty=-1"`), emit substituted
     //    template forms first so template-aware parsers are thoroughly exercised.
     if let Some((start, end)) = find_first_signed_int(seed) {
-        let prefix = &seed[..start];
-        let suffix = &seed[end..];
-        let has_template = !prefix.is_empty() || !suffix.is_empty();
-        if has_template {
-            for val in &boundaries {
-                c.push(
-                    MutationStrategy::IntegerBoundaryValue,
-                    format!("{prefix}{val}{suffix}"),
-                );
+        if let (Some(prefix), Some(suffix)) = (seed.get(..start), seed.get(end..)) {
+            let has_template = !prefix.is_empty() || !suffix.is_empty();
+            if has_template {
+                for val in &boundaries {
+                    c.push(
+                        MutationStrategy::IntegerBoundaryValue,
+                        format!("{prefix}{val}{suffix}"),
+                    );
+                }
             }
         }
     }
@@ -1530,7 +1534,7 @@ fn fill_remaining_deterministic(
 ) {
     let mut pad_len = 1usize;
     while !c.is_full() {
-        let mode = (rng.next_u32() as usize + pad_len) % 4;
+        let mode = (rng.next_u32() as usize).wrapping_add(pad_len) % 4;
         let candidate = match property_class {
             PropertyClass::PathConfinement => match mode {
                 0 => format!("{}{seed}", "./".repeat(pad_len)),
@@ -1558,7 +1562,7 @@ fn fill_remaining_deterministic(
             },
         };
         c.push(MutationStrategy::NullByteOrLengthBoundary, candidate);
-        pad_len += 1;
+        pad_len = pad_len.saturating_add(1);
     }
 }
 

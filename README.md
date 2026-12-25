@@ -152,17 +152,17 @@ IRONFORGE is organized as a strict `#![forbid(unsafe_code)]` Rust workspace of *
 
 All results below were measured live on the optimized release binary (`target/release/ironforge`, Rust 1.96, Linux x86_64, **0 runtime LLMs**, **0.00% production runtime tax**, `#![forbid(unsafe_code)]`, **0 warnings** across `fmt`, `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc`):
 
-### Workspace Test Suite (`cargo test --workspace` — **124 / 124 Passed, 0 Failed**)
+### Workspace Test Suite (`cargo test --workspace` — **199 / 199 Passed, 0 Failed**)
 
 | Crate | Tests Passed | Key Verified Properties |
 |---|---:|---|
-| `intentseal-verify` (`#![no_std]` + `alloc`) | **15 / 15** | RFC 8785 JCS, `IntentSeal/v1` golden vectors (Ed25519 single, multisig, real 2-of-3 RFC 9591 FROST), expiry/skew/origin/tamper rejection (`13/13` under `--no-default-features`) |
-| `ironforge-protocol` | **10 / 10** | `BuildTrustBundle/v1` DSSE PAE golden vectors, `mcp_root`, `agent_checksum`, `ContextLockV1` path-containment validation, `ObservedEdgeV1` NDJSON, `ProofLockV1` (`NO_AI_AUTHORED_SPECS`), EU CRA 2027 |
-| `ironforge-cleanroom` (Gate 1) | **33 / 33** | TR39 Unicode Tags/Bidi/homoglyphs, containment & symlink escape defense, MCP `tools/list` rug pulls & unpinned MCP detection, R1 diff hardening & FROST build locks, *Clinejection* CI quarantine, per-version 14d `PkgGate` + bounded I/O |
-| `ironforge-ledger` (Gate 2) | **32 / 32** | 5-PR split backdoor, zero-new-edge barrier weakening + 6-principal probes + recursion depth cap, clone AuthZ drift (`4/5 = 80%`), `BULKHEAD` Kafka stitching, hard-failure waiver denial, bounded repo extraction, Soufflé `.dl` export |
-| `ironforge-prooflock` (Gate 3) | **26 / 26** | `NO_AI_AUTHORED_SPECS` hard ban, magic-literal overfit audit, 60–200 variant `ChaCha20Rng` oracle across all 9 property classes, `8/8` vacuity killer, Tier-2/3 certs |
-| `ironforge-cli` | **8 / 8** | End-to-end live binary tests for all 9 subcommands, `--json` schema validity, fixtures, fail-closed DSSE/`proof.lock`/expired-seal/multisig checks, `0600` secret keyset perms |
-| **Total Workspace** | **124 / 124** | **`0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
+| `intentseal-verify` (`#![no_std]` + `alloc`) | **22 / 22** | Strict RFC 8785 JCS (rejecting non-finite `f32`/`f64`, `-0.0 -> 0`, UTF-16 §3.2.3 `U+10000 < U+E000`, `MAX_JCS_DEPTH=128`), `IntentSeal/v1` golden vectors (Ed25519 single, multisig w/ duplicate pubkey rejection, real 2-of-3 RFC 9591 FROST), malleable `(R, S+L)` sig & small-order key rejection, `u64::MAX` clock-overflow safety (`19/19` under `--no-default-features`) |
+| `ironforge-protocol` | **14 / 14** | `BuildTrustBundle/v1` DSSE PAE golden vectors & multi-sig key-rotation fallback/dedup, `mcp_root`, `agent_checksum`, `ContextLockV1` path-containment & duplicate-key rejection, `ObservedEdgeV1` NDJSON/array edge cases, `ProofLockV1` (`NO_AI_AUTHORED_SPECS`), deterministic CycloneDX 1.6 & SPDX 3.0 EU CRA 2027 builders |
+| `ironforge-cleanroom` (Gate 1) | **58 / 58** | TR39 Unicode Tags/Bidi/fullwidth/confusables/binary & multi-byte UTF-8 boundary indexing, containment & symlink escape defense, MCP `tools/list` rug pulls & `.vscode/mcp.json`, case-insensitive & space/C-quote/octal/Windows R1 diff build locks + FROST seals, *Clinejection* YAML anchor/merge/block-scalar/`workflow_run` CI quarantine, per-version exact 14d/epoch-0 `PkgGate` + PEP 508/lockfile v1–v3 |
+| `ironforge-ledger` (Gate 2) | **51 / 51** | Comment/string-safe polyglot extraction (Python/TS/Rust/Go/OpenAPI/Terraform/K8s), 5-PR split backdoor, zero-new-edge barrier weakening + 6-principal probes (`MAX_PREDICATE_DEPTH=64` + 20K flat-chain safety), clone AuthZ drift (`3/4 = 75%` vs `4/5 = 80%`), `BULKHEAD` Kafka stitching, ARN escalation & waiver bait-and-switch defense, injective Soufflé `.dl`/`.facts` TSV escaping |
+| `ironforge-prooflock` (Gate 3) | **42 / 42** | `NO_AI_AUTHORED_SPECS` hard ban (incl. non-UTF-8/whitespace smuggling), CTI & `BULKHEAD` expiry/skew/overflow guards, multi-line/comment-safe spec-diff vacuity guard, condition-only magic-literal & exact-regex overfit audit (0 FP on clean error/log strings), exact `60..=200` `ChaCha20Rng` oracle across all 9 classes, async-stdin `SubprocessPatchTarget` timeout reaping, `8/8` vacuity killer, Tier-2/3 certs |
+| `ironforge-cli` | **12 / 12** | End-to-end live binary tests for all 9 subcommands, every error path emitting valid `--json` & non-zero exit, `--strict` exit codes, UTF-8-safe theme formatting, fail-closed DSSE/`proof.lock`/expired-seal/multisig/unbound-spec checks, `0600` secret keyset overwrite & symlink refusal |
+| **Total Workspace** | **199 / 199** | **`0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
 
 ### Measured Release Binary Transcript — `ironforge demo` (`32 ms` Total)
 

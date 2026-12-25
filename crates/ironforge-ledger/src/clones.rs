@@ -224,7 +224,82 @@ const BARRIER_TOKEN_HINTS: &[&str] = &[
     "Security",
 ];
 
-/// Strips comments (`//`, `#`, `/* ... */`) while respecting quoted string literals.
+/// Returns `true` when the single-quote byte at `quote_pos` in `source` begins a Rust lifetime
+/// (e.g., `&'a`, `<'a>`, `&'static str`, `T: 'static`) rather than a quoted string/char literal.
+pub(crate) fn is_rust_lifetime_quote(source: &str, quote_pos: usize) -> bool {
+    let rest = &source[quote_pos..];
+    if !rest.starts_with('\'') || rest.starts_with("'''") {
+        return false;
+    }
+    let after = &rest[1..];
+    let mut chars = after.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    let mut ident_len = first.len_utf8();
+    for ch in chars {
+        if ch.is_alphanumeric() || ch == '_' {
+            ident_len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let ident = &after[..ident_len];
+    let tail = &after[ident_len..];
+    // `'x'` / `'admin'` / `'static'` is a real quoted literal.
+    if tail.starts_with('\'') {
+        return false;
+    }
+
+    let prev_non_ws = source[..quote_pos].trim_end().chars().next_back();
+    if matches!(prev_non_ws, Some('&' | '<')) {
+        return true;
+    }
+    if ident == "static"
+        && matches!(prev_non_ws, Some(':' | '+'))
+        && tail.chars().next().is_none_or(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '\n' | '\r' | ',' | '>' | ')' | '{' | ';' | '+'
+            )
+        })
+    {
+        return true;
+    }
+
+    // If there is no matching closing `'` on the same line (ignoring escaped quotes and obvious
+    // `&'` / `<'` lifetimes), this `'` cannot open a single-line string literal.
+    let line_end = after.find('\n').unwrap_or(after.len());
+    let same_line = &after[..line_end];
+    let bytes = same_line.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\\' {
+            idx += 1;
+            if let Some(ch) = same_line[idx..].chars().next() {
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'\'' {
+            let abs_pos = quote_pos + 1 + idx;
+            let prev = source[..abs_pos].trim_end().chars().next_back();
+            if matches!(prev, Some('&' | '<')) {
+                idx += 1;
+                continue;
+            }
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+/// Strips comments (`//`, `#`, `/* ... */`) while respecting quoted string literals and Rust lifetimes.
 #[must_use]
 pub fn strip_comments(source: &str) -> String {
     let bytes = source.as_bytes();
@@ -234,6 +309,53 @@ pub fn strip_comments(source: &str) -> String {
 
     while i < len {
         let b = bytes[i];
+
+        // Python triple-quoted strings `"""..."""` or `'''...'''`
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+            let q = b;
+            out.push(q as char);
+            out.push(q as char);
+            out.push(q as char);
+            i += 3;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    if let Some(ch) = source[i..].chars().next() {
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < len {
+                        if let Some(ch) = source[i..].chars().next() {
+                            out.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                    continue;
+                }
+                if c == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                    out.push(q as char);
+                    out.push(q as char);
+                    out.push(q as char);
+                    i += 3;
+                    break;
+                }
+                if let Some(ch) = source[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Preserve Rust lifetimes (`'a`, `'static`) as punctuation rather than opening a string.
+        if b == b'\'' && is_rust_lifetime_quote(source, i) {
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+
         // Handle quoted strings verbatim so `//` or `#` inside URLs/strings stay intact.
         if b == b'"' || b == b'\'' || b == b'`' {
             let quote = b;
@@ -242,7 +364,7 @@ pub fn strip_comments(source: &str) -> String {
             while i < len {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < len {
-                    // Push escape and next byte safely via UTF-8 slice if possible.
+                    // Push escape and next char safely via UTF-8 slice.
                     if let Some(ch) = source[i..].chars().next() {
                         out.push(ch);
                         i += ch.len_utf8();
@@ -278,10 +400,14 @@ pub fn strip_comments(source: &str) -> String {
             continue;
         }
 
-        // Block comment `/* ... */`
+        // Block comment `/* ... */` (preserving newlines so line-based parsers keep line structure)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
+            out.push(' ');
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
                 i += 1;
             }
             i = (i + 2).min(len);
@@ -318,14 +444,68 @@ pub fn strip_comments(source: &str) -> String {
 #[must_use]
 pub fn tokenize_canonical(source: &str) -> Vec<String> {
     let stripped = strip_comments(source);
-    let chars: Vec<char> = stripped.chars().collect();
-    let len = chars.len();
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
     let mut tokens = Vec::new();
     let mut i = 0;
 
     while i < len {
-        let ch = chars[i];
+        let Some(ch) = stripped[i..].chars().next() else {
+            break;
+        };
         if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Python triple-quoted string literal
+        if (ch == '"' || ch == '\'')
+            && i + 2 < len
+            && bytes[i + 1] == ch as u8
+            && bytes[i + 2] == ch as u8
+        {
+            let q = ch as u8;
+            let mut lit = String::new();
+            lit.push(ch);
+            lit.push(ch);
+            lit.push(ch);
+            i += 3;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    if let Some(esc) = stripped[i..].chars().next() {
+                        lit.push(esc);
+                        i += esc.len_utf8();
+                    }
+                    if i < len {
+                        if let Some(next_ch) = stripped[i..].chars().next() {
+                            lit.push(next_ch);
+                            i += next_ch.len_utf8();
+                        }
+                    }
+                    continue;
+                }
+                if c == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                    lit.push(ch);
+                    lit.push(ch);
+                    lit.push(ch);
+                    i += 3;
+                    break;
+                }
+                if let Some(next_ch) = stripped[i..].chars().next() {
+                    lit.push(next_ch);
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(lit);
+            continue;
+        }
+
+        // Rust lifetime quote (`'a`, `'static`) emitted as standalone punctuation token
+        if ch == '\'' && is_rust_lifetime_quote(&stripped, i) {
+            tokens.push("'".to_string());
             i += 1;
             continue;
         }
@@ -337,12 +517,16 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
             lit.push(ch);
             i += 1;
             while i < len {
-                let c = chars[i];
+                let Some(c) = stripped[i..].chars().next() else {
+                    break;
+                };
                 lit.push(c);
-                i += 1;
+                i += c.len_utf8();
                 if c == '\\' && i < len {
-                    lit.push(chars[i]);
-                    i += 1;
+                    if let Some(next_ch) = stripped[i..].chars().next() {
+                        lit.push(next_ch);
+                        i += next_ch.len_utf8();
+                    }
                     continue;
                 }
                 if c == quote {
@@ -356,68 +540,80 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
         // Number literal
         if ch.is_ascii_digit() {
             let mut num = String::new();
-            while i < len
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
-            {
-                num.push(chars[i]);
-                i += 1;
+            while i < len {
+                let Some(c) = stripped[i..].chars().next() else {
+                    break;
+                };
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                    num.push(c);
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
             }
             tokens.push(num);
             continue;
         }
 
-        // Identifier / keyword
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+        // Identifier / keyword (Unicode-aware so multi-byte identifiers stay intact)
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
             let mut ident = String::new();
-            while i < len
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
-            {
-                ident.push(chars[i]);
-                i += 1;
+            while i < len {
+                let Some(c) = stripped[i..].chars().next() else {
+                    break;
+                };
+                if c.is_alphanumeric() || c == '_' || c == '$' {
+                    ident.push(c);
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
             }
             tokens.push(ident);
             continue;
         }
 
-        // 3-char operators
-        if i + 2 < len {
-            let three: String = chars[i..i + 3].iter().collect();
-            if matches!(three.as_str(), "===" | "!==" | "..." | "..=") {
-                tokens.push(three);
-                i += 3;
-                continue;
+        // 3-char ASCII operators
+        if ch.is_ascii() && i + 3 <= len {
+            if let Some(three) = stripped.get(i..i + 3) {
+                if matches!(three, "===" | "!==" | "..." | "..=") {
+                    tokens.push(three.to_string());
+                    i += 3;
+                    continue;
+                }
             }
         }
 
-        // 2-char operators
-        if i + 1 < len {
-            let two: String = chars[i..i + 2].iter().collect();
-            if matches!(
-                two.as_str(),
-                "&&" | "||"
-                    | "=="
-                    | "!="
-                    | "<="
-                    | ">="
-                    | "=>"
-                    | "->"
-                    | "::"
-                    | "+="
-                    | "-="
-                    | "*="
-                    | "/="
-                    | ":="
-                    | "??"
-                    | "?."
-            ) {
-                tokens.push(two);
-                i += 2;
-                continue;
+        // 2-char ASCII operators
+        if ch.is_ascii() && i + 2 <= len {
+            if let Some(two) = stripped.get(i..i + 2) {
+                if matches!(
+                    two,
+                    "&&" | "||"
+                        | "=="
+                        | "!="
+                        | "<="
+                        | ">="
+                        | "=>"
+                        | "->"
+                        | "::"
+                        | "+="
+                        | "-="
+                        | "*="
+                        | "/="
+                        | ":="
+                        | "??"
+                        | "?."
+                ) {
+                    tokens.push(two.to_string());
+                    i += 2;
+                    continue;
+                }
             }
         }
 
         tokens.push(ch.to_string());
-        i += 1;
+        i += ch.len_utf8();
     }
 
     tokens
@@ -463,8 +659,11 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
             continue;
         }
 
-        // Normalize string & numeric literals
-        if tok.starts_with('"') || tok.starts_with('\'') || tok.starts_with('`') {
+        // Normalize string & numeric literals (preserving bare `'` Rust lifetime punctuation)
+        let is_quoted_literal = tok.starts_with('"')
+            || tok.starts_with('`')
+            || (tok.starts_with('\'') && tok.len() >= 2 && tok.ends_with('\''));
+        if is_quoted_literal {
             normalized.push("$STR".to_string());
             i += 1;
             continue;
@@ -475,11 +674,11 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
             continue;
         }
 
-        // Identifiers vs structural keywords vs call/member selectors
+        // Identifiers vs structural keywords vs call/member selectors (Unicode-aware)
         let is_ident = tok
-            .bytes()
+            .chars()
             .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$');
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
         if is_ident {
             let prev_is_fn_decl =
                 i > 0 && matches!(raw[i - 1].as_str(), "def" | "fn" | "func" | "function");
@@ -609,14 +808,25 @@ pub fn detect_clone_families(
     inputs: &[FunctionCloneInput],
     config: &CloneConfig,
 ) -> CloneAnalysisResult {
-    // Sort deterministically by fn_id before clustering.
+    // Sort deterministically and deduplicate by `fn_id` so clone counts match Datalog's set semantics.
     let mut sorted_inputs: Vec<&FunctionCloneInput> = inputs.iter().collect();
-    sorted_inputs.sort_by(|a, b| a.fn_id.cmp(&b.fn_id));
+    sorted_inputs.sort_by(|a, b| {
+        a.fn_id
+            .cmp(&b.fn_id)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| b.has_barrier.cmp(&a.has_barrier))
+            .then_with(|| a.body.cmp(&b.body))
+    });
 
     let mut fingerprints = BTreeMap::new();
     let mut eligible: Vec<&FunctionCloneInput> = Vec::new();
+    let mut seen_fn_ids: BTreeSet<&str> = BTreeSet::new();
 
     for inp in sorted_inputs {
+        if !seen_fn_ids.insert(inp.fn_id.as_str()) {
+            continue;
+        }
         let normalized = normalize_function_tokens(&inp.body, &inp.barrier_names);
         let shingles = build_shingles(&normalized, config.shingle_size);
         let minhash = compute_minhash(&shingles);
@@ -691,10 +901,15 @@ pub fn detect_clone_families(
 
         let total = members.len();
         let guarded_count = guarded_siblings.len();
-        let guarded_pct = (guarded_count * 100).checked_div(total).unwrap_or(0) as u8;
+        let guarded_pct = guarded_count
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100) as u8;
 
         if guarded_count >= config.min_guarded_siblings
-            && guarded_count * 100 >= total * usize::from(config.guarded_threshold_pct)
+            && guarded_count.saturating_mul(100)
+                >= total.saturating_mul(usize::from(config.guarded_threshold_pct))
         {
             for unguarded_idx in unguarded_indices {
                 let bad = eligible[unguarded_idx];

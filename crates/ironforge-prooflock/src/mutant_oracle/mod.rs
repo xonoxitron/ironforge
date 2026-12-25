@@ -11,7 +11,7 @@
 mod encoding;
 mod transforms;
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,14 +27,17 @@ pub const MIN_STANDARD_MUTATIONS: usize = 60;
 /// Maximum standard mutation count for Tier-1 differential verification.
 pub const MAX_STANDARD_MUTATIONS: usize = 200;
 
+/// Hard upper safety ceiling when `enforce_standard_bounds == false` (prevents OOM/capacity panic).
+pub const MAX_UNBOUNDED_MUTATIONS: usize = 10_000;
+
 /// Default deterministic Tier-1 mutation count.
 pub const DEFAULT_MUTATION_COUNT: usize = 120;
 
 /// Default deterministic ChaCha20 PRNG seed.
 pub const DEFAULT_PRNG_SEED: u64 = 0x1F02_6E00_2027_0001;
 
-/// Default subprocess pipe capture ceiling (64 KiB per stream) preventing pipe deadlock.
-const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 65_536;
+/// Default subprocess pipe capture ceiling (64 KiB per stream) preventing unbounded memory growth.
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 65_536;
 
 /// Defensive software-verification property class guiding which deterministic canonicalization,
 /// encoding, parser-differential, and numeric-boundary transforms are applied to a seed test case.
@@ -152,6 +155,11 @@ impl MutantOracleConfig {
         {
             return Err(ProofLockError::InvalidMutationConfig {
                 reason: "standard Tier-1 mutation_count must be within 60..=200",
+            });
+        }
+        if self.mutation_count > MAX_UNBOUNDED_MUTATIONS {
+            return Err(ProofLockError::InvalidMutationConfig {
+                reason: "mutation_count exceeds safety ceiling of 10000",
             });
         }
         Ok(())
@@ -318,8 +326,34 @@ impl SubprocessPatchTarget {
     }
 }
 
+fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> String {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(captured.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    if let Some(slice) = chunk.get(..take) {
+                        captured.extend_from_slice(slice);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured).trim().to_string()
+}
+
 impl PatchTarget for SubprocessPatchTarget {
     fn evaluate(&self, input: &str) -> Result<TargetOutcome, ProofLockError> {
+        if self.program.trim().is_empty() {
+            return Err(ProofLockError::SubprocessError {
+                detail: "subprocess program must not be empty".to_string(),
+            });
+        }
+
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .stdin(Stdio::piped())
@@ -330,29 +364,30 @@ impl PatchTarget for SubprocessPatchTarget {
                 detail: format!("failed to spawn `{}`: {e}", self.program),
             })?;
 
-        // Drain stdout and stderr concurrently with bounded buffers to prevent pipe deadlock.
-        let stdout_handle = child.stdout.take().map(|out| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = out.take(MAX_SUBPROCESS_OUTPUT_BYTES).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|err| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err.take(MAX_SUBPROCESS_OUTPUT_BYTES).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-            let _ = stdin.flush();
-            // Drop stdin immediately so child receives EOF.
-        }
-
         let start = Instant::now();
+
+        // Drain stdout and stderr concurrently with bounded capture (discarding excess bytes
+        // without closing the pipe early, preventing both pipe deadlock and spurious SIGPIPE).
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|out| thread::spawn(move || drain_pipe_bounded(out, MAX_SUBPROCESS_OUTPUT_BYTES)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|err| thread::spawn(move || drain_pipe_bounded(err, MAX_SUBPROCESS_OUTPUT_BYTES)));
+
+        // Write stdin asynchronously so a hung child that never reads stdin cannot block the
+        // wall-clock timeout even when `input` exceeds OS pipe buffer capacity (>64 KiB).
+        let input_bytes = input.as_bytes().to_vec();
+        let stdin_handle = child.stdin.take().map(|mut stdin| {
+            thread::spawn(move || {
+                let _ = stdin.write_all(&input_bytes);
+                let _ = stdin.flush();
+                // Drop stdin immediately so child receives EOF.
+            })
+        });
+
         let exit_status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -382,6 +417,9 @@ impl PatchTarget for SubprocessPatchTarget {
             });
         };
 
+        if let Some(h) = stdin_handle {
+            let _ = h.join();
+        }
         let stdout_text = stdout_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
@@ -493,6 +531,11 @@ impl MutantOracle {
         if target_id.trim().is_empty() {
             return Err(ProofLockError::InvalidMutationConfig {
                 reason: "target_id must not be empty",
+            });
+        }
+        if seed_input.is_empty() {
+            return Err(ProofLockError::InvalidMutationConfig {
+                reason: "seed_input must not be empty",
             });
         }
 

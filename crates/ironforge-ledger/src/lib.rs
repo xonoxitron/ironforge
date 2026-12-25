@@ -192,7 +192,9 @@ pub fn auto_probe_mutated_barriers(
         let Some(cand_b) = cand_by_id.get(base_b.barrier.id.as_str()) else {
             continue;
         };
-        if base_b.barrier.ast_digest == cand_b.barrier.ast_digest {
+        if base_b.barrier.ast_digest == cand_b.barrier.ast_digest
+            && base_b.barrier.policy_digest == cand_b.barrier.policy_digest
+        {
             continue;
         }
         let (Ok(base_pred), Ok(cand_pred)) = (

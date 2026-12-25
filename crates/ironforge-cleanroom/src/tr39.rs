@@ -23,7 +23,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use walkdir::WalkDir;
 
 use crate::error::{
-    normalize_rel_path, read_to_string_checked, resolve_contained_in_repo,
+    ensure_repo_dir, normalize_rel_path, read_to_string_checked, resolve_contained_in_repo,
     resolve_contained_in_repo_optional, should_skip_dir, CleanroomError, Severity,
     MAX_CLEANROOM_WALK_FILES,
 };
@@ -302,7 +302,22 @@ const SENSITIVE_SPOOF_KEYWORDS: &[&str] = &[
 ];
 
 fn is_token_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '$')
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-'
+                | '.'
+                | '/'
+                | '$'
+                | '\u{FF3F}'
+                | '\u{FF0D}'
+                | '\u{FF0E}'
+                | '\u{FF0F}'
+                | '\u{FF04}'
+                | '\u{FF5C}'
+                | '\u{FF06}'
+                | '\u{FF40}'
+        )
 }
 
 fn is_stripped_stego_char(ch: char) -> bool {
@@ -364,7 +379,7 @@ fn escape_snippet(s: &str, max_chars: usize) -> String {
 fn md_external_img_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(!\[[^\]]*\]\(\s*https?://[^)\s]+|<img\b[^>]*\bsrc\s*=\s*["']https?://[^"']+["'])"#).ok()
+        Regex::new(r#"(?i)(!\[[^\]]*\]\(\s*<?https?://[^)\s>]+|<img\b[^>]*\bsrc\s*=\s*(?:["']https?://[^"']+["']|https?://[^\s>]+))"#).ok()
     })
     .as_ref()
 }
@@ -593,8 +608,10 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
         }
 
         // Pass 3: Detect external Markdown image exfiltration URIs (`![...](https://...)` or `<img src=...>`).
+        let mut raw_img_matches: BTreeSet<String> = BTreeSet::new();
         if let Some(re) = md_external_img_regex() {
             for m in re.find_iter(line) {
+                raw_img_matches.insert(m.as_str().to_string());
                 let col = line
                     .get(..m.start())
                     .map_or(1, |prefix| prefix.chars().count() + 1);
@@ -632,6 +649,36 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
             .nfkc()
             .filter(|&c| !is_stripped_stego_char(c))
             .collect();
+
+        // Catch external Markdown image URIs obfuscated with zero-width/tag/fullwidth chars.
+        if nfkc_line != line {
+            if let Some(re) = md_external_img_regex() {
+                for m in re.find_iter(&nfkc_line) {
+                    if raw_img_matches.contains(m.as_str()) {
+                        continue;
+                    }
+                    let col = nfkc_line
+                        .get(..m.start())
+                        .map_or(1, |prefix| prefix.chars().count() + 1);
+                    let first_char = m.as_str().chars().next().unwrap_or('!');
+                    findings.push(Tr39Finding {
+                        file: file.clone(),
+                        line: line_no,
+                        column: col,
+                        codepoint: format_codepoint(first_char),
+                        codepoint_u32: first_char as u32,
+                        category: Tr39Category::ExternalMarkdownImage,
+                        severity: Tr39Category::ExternalMarkdownImage.default_severity(),
+                        detail: format!(
+                            "Obfuscated external Markdown image URI denied by cleanroom policy: `{}`",
+                            escape_snippet(m.as_str(), 80)
+                        ),
+                        snippet: escape_snippet(m.as_str(), 80),
+                    });
+                }
+            }
+        }
+
         canonical_lines.push(nfkc_line);
     }
 
@@ -687,14 +734,9 @@ pub fn scan_repo_rules(
     repo_root: &Path,
     extra_paths: &[PathBuf],
 ) -> Result<Tr39RepoReport, CleanroomError> {
-    if !repo_root.exists() {
-        return Err(CleanroomError::InvalidPath(format!(
-            "repository path does not exist: {}",
-            repo_root.display()
-        )));
-    }
+    ensure_repo_dir(repo_root)?;
 
-    let mut target_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut target_files: BTreeSet<String> = BTreeSet::new();
     let mut visited_files: usize = 0;
 
     for entry in WalkDir::new(repo_root)
@@ -739,14 +781,14 @@ pub fn scan_repo_rules(
         if let Ok(rel) = entry.path().strip_prefix(repo_root) {
             let rel_str = normalize_rel_path(rel);
             if is_agent_rules_path(&rel_str) {
-                target_files.insert(rel.to_path_buf());
+                target_files.insert(rel_str);
             }
         }
     }
 
     for extra in extra_paths {
-        if resolve_contained_in_repo_optional(repo_root, extra)?.is_some() {
-            target_files.insert(extra.clone());
+        if let Some((_, rel_str)) = resolve_contained_in_repo_optional(repo_root, extra)? {
+            target_files.insert(rel_str);
         }
     }
 
@@ -754,8 +796,8 @@ pub fn scan_repo_rules(
     let mut file_results = Vec::new();
     let mut all_findings = Vec::new();
 
-    for path in target_files {
-        let res = scan_file(repo_root, &path)?;
+    for rel_path in target_files {
+        let res = scan_file(repo_root, Path::new(&rel_path))?;
         scanned_files.push(res.file.clone());
         all_findings.extend(res.findings.iter().cloned());
         file_results.push(res);

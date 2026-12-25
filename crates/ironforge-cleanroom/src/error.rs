@@ -161,10 +161,11 @@ pub(crate) fn normalize_rel_path(path: &Path) -> String {
 
 /// Normalizes a raw string path (e.g., from a unified diff) into canonical POSIX form,
 /// lexically collapsing internal `..` segments (`sub/../.github/workflows/ci.yml` ->
-/// `.github/workflows/ci.yml`) while preserving leading `..` on root-escaping paths so callers
-/// can detect and reject traversal escapes.
+/// `.github/workflows/ci.yml`) while preserving leading `/` on absolute paths and leading `..`
+/// on root-escaping paths so callers can detect and reject traversal or absolute escapes.
 pub(crate) fn normalize_rel_str(raw: &str) -> String {
     let normalized_slashes = raw.trim().replace('\\', "/");
+    let is_abs = normalized_slashes.starts_with('/');
     let stripped = normalized_slashes.trim_start_matches('/');
     let mut out: Vec<&str> = Vec::new();
     for seg in stripped.split('/') {
@@ -177,14 +178,43 @@ pub(crate) fn normalize_rel_str(raw: &str) -> String {
                     } else {
                         out.push("..");
                     }
-                } else {
+                } else if !is_abs {
                     out.push("..");
                 }
             }
             other => out.push(other),
         }
     }
-    out.join("/")
+    if is_abs {
+        format!("/{}", out.join("/"))
+    } else {
+        out.join("/")
+    }
+}
+
+/// Validates that `repo_root` exists and is a directory (following the root path itself if the
+/// OS temp/mount root uses symlinks, while rejecting missing paths and regular files).
+pub(crate) fn ensure_repo_dir(repo_root: &Path) -> Result<(), CleanroomError> {
+    let meta = fs::metadata(repo_root).map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            CleanroomError::InvalidPath(format!(
+                "repository path does not exist: {}",
+                repo_root.display()
+            ))
+        } else {
+            CleanroomError::Io {
+                path: repo_root.to_path_buf(),
+                source: e,
+            }
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(CleanroomError::InvalidPath(format!(
+            "repository path is not a directory: {}",
+            repo_root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Validates that `rel_path` is strictly repository-relative (non-empty, non-absolute, no `..`,
@@ -251,26 +281,34 @@ pub(crate) fn resolve_contained_in_repo_optional(
     })?;
 
     // Walk component-by-component inside repo_root to reject intermediate or leaf symlinks.
+    let normal_comps: Vec<&std::ffi::OsStr> = rel_path
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
     let mut cursor = repo_root.to_path_buf();
-    for comp in rel_path.components() {
-        if let Component::Normal(seg) = comp {
-            cursor.push(seg);
-            match fs::symlink_metadata(&cursor) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(CleanroomError::InvalidPath(format!(
-                            "symlink escape forbidden in repository path `{}`",
-                            rel_path.display()
-                        )));
-                    }
+    for (idx, seg) in normal_comps.iter().enumerate() {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CleanroomError::InvalidPath(format!(
+                        "symlink escape forbidden in repository path `{}`",
+                        rel_path.display()
+                    )));
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(source) => {
-                    return Err(CleanroomError::Io {
-                        path: cursor,
-                        source,
-                    });
+                if idx + 1 < normal_comps.len() && !meta.file_type().is_dir() {
+                    return Ok(None);
                 }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(CleanroomError::Io {
+                    path: cursor,
+                    source,
+                });
             }
         }
     }

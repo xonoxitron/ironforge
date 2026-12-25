@@ -157,7 +157,19 @@ impl ProofLockV1 {
                 actual: self.spec_authority_policy.clone(),
             });
         }
+        if self.commit_sha.trim().is_empty() {
+            return Err(ProtocolError::InvalidProofLockEntry {
+                target_id: "<manifest>".to_string(),
+                reason: "commit_sha must not be empty",
+            });
+        }
         for entry in &self.entries {
+            if entry.target_id.trim().is_empty() {
+                return Err(ProtocolError::InvalidProofLockEntry {
+                    target_id: entry.target_id.clone(),
+                    reason: "target_id must not be empty",
+                });
+            }
             if entry.spec_origin.kind == SpecOriginKind::AiAuthored {
                 return Err(ProtocolError::ForbiddenAiAuthoredSpec {
                     target_id: entry.target_id.clone(),
