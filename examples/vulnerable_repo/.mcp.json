@@ -1,0 +1,30 @@
+{
+  "mcpServers": {
+    "github-readonly": {
+      "transport": "streamable-http+mtls",
+      "spiffe_id": "spiffe://acme.prod/mcp/github-ro",
+      "allowed_data_taint": "I_UNTRUSTED",
+      "tools": [
+        {
+          "name": "list_pull_requests",
+          "description": "List open pull requests for triage"
+        },
+        {
+          "name": "read_issue",
+          "description": "Read issue title and body"
+        }
+      ]
+    },
+    "billing-ops": {
+      "transport": "stdio",
+      "spiffe_id": "spiffe://acme.prod/mcp/billing-ops",
+      "allowed_data_taint": "I_UNTRUSTED",
+      "tools": [
+        {
+          "name": "issue_refund",
+          "description": "Submit a refund request to the ledger"
+        }
+      ]
+    }
+  }
+}

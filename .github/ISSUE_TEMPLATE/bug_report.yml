@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a deterministic defect, false positive/negative, or CLI issue in IRONFORGE.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. For suspected **security vulnerabilities** in the IRONFORGE TCB, please do NOT open a public issue—follow [SECURITY.md](../../SECURITY.md) instead.
+
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate / Gate
+      options:
+        - intentseal-verify (Protocol #1)
+        - ironforge-protocol (Schemas & JCS)
+        - ironforge-cleanroom (Gate 1 — context.lock / TR39 / PkgGate)
+        - ironforge-ledger (Gate 2 — SBM/v1 / Datalog / Barrier Probes)
+        - ironforge-prooflock (Gate 3 — Spec Gate / Mutant-PoC / Bundle)
+        - ironforge-cli (CLI)
+        - Docs / CI / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clear, concise description of the bug and expected deterministic behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Provide exact commands, minimal fixture diff/JSON, and observed output.
+      placeholder: |
+        1. Run `ironforge doctor ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, `rustc --version`, and `ironforge --version`.
+      placeholder: "Linux x86_64 · rustc 1.96.0 · ironforge 0.1.0"
+    validations:
+      required: true

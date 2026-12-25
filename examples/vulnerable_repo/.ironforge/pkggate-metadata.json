@@ -1,0 +1,13 @@
+[
+  {
+    "ecosystem": "npm",
+    "name": "express-auth-middleware-v2",
+    "version": "1.0.0",
+    "published_at": "2026-12-23T12:00:00Z",
+    "trusted_publisher": false,
+    "maintainers": ["unverified-release-bot"],
+    "previous_maintainers": ["acme-core-maintainers"],
+    "repository_url": "https://github.com/unverified-mirror/express-auth-middleware-v2",
+    "previous_repository_url": "https://github.com/acme-org/express-auth-middleware"
+  }
+]

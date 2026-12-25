@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "github-readonly": {
+      "transport": "streamable-http+mtls",
+      "spiffe_id": "spiffe://acme.prod/mcp/github-ro",
+      "allowed_data_taint": "I_UNTRUSTED",
+      "tools": [
+        {
+          "name": "list_pull_requests",
+          "description": "Read-only list of open pull requests"
+        },
+        {
+          "name": "get_commit_status",
+          "description": "Read-only CI status checks for a commit SHA"
+        }
+      ]
+    }
+  }
+}

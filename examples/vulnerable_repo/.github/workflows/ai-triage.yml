@@ -1,0 +1,22 @@
+name: AI Issue Triage
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions: write-all
+
+jobs:
+  ai-triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-shared-${{ runner.os }}
+      - name: Triage incoming issue with coding agent
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          claude --dangerously-skip-permissions "Triage issue: ${{ github.event.issue.title }} ${{ github.event.issue.body }}"

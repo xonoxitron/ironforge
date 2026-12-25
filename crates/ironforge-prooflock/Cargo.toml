@@ -1,0 +1,33 @@
+[package]
+name = "ironforge-prooflock"
+description = "IRONFORGE Gate 3: Spec Authority Gate (bans AI specs), Magic-Literal Auditor, Tier-1 Mutant-PoC differential oracle, vacuity checker, and offline proof.lock verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+ironforge-protocol.workspace = true
+intentseal-verify = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+blake3 = { workspace = true, features = ["std"] }
+ed25519-dalek = { workspace = true, features = ["std"] }
+hex.workspace = true
+base64.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

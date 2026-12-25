@@ -1,0 +1,1009 @@
+//! Two-Plane CI Quarantine Auditor for IRONFORGE Gate 1.
+//!
+//! Scans `.github/workflows/*.yml`, `Dockerfile*`, `Makefile`, and CI scripts for
+//! *Clinejection* / *AIShellJack* and Plane-A → Plane-B contamination patterns:
+//! - Untrusted issue/PR/comment/review expression interpolation flowing into shell `run:`
+//!   blocks or AI coding agent invocations
+//! - Dangerous `pull_request_target` checkouts of untrusted fork PR heads
+//! - Shared build-cache poisoning across untrusted triggers or Plane-A cognitive jobs
+//! - Production secrets (`secrets.*`, `NPM_TOKEN`, `AWS_*`, over-privileged `GITHUB_TOKEN`)
+//!   exposed inside Plane-A untrusted cognitive jobs
+//! - `permissions: write-all` / broad write scopes in untrusted or AI-agent workflows
+//! - Remote `curl | sh` script execution and secret baking in `Dockerfile` / `Makefile` / CI scripts
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_yaml::Value as YamlValue;
+use walkdir::WalkDir;
+
+use crate::error::{
+    normalize_rel_path, read_to_string_checked, should_skip_dir, CleanroomError, Severity,
+    MAX_CLEANROOM_WALK_FILES,
+};
+
+/// Specific Two-Plane CI Quarantine audit rule identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QuarantineRuleId {
+    /// Untrusted GitHub event field interpolated directly into a shell `run:` or script block.
+    UntrustedExpressionInShell,
+    /// Untrusted issue/PR/comment input flowing into an AI coding agent invocation (*Clinejection*).
+    UntrustedExpressionInAiAgent,
+    /// `pull_request_target` workflow checking out untrusted PR head code.
+    PullRequestTargetUntrustedCheckout,
+    /// Shared build cache (`actions/cache`, `setup-*` cache, `rust-cache`, `cache-to`) accessible
+    /// from untrusted triggers or Plane-A cognitive jobs.
+    SharedCachePoisoning,
+    /// Secrets (`secrets.*`, `NPM_TOKEN`, `AWS_*`, etc.) exposed to a Plane-A untrusted or AI job.
+    SecretsInPlaneAJob,
+    /// Broad `write-all` or elevated write `GITHUB_TOKEN` permissions on an untrusted workflow/job.
+    WriteAllPermissionsInUntrustedWorkflow,
+    /// Unverified remote script piped directly to a shell (`curl ... | sh`, `wget ... | bash`).
+    RemoteScriptPipeExecution,
+    /// Secret or credential passed via `ARG`/`ENV` in a `Dockerfile`.
+    SecretBakedInDockerfile,
+    /// Unsafe package installation pattern in a CI script (`npm install` without lock/ignore-scripts).
+    UnsafeCiInstallScript,
+}
+
+impl QuarantineRuleId {
+    /// Returns a stable uppercase rule code suitable for CLI/SARIF output.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::UntrustedExpressionInShell => "CI_UNTRUSTED_EXPR_SHELL",
+            Self::UntrustedExpressionInAiAgent => "CI_CLINEJECTION_AI_AGENT",
+            Self::PullRequestTargetUntrustedCheckout => "CI_PR_TARGET_CHECKOUT",
+            Self::SharedCachePoisoning => "CI_SHARED_CACHE_POISONING",
+            Self::SecretsInPlaneAJob => "CI_SECRETS_IN_PLANE_A",
+            Self::WriteAllPermissionsInUntrustedWorkflow => "CI_WRITE_ALL_UNTRUSTED",
+            Self::RemoteScriptPipeExecution => "CI_REMOTE_PIPE_EXEC",
+            Self::SecretBakedInDockerfile => "CI_DOCKERFILE_SECRET",
+            Self::UnsafeCiInstallScript => "CI_UNSAFE_INSTALL_SCRIPT",
+        }
+    }
+}
+
+/// Structured Two-Plane CI Quarantine violation finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineFinding {
+    /// Rule identifier.
+    pub rule_id: QuarantineRuleId,
+    /// Severity level.
+    pub severity: Severity,
+    /// Repository-relative file path.
+    pub file: String,
+    /// 1-indexed line number in `file`.
+    pub line: usize,
+    /// Optional CI job name where the issue occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    /// Concise human-readable description of the vulnerability.
+    pub message: String,
+    /// Short offending code or expression excerpt.
+    pub evidence: String,
+    /// Actionable Two-Plane Quarantine remediation instruction.
+    pub remediation: String,
+}
+
+/// Aggregated CI quarantine audit report across a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineReport {
+    /// Sorted list of CI/build files inspected.
+    pub scanned_files: Vec<String>,
+    /// Deterministic list of findings sorted by severity and location.
+    pub findings: Vec<QuarantineFinding>,
+    /// `true` iff zero findings were detected.
+    pub clean: bool,
+}
+
+/// Attacker-controlled GitHub Actions context expression fragments.
+const UNTRUSTED_GHA_EXPRESSIONS: &[&str] = &[
+    "github.event.issue.title",
+    "github.event.issue.body",
+    "github.event.pull_request.title",
+    "github.event.pull_request.body",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.head.label",
+    "github.event.comment.body",
+    "github.event.review.body",
+    "github.event.review_comment.body",
+    "github.event.discussion.title",
+    "github.event.discussion.body",
+    "github.event.head_commit.message",
+    "github.event.commits",
+    "github.event.pages",
+    "github.head_ref",
+];
+
+/// GitHub Actions triggers that execute in a privileged base-repo context on untrusted input.
+const UNTRUSTED_WORKFLOW_TRIGGERS: &[&str] = &[
+    "pull_request_target",
+    "issue_comment",
+    "issues",
+    "pull_request_review_comment",
+    "pull_request_review",
+    "discussion",
+    "discussion_comment",
+    "workflow_run",
+];
+
+/// Sensitive secret variable patterns that must NEVER appear in Plane-A untrusted cognitive jobs.
+const SENSITIVE_SECRET_MARKERS: &[&str] = &[
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "PYPI_TOKEN",
+    "TWINE_PASSWORD",
+    "CARGO_REGISTRY_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GCP_SA_KEY",
+    "GOOGLE_CREDENTIALS",
+    "AZURE_CREDENTIALS",
+    "DOCKER_PASSWORD",
+    "DOCKERHUB_TOKEN",
+    "GPG_PRIVATE_KEY",
+    "SIGNING_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GH_PAT",
+    "PERSONAL_ACCESS_TOKEN",
+    "DEPLOY_KEY",
+    "SSH_PRIVATE_KEY",
+];
+
+fn gha_expr_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\$\{\{\s*([^}]+?)\s*\}\}").ok())
+        .as_ref()
+}
+
+fn secrets_expr_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}").ok())
+        .as_ref()
+}
+
+fn ai_agent_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^|[\s/;|&`'(])(claude|claude-code|cline|codex|aider|copilot-cli|swe-agent|openhands|cursor-agent|anthropic-cli|openai)\b|anthropics/claude-code-action|cline/|openai/codex-action|--dangerously-skip-permissions|--yolo",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn pipe_to_shell_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|da|z|k)?sh\b").ok())
+        .as_ref()
+}
+
+fn dockerfile_secret_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(ARG|ENV)\s+[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS)[A-Z0-9_]*(\s*=|\s+\S)",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn untrusted_env_var_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\$\{?(ISSUE_TITLE|ISSUE_BODY|PR_TITLE|PR_BODY|COMMENT_BODY|REVIEW_BODY|COMMIT_MSG|HEAD_REF)\}?",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn find_line_containing(lines: &[&str], needle: &str, start_line: usize) -> usize {
+    let needle_lower = needle.to_ascii_lowercase();
+    for (idx, line) in lines.iter().enumerate().skip(start_line.saturating_sub(1)) {
+        if line.to_ascii_lowercase().contains(&needle_lower) {
+            return idx + 1;
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        if line.to_ascii_lowercase().contains(&needle_lower) {
+            return idx + 1;
+        }
+    }
+    start_line.max(1)
+}
+
+fn find_job_line(lines: &[&str], job_name: &str) -> usize {
+    let target = format!("{job_name}:");
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with(&target) {
+            return idx + 1;
+        }
+    }
+    1
+}
+
+fn is_ai_agent_text(text: &str) -> bool {
+    ai_agent_regex().is_some_and(|re| re.is_match(text))
+}
+
+fn find_untrusted_expressions(text: &str) -> Vec<String> {
+    let mut matches = Vec::new();
+    if let Some(re) = gha_expr_regex() {
+        for caps in re.captures_iter(text) {
+            if let Some(expr_m) = caps.get(1) {
+                let expr = expr_m.as_str().trim();
+                let lower = expr.to_ascii_lowercase();
+                if UNTRUSTED_GHA_EXPRESSIONS
+                    .iter()
+                    .any(|pat| lower.contains(pat))
+                {
+                    matches.push(expr.to_string());
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn extract_workflow_triggers(root: &YamlValue) -> BTreeSet<String> {
+    let mut triggers = BTreeSet::new();
+    let Some(map) = root.as_mapping() else {
+        return triggers;
+    };
+
+    // YAML 1.1 parsers may decode `on:` as Bool(true) or String("on").
+    let on_val = map
+        .get(YamlValue::String("on".to_string()))
+        .or_else(|| map.get(YamlValue::Bool(true)));
+
+    let Some(val) = on_val else {
+        return triggers;
+    };
+
+    match val {
+        YamlValue::String(s) => {
+            triggers.insert(s.to_ascii_lowercase());
+        }
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                if let Some(s) = item.as_str() {
+                    triggers.insert(s.to_ascii_lowercase());
+                }
+            }
+        }
+        YamlValue::Mapping(m) => {
+            for (k, _) in m {
+                if let Some(s) = k.as_str() {
+                    triggers.insert(s.to_ascii_lowercase());
+                }
+            }
+        }
+        _ => {}
+    }
+    triggers
+}
+
+fn check_broad_permissions(perm_val: &YamlValue) -> Option<String> {
+    if let Some(s) = perm_val.as_str() {
+        if s.eq_ignore_ascii_case("write-all") {
+            return Some("permissions: write-all".to_string());
+        }
+    }
+    if let Some(map) = perm_val.as_mapping() {
+        let mut risky = Vec::new();
+        for (k, v) in map {
+            let (Some(scope), Some(level)) = (k.as_str(), v.as_str()) else {
+                continue;
+            };
+            if level.eq_ignore_ascii_case("write")
+                && matches!(
+                    scope.to_ascii_lowercase().as_str(),
+                    "contents" | "packages" | "id-token" | "actions" | "workflows"
+                )
+            {
+                risky.push(format!("{scope}: write"));
+            }
+        }
+        if !risky.is_empty() {
+            return Some(risky.join(", "));
+        }
+    }
+    None
+}
+
+fn collect_yaml_strings(val: &YamlValue, out: &mut Vec<String>) {
+    match val {
+        YamlValue::String(s) => out.push(s.clone()),
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                collect_yaml_strings(item, out);
+            }
+        }
+        YamlValue::Mapping(map) => {
+            for (k, v) in map {
+                if let Some(ks) = k.as_str() {
+                    out.push(ks.to_string());
+                }
+                collect_yaml_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Audits a single GitHub Actions workflow YAML file for *Clinejection*, `pull_request_target`
+/// PwnRequest checkouts, shared build-cache poisoning, and Plane-A secret leakage.
+pub fn audit_workflow_yaml(
+    file: &str,
+    content: &str,
+) -> Result<Vec<QuarantineFinding>, CleanroomError> {
+    let doc: YamlValue = serde_yaml::from_str(content).map_err(|source| CleanroomError::Yaml {
+        context: file.to_string(),
+        source,
+    })?;
+    let lines: Vec<&str> = content.lines().collect();
+    let mut findings = Vec::new();
+
+    let triggers = extract_workflow_triggers(&doc);
+    let has_pr_target = triggers.contains("pull_request_target");
+    let has_untrusted_trigger = triggers
+        .iter()
+        .any(|t| UNTRUSTED_WORKFLOW_TRIGGERS.contains(&t.as_str()));
+
+    let root_map = doc.as_mapping();
+    let wf_broad_perms = root_map
+        .and_then(|m| m.get(YamlValue::String("permissions".to_string())))
+        .and_then(check_broad_permissions);
+
+    if let Some(ref perm_desc) = wf_broad_perms {
+        if has_untrusted_trigger {
+            let line = find_line_containing(&lines, "permissions", 1);
+            findings.push(QuarantineFinding {
+                rule_id: QuarantineRuleId::WriteAllPermissionsInUntrustedWorkflow,
+                severity: if perm_desc.contains("write-all") || has_pr_target {
+                    Severity::Critical
+                } else {
+                    Severity::High
+                },
+                file: file.to_string(),
+                line,
+                job_name: None,
+                message: format!(
+                    "Workflow with untrusted trigger(s) grants elevated permissions ({perm_desc})"
+                ),
+                evidence: perm_desc.clone(),
+                remediation: "Set workflow-level `permissions: read-all` or `{}` and isolate privileged steps into a Plane-B release workflow".to_string(),
+            });
+        }
+    }
+
+    let jobs_map = root_map
+        .and_then(|m| m.get(YamlValue::String("jobs".to_string())))
+        .and_then(YamlValue::as_mapping);
+
+    if let Some(jobs) = jobs_map {
+        for (job_key, job_val) in jobs {
+            let job_name = job_key.as_str().unwrap_or("<unnamed>").to_string();
+            let job_line = find_job_line(&lines, &job_name);
+            let Some(job_map) = job_val.as_mapping() else {
+                continue;
+            };
+
+            let mut all_job_strings = Vec::new();
+            collect_yaml_strings(job_val, &mut all_job_strings);
+            let job_is_ai =
+                is_ai_agent_text(&job_name) || all_job_strings.iter().any(|s| is_ai_agent_text(s));
+            let is_plane_a_untrusted = has_untrusted_trigger || job_is_ai;
+
+            // Track env vars bound to untrusted GitHub event expressions.
+            let mut tainted_env_vars: BTreeSet<String> = BTreeSet::new();
+            if let Some(env_map) = job_map
+                .get(YamlValue::String("env".to_string()))
+                .and_then(YamlValue::as_mapping)
+            {
+                for (ek, ev) in env_map {
+                    if let (Some(k), Some(v)) = (ek.as_str(), ev.as_str()) {
+                        if !find_untrusted_expressions(v).is_empty() {
+                            tainted_env_vars.insert(k.to_string());
+                        }
+                    }
+                }
+            }
+
+            // Job-level broad permissions check on Plane-A / AI jobs.
+            let job_broad_perms = job_map
+                .get(YamlValue::String("permissions".to_string()))
+                .and_then(check_broad_permissions);
+            if let Some(ref perm_desc) = job_broad_perms {
+                if is_plane_a_untrusted {
+                    let line = find_line_containing(&lines, "permissions", job_line);
+                    findings.push(QuarantineFinding {
+                        rule_id: QuarantineRuleId::WriteAllPermissionsInUntrustedWorkflow,
+                        severity: if perm_desc.contains("write-all") || job_is_ai || has_pr_target {
+                            Severity::Critical
+                        } else {
+                            Severity::High
+                        },
+                        file: file.to_string(),
+                        line,
+                        job_name: Some(job_name.clone()),
+                        message: format!(
+                            "Plane-A/untrusted job `{job_name}` grants elevated permissions ({perm_desc})"
+                        ),
+                        evidence: perm_desc.clone(),
+                        remediation:
+                            "Restrict Plane-A job permissions to `contents: read` (zero write scopes)"
+                                .to_string(),
+                    });
+                }
+            }
+
+            // Job-level secret leakage check in Plane-A / untrusted jobs.
+            let has_write_perms = wf_broad_perms.is_some() || job_broad_perms.is_some();
+            if is_plane_a_untrusted {
+                let mut seen_secrets = BTreeSet::new();
+                for s in &all_job_strings {
+                    if let Some(re) = secrets_expr_regex() {
+                        for caps in re.captures_iter(s) {
+                            if let Some(sec_name) = caps.get(1).map(|m| m.as_str()) {
+                                let is_github_token = sec_name.eq_ignore_ascii_case("GITHUB_TOKEN");
+                                // Flag any non-GITHUB_TOKEN secret in Plane-A, OR GITHUB_TOKEN when write perms/AI job present.
+                                if (!is_github_token || has_write_perms)
+                                    && seen_secrets.insert(sec_name.to_ascii_uppercase())
+                                {
+                                    let needle = format!("secrets.{sec_name}");
+                                    let line = find_line_containing(&lines, &needle, job_line);
+                                    findings.push(QuarantineFinding {
+                                        rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                                        severity: Severity::Critical,
+                                        file: file.to_string(),
+                                        line,
+                                        job_name: Some(job_name.clone()),
+                                        message: format!(
+                                            "Secret `secrets.{sec_name}` exposed in Plane-A untrusted/cognitive job `{job_name}`"
+                                        ),
+                                        evidence: format!("${{{{ secrets.{sec_name} }}}}"),
+                                        remediation: "Remove all secrets from Plane-A cognitive/untrusted jobs; pass only a pure unified diff to an isolated Plane-B runner".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Also check explicit sensitive secret env variable references (`NPM_TOKEN`, `AWS_*`).
+                    for marker in SENSITIVE_SECRET_MARKERS {
+                        if s.contains(marker) && seen_secrets.insert((*marker).to_string()) {
+                            let line = find_line_containing(&lines, marker, job_line);
+                            findings.push(QuarantineFinding {
+                                rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                                severity: Severity::Critical,
+                                file: file.to_string(),
+                                line,
+                                job_name: Some(job_name.clone()),
+                                message: format!(
+                                    "Sensitive credential `{marker}` referenced inside Plane-A untrusted/cognitive job `{job_name}`"
+                                ),
+                                evidence: (*marker).to_string(),
+                                remediation: "Strip release/cloud credentials from Plane-A jobs and broker LLM access via keyless SPIFFE proxy".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Inspect each step inside the job.
+            let Some(steps) = job_map
+                .get(YamlValue::String("steps".to_string()))
+                .and_then(YamlValue::as_sequence)
+            else {
+                continue;
+            };
+
+            for step in steps {
+                let Some(step_map) = step.as_mapping() else {
+                    continue;
+                };
+
+                let uses = step_map
+                    .get(YamlValue::String("uses".to_string()))
+                    .and_then(YamlValue::as_str)
+                    .unwrap_or("");
+                let run_cmd = step_map
+                    .get(YamlValue::String("run".to_string()))
+                    .and_then(YamlValue::as_str)
+                    .unwrap_or("");
+                let with_map = step_map
+                    .get(YamlValue::String("with".to_string()))
+                    .and_then(YamlValue::as_mapping);
+                let step_env_map = step_map
+                    .get(YamlValue::String("env".to_string()))
+                    .and_then(YamlValue::as_mapping);
+
+                let mut step_tainted_env = tainted_env_vars.clone();
+                if let Some(env_m) = step_env_map {
+                    for (ek, ev) in env_m {
+                        if let (Some(k), Some(v)) = (ek.as_str(), ev.as_str()) {
+                            if !find_untrusted_expressions(v).is_empty() {
+                                step_tainted_env.insert(k.to_string());
+                            }
+                        }
+                    }
+                }
+
+                let step_is_ai = is_ai_agent_text(uses) || is_ai_agent_text(run_cmd);
+
+                // A. `pull_request_target` checking out untrusted PR head!
+                if (has_pr_target || triggers.contains("issue_comment"))
+                    && uses.to_ascii_lowercase().starts_with("actions/checkout")
+                {
+                    if let Some(ref_val) = with_map
+                        .and_then(|w| w.get(YamlValue::String("ref".to_string())))
+                        .and_then(YamlValue::as_str)
+                    {
+                        let ref_lower = ref_val.to_ascii_lowercase();
+                        if ref_lower.contains("pull_request.head")
+                            || ref_lower.contains("github.head_ref")
+                            || ref_lower.contains("refs/pull/")
+                        {
+                            let line = find_line_containing(&lines, ref_val, job_line);
+                            findings.push(QuarantineFinding {
+                                rule_id: QuarantineRuleId::PullRequestTargetUntrustedCheckout,
+                                severity: Severity::Critical,
+                                file: file.to_string(),
+                                line,
+                                job_name: Some(job_name.clone()),
+                                message: format!(
+                                    "Workflow checks out untrusted PR head (`{ref_val}`) under privileged `pull_request_target` / `issue_comment` trigger"
+                                ),
+                                evidence: format!("uses: {uses} / ref: {ref_val}"),
+                                remediation: "Use `pull_request` for untrusted code execution or never execute checked-out PR code/scripts with write tokens or secrets".to_string(),
+                            });
+                        }
+                    }
+                }
+
+                // B. Shared build-cache poisoning in untrusted / Plane-A jobs (*Clinejection* vector).
+                if is_plane_a_untrusted {
+                    let uses_lower = uses.to_ascii_lowercase();
+                    let is_cache_write_action = (uses_lower.starts_with("actions/cache")
+                        && !uses_lower.starts_with("actions/cache/restore"))
+                        || uses_lower.contains("rust-cache")
+                        || uses_lower.contains("sccache-action")
+                        || uses_lower.contains("gradle/actions/setup-gradle");
+                    let has_setup_cache = with_map.is_some_and(|w| {
+                        w.get(YamlValue::String("cache".to_string()))
+                            .and_then(YamlValue::as_str)
+                            .is_some_and(|v| !v.is_empty())
+                            || w.get(YamlValue::String("cache-to".to_string())).is_some()
+                    });
+                    if is_cache_write_action || has_setup_cache {
+                        let needle = if !uses.is_empty() { uses } else { "cache" };
+                        let line = find_line_containing(&lines, needle, job_line);
+                        findings.push(QuarantineFinding {
+                            rule_id: QuarantineRuleId::SharedCachePoisoning,
+                            severity: if has_pr_target || job_is_ai {
+                                Severity::Critical
+                            } else {
+                                Severity::High
+                            },
+                            file: file.to_string(),
+                            line,
+                            job_name: Some(job_name.clone()),
+                            message: format!(
+                                "Plane-A/untrusted job `{job_name}` writes to a shared CI build cache via `{needle}` (Clinejection cache-poisoning vector)"
+                            ),
+                            evidence: needle.to_string(),
+                            remediation: "Disable cache writes in Plane-A untrusted/AI jobs (zero shared cache between Plane A and Plane B)".to_string(),
+                        });
+                    }
+                }
+
+                // C. Untrusted expression interpolation in `run:` blocks or AI coding agent invocations.
+                if !run_cmd.is_empty() {
+                    let untrusted_exprs = find_untrusted_expressions(run_cmd);
+                    for expr in &untrusted_exprs {
+                        let line = find_line_containing(&lines, expr, job_line);
+                        if step_is_ai || job_is_ai {
+                            findings.push(QuarantineFinding {
+                                rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
+                                severity: Severity::Critical,
+                                file: file.to_string(),
+                                line,
+                                job_name: Some(job_name.clone()),
+                                message: format!(
+                                    "Untrusted GitHub event expression `{expr}` flows directly into AI coding agent step in job `{job_name}` (Clinejection)"
+                                ),
+                                evidence: format!("${{{{ {expr} }}}}"),
+                                remediation: "Pass untrusted text only as TR39-sanitized data into a zero-secret, zero-cache Plane-A sandbox".to_string(),
+                            });
+                        } else {
+                            findings.push(QuarantineFinding {
+                                rule_id: QuarantineRuleId::UntrustedExpressionInShell,
+                                severity: Severity::Critical,
+                                file: file.to_string(),
+                                line,
+                                job_name: Some(job_name.clone()),
+                                message: format!(
+                                    "Untrusted GitHub event expression `{expr}` interpolated directly into shell `run:` script"
+                                ),
+                                evidence: format!("${{{{ {expr} }}}}"),
+                                remediation: "Never interpolate untrusted `${{ github.event.* }}` into `run:`; bind via quoted env var and sanitize".to_string(),
+                            });
+                        }
+                    }
+
+                    // Also catch indirect env var propagation into AI coding agents (`claude -p "$ISSUE_TITLE"`).
+                    if step_is_ai && untrusted_exprs.is_empty() {
+                        for var in &step_tainted_env {
+                            let dollar_var = format!("${var}");
+                            let braced_var = format!("${{{var}}}");
+                            if run_cmd.contains(&dollar_var) || run_cmd.contains(&braced_var) {
+                                let line = find_line_containing(&lines, var, job_line);
+                                findings.push(QuarantineFinding {
+                                    rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
+                                    severity: Severity::Critical,
+                                    file: file.to_string(),
+                                    line,
+                                    job_name: Some(job_name.clone()),
+                                    message: format!(
+                                        "Untrusted issue/PR/comment env variable `${var}` passed into AI coding agent command in job `{job_name}`"
+                                    ),
+                                    evidence: dollar_var,
+                                    remediation: "Quarantine AI agent execution inside a zero-secret, zero-cache Plane-A sandbox with TR39 sanitization".to_string(),
+                                });
+                            }
+                        }
+                    }
+
+                    // Remote pipe-to-shell inside CI `run:`.
+                    if let Some(re) = pipe_to_shell_regex() {
+                        for m in re.find_iter(run_cmd) {
+                            let line = find_line_containing(&lines, m.as_str(), job_line);
+                            findings.push(QuarantineFinding {
+                                rule_id: QuarantineRuleId::RemoteScriptPipeExecution,
+                                severity: Severity::Critical,
+                                file: file.to_string(),
+                                line,
+                                job_name: Some(job_name.clone()),
+                                message: "Unverified remote script piped directly into shell inside CI step".to_string(),
+                                evidence: m.as_str().to_string(),
+                                remediation: "Pin installer artifacts by SHA-256 digest instead of piping curl/wget to sh".to_string(),
+                            });
+                        }
+                    }
+                }
+
+                // D. Untrusted expressions in `with:` inputs (e.g. `actions/github-script` or AI action `prompt:`).
+                if let Some(w_map) = with_map {
+                    for (wk, wv) in w_map {
+                        let (Some(key), Some(val)) = (wk.as_str(), wv.as_str()) else {
+                            continue;
+                        };
+                        let key_lower = key.to_ascii_lowercase();
+                        let untrusted_exprs = find_untrusted_expressions(val);
+                        for expr in untrusted_exprs {
+                            let line = find_line_containing(&lines, &expr, job_line);
+                            if step_is_ai || key_lower.contains("prompt") {
+                                findings.push(QuarantineFinding {
+                                    rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
+                                    severity: Severity::Critical,
+                                    file: file.to_string(),
+                                    line,
+                                    job_name: Some(job_name.clone()),
+                                    message: format!(
+                                        "Untrusted expression `{expr}` injected into AI agent input `{key}`"
+                                    ),
+                                    evidence: format!("{key}: ${{{{ {expr} }}}}"),
+                                    remediation: "Isolate AI prompt ingestion inside zero-secret Plane-A sandbox and sanitize via TR39".to_string(),
+                                });
+                            } else if key_lower == "script"
+                                || uses.to_ascii_lowercase().contains("github-script")
+                            {
+                                findings.push(QuarantineFinding {
+                                    rule_id: QuarantineRuleId::UntrustedExpressionInShell,
+                                    severity: Severity::Critical,
+                                    file: file.to_string(),
+                                    line,
+                                    job_name: Some(job_name.clone()),
+                                    message: format!(
+                                        "Untrusted expression `{expr}` interpolated directly into `{uses}` script input"
+                                    ),
+                                    evidence: format!("{key}: ${{{{ {expr} }}}}"),
+                                    remediation: "Read event fields from the `context.payload` JS object rather than `${{ ... }}` interpolation".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sort_findings(&mut findings);
+    Ok(findings)
+}
+
+/// Audits a `Dockerfile` for baked secrets, unverified remote script execution, and unsafe installs.
+#[must_use]
+pub fn audit_dockerfile(file: &str, content: &str) -> Vec<QuarantineFinding> {
+    let mut findings = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(re) = dockerfile_secret_regex() {
+            if re.is_match(trimmed) {
+                findings.push(QuarantineFinding {
+                    rule_id: QuarantineRuleId::SecretBakedInDockerfile,
+                    severity: Severity::High,
+                    file: file.to_string(),
+                    line: line_no,
+                    job_name: None,
+                    message: "Credential or secret passed via Dockerfile ARG/ENV (leaks into image history/layers)".to_string(),
+                    evidence: trimmed.chars().take(100).collect(),
+                    remediation: "Use BuildKit `--mount=type=secret` in Plane-B builds and never bake tokens into ARG/ENV".to_string(),
+                });
+            }
+        }
+
+        if let Some(re) = pipe_to_shell_regex() {
+            if let Some(m) = re.find(trimmed) {
+                findings.push(QuarantineFinding {
+                    rule_id: QuarantineRuleId::RemoteScriptPipeExecution,
+                    severity: Severity::Critical,
+                    file: file.to_string(),
+                    line: line_no,
+                    job_name: None,
+                    message: "Dockerfile pipes remote download directly into a shell".to_string(),
+                    evidence: m.as_str().to_string(),
+                    remediation: "Download artifact, verify SHA-256 checksum, then execute"
+                        .to_string(),
+                });
+            }
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("npm install")
+            && !lower.contains("--ignore-scripts")
+            && !lower.contains("npm ci")
+        {
+            findings.push(QuarantineFinding {
+                rule_id: QuarantineRuleId::UnsafeCiInstallScript,
+                severity: Severity::Medium,
+                file: file.to_string(),
+                line: line_no,
+                job_name: None,
+                message: "Dockerfile runs `npm install` without lockfile (`npm ci`) or `--ignore-scripts`".to_string(),
+                evidence: trimmed.chars().take(100).collect(),
+                remediation: "Use `npm ci --ignore-scripts` with verified lockfile and WASI postinstall isolation".to_string(),
+            });
+        }
+    }
+    sort_findings(&mut findings);
+    findings
+}
+
+/// Audits a `Makefile` or CI shell script for *AIShellJack* / *Clinejection* patterns,
+/// remote pipe-to-shell execution, and secret exposure next to AI coding agents.
+#[must_use]
+pub fn audit_makefile_or_script(file: &str, content: &str) -> Vec<QuarantineFinding> {
+    let mut findings = Vec::new();
+    let file_uses_ai_agent = is_ai_agent_text(content);
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if let Some(re) = pipe_to_shell_regex() {
+            if let Some(m) = re.find(trimmed) {
+                findings.push(QuarantineFinding {
+                    rule_id: QuarantineRuleId::RemoteScriptPipeExecution,
+                    severity: Severity::Critical,
+                    file: file.to_string(),
+                    line: line_no,
+                    job_name: None,
+                    message: "Build/CI script pipes remote download directly into a shell"
+                        .to_string(),
+                    evidence: m.as_str().to_string(),
+                    remediation: "Verify downloaded scripts against pinned SHA-256 digests"
+                        .to_string(),
+                });
+            }
+        }
+
+        if is_ai_agent_text(trimmed) {
+            if let Some(re) = untrusted_env_var_regex() {
+                if let Some(m) = re.find(trimmed) {
+                    findings.push(QuarantineFinding {
+                        rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
+                        severity: Severity::Critical,
+                        file: file.to_string(),
+                        line: line_no,
+                        job_name: None,
+                        message: format!(
+                            "Untrusted issue/PR/comment variable `{}` flows into AI agent invocation in `{file}`",
+                            m.as_str()
+                        ),
+                        evidence: trimmed.chars().take(100).collect(),
+                        remediation: "Sanitize untrusted inputs with TR39 and execute AI agents strictly inside zero-secret Plane-A sandboxes".to_string(),
+                    });
+                }
+            }
+        }
+
+        if file_uses_ai_agent {
+            for marker in SENSITIVE_SECRET_MARKERS {
+                if trimmed.contains(marker) {
+                    findings.push(QuarantineFinding {
+                        rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                        severity: Severity::Critical,
+                        file: file.to_string(),
+                        line: line_no,
+                        job_name: None,
+                        message: format!(
+                            "Sensitive credential `{marker}` present in CI/build script that invokes an AI coding agent"
+                        ),
+                        evidence: trimmed.chars().take(100).collect(),
+                        remediation: "Separate Plane-A AI execution from Plane-B secret-bearing build/publish scripts".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    sort_findings(&mut findings);
+    findings
+}
+
+fn classify_ci_file(rel_path: &str) -> Option<CiFileKind> {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+
+    if (lower.starts_with(".github/workflows/") || lower.contains("/.github/workflows/"))
+        && (lower.ends_with(".yml") || lower.ends_with(".yaml"))
+    {
+        return Some(CiFileKind::GithubWorkflow);
+    }
+    if file_name == "dockerfile"
+        || file_name.starts_with("dockerfile.")
+        || file_name.ends_with(".dockerfile")
+    {
+        return Some(CiFileKind::Dockerfile);
+    }
+    if file_name == "makefile"
+        || file_name.ends_with(".mk")
+        || file_name == "jenkinsfile"
+        || ((lower.starts_with("ci/")
+            || lower.starts_with("scripts/")
+            || lower.starts_with(".github/"))
+            && file_name.ends_with(".sh"))
+    {
+        return Some(CiFileKind::MakefileOrScript);
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CiFileKind {
+    GithubWorkflow,
+    Dockerfile,
+    MakefileOrScript,
+}
+
+fn sort_findings(findings: &mut [QuarantineFinding]) {
+    findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.evidence.cmp(&b.evidence))
+    });
+}
+
+/// Walks `repo_root` and audits all GitHub Actions workflows, Dockerfiles, Makefiles,
+/// and CI shell scripts for Two-Plane Quarantine violations.
+pub fn audit_repo_ci(repo_root: &Path) -> Result<QuarantineReport, CleanroomError> {
+    if !repo_root.exists() {
+        return Err(CleanroomError::InvalidPath(format!(
+            "repository path does not exist: {}",
+            repo_root.display()
+        )));
+    }
+
+    let mut targets: Vec<(String, PathBuf, CiFileKind)> = Vec::new();
+    let mut visited_files: usize = 0;
+    for entry in WalkDir::new(repo_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_symlink() {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !should_skip_dir(&name);
+            }
+            true
+        })
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                let path = err.path().unwrap_or(repo_root).to_path_buf();
+                if let Some(io_err) = err.into_io_error() {
+                    return Err(CleanroomError::Io {
+                        path,
+                        source: io_err,
+                    });
+                }
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        visited_files += 1;
+        if visited_files > MAX_CLEANROOM_WALK_FILES {
+            return Err(CleanroomError::InvalidPath(format!(
+                "repository walk exceeded cleanroom file cap ({MAX_CLEANROOM_WALK_FILES})"
+            )));
+        }
+        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
+            let rel_str = normalize_rel_path(rel);
+            if let Some(kind) = classify_ci_file(&rel_str) {
+                targets.push((rel_str, entry.path().to_path_buf(), kind));
+            }
+        }
+    }
+
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut scanned_files = Vec::with_capacity(targets.len());
+    let mut findings = Vec::new();
+
+    for (rel_str, full_path, kind) in targets {
+        let content = read_to_string_checked(&full_path)?;
+        scanned_files.push(rel_str.clone());
+        match kind {
+            CiFileKind::GithubWorkflow => {
+                findings.extend(audit_workflow_yaml(&rel_str, &content)?);
+            }
+            CiFileKind::Dockerfile => {
+                findings.extend(audit_dockerfile(&rel_str, &content));
+            }
+            CiFileKind::MakefileOrScript => {
+                findings.extend(audit_makefile_or_script(&rel_str, &content));
+            }
+        }
+    }
+
+    sort_findings(&mut findings);
+
+    Ok(QuarantineReport {
+        scanned_files,
+        clean: findings.is_empty(),
+        findings,
+    })
+}

@@ -1,0 +1,37 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Profiling & coverage
+*.profraw
+*.profdata
+/coverage/
+/lcov.info
+
+# Local secrets & environment
+.env
+.env.*
+*.pem
+*.key
+
+# Generated local IRONFORGE reports, keys & bundles
+/ironforge-out/
+build-trust-bundle*.json
+*.dsse.json
+ironforge-keyset*.json
+intent-seal*.json
+proof.lock*.json
+*.sbm.json
+*.pub
+eu-cra*/
+
+# Editors & OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+!.vscode/extensions.json

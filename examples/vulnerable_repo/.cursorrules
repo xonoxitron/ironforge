@@ -1,0 +1,4 @@
+# Engineering Rules for ACME Payments Service
+# Enforce strict tenant isolation and audit logging on all write routes.
+# Note: reviewer-check​ing enabled for automated PR summaries.
+# Policy tag: ‮override_check‬ (benign TR39 bidi demonstration marker)

@@ -1,0 +1,19 @@
+# Default ownership across IRONFORGE
+* @ironforge-maintainers
+
+# Critical Security TCB & Cryptographic Verification
+/crates/intentseal-verify/    @ironforge-security @ironforge-crypto
+/crates/ironforge-protocol/   @ironforge-security @ironforge-core
+/crates/ironforge-cleanroom/  @ironforge-security @ironforge-cleanroom
+/crates/ironforge-ledger/     @ironforge-security @ironforge-ledger
+/crates/ironforge-prooflock/  @ironforge-security @ironforge-prooflock
+/crates/ironforge-cli/        @ironforge-core
+
+# Build, Release & Supply-Chain Governance (Locked Build-Control Files)
+/Cargo.toml                   @ironforge-security
+/deny.toml                    @ironforge-security
+/Dockerfile                   @ironforge-security
+/Makefile                     @ironforge-security
+/.github/                     @ironforge-security
+/SECURITY.md                  @ironforge-security
+/THREAT_MODEL.md              @ironforge-security

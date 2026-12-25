@@ -1,0 +1,44 @@
+[package]
+name = "ironforge-cli"
+description = "IRONFORGE CLI binary: doctor, lock, scan, verify-patch, bundle, seal, cra-report, and demo workflows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ironforge"
+path = "src/main.rs"
+
+[dependencies]
+intentseal-verify = { workspace = true, features = ["std"] }
+ironforge-protocol.workspace = true
+ironforge-cleanroom.workspace = true
+ironforge-ledger.workspace = true
+ironforge-prooflock.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+frost-ed25519.workspace = true
+hex.workspace = true
+owo-colors.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

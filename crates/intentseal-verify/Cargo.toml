@@ -1,0 +1,50 @@
+[package]
+name = "intentseal-verify"
+description = "Deterministic #![no_std] + alloc verifier for IntentSeal/v1 (RFC 8785 JCS + Ed25519/FROST M-of-N quorum seals)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+std = [
+    "serde/std",
+    "serde_json/std",
+    "blake3/std",
+    "ed25519-dalek/std",
+    "sha2/std",
+    "base64/std",
+    "hex/std",
+    "thiserror/std",
+    "signing",
+]
+signing = [
+    "ed25519-dalek/rand_core",
+    "dep:frost-ed25519",
+    "dep:rand_core",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ryu-js.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+frost-ed25519 = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+
+[dev-dependencies]
+frost-ed25519.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+
+[lints]
+workspace = true

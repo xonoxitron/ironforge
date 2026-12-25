@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 260" width="960" height="260" role="img" aria-label="IRONFORGE — Post-Human Software Factory Control Plane">
+  <title>IRONFORGE — Post-Human Software Factory Control Plane</title>
+  <defs>
+    <!-- Obsidian card backdrop -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="55%" stop-color="#11161E"/>
+      <stop offset="100%" stop-color="#0B0E14"/>
+    </linearGradient>
+
+    <!-- Molten forge glow -->
+    <radialGradient id="forgeGlow" cx="15%" cy="52%" r="28%">
+      <stop offset="0%" stop-color="#FF5722" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#FF5722" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FF5722" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Molten orange accent gradient -->
+    <linearGradient id="moltenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8A50"/>
+      <stop offset="50%" stop-color="#FF5722"/>
+      <stop offset="100%" stop-color="#D84315"/>
+    </linearGradient>
+
+    <!-- Horizontal molten rule -->
+    <linearGradient id="moltenRule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5722"/>
+      <stop offset="45%" stop-color="#FF8A50"/>
+      <stop offset="100%" stop-color="#FF5722" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Forged steel gradient -->
+    <linearGradient id="steelGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3B434F"/>
+      <stop offset="45%" stop-color="#262C36"/>
+      <stop offset="100%" stop-color="#161B22"/>
+    </linearGradient>
+
+    <!-- Steel highlight bevel -->
+    <linearGradient id="steelBevel" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8B949E" stop-opacity="0.7"/>
+      <stop offset="50%" stop-color="#C9D1D9" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#6E7681" stop-opacity="0.4"/>
+    </linearGradient>
+
+    <!-- Wordmark metallic gradient -->
+    <linearGradient id="textSteel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#C9D1D9"/>
+    </linearGradient>
+
+    <!-- Subtle technical grid pattern -->
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#30363D" stroke-width="0.6" stroke-opacity="0.32"/>
+    </pattern>
+
+    <!-- Crisp glow filter for DAG nodes -->
+    <filter id="nodeGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Main Obsidian Card -->
+  <rect x="2" y="2" width="956" height="256" rx="16" fill="url(#bgGrad)" stroke="#30363D" stroke-width="2"/>
+  <rect x="3" y="3" width="954" height="254" rx="15" fill="url(#grid)"/>
+  <rect x="3" y="3" width="954" height="254" rx="15" fill="url(#forgeGlow)"/>
+
+  <!-- Top & bottom forged accent trim lines -->
+  <path d="M 28 3 L 220 3" stroke="url(#moltenGrad)" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M 740 257 L 932 257" stroke="#30363D" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Left Geometric Emblem Frame (Hexagonal Foundry Medallion) -->
+  <g transform="translate(38, 28)">
+    <!-- Outer forged hexagon -->
+    <polygon
+      points="98,4 184,52 184,152 98,200 12,152 12,52"
+      fill="#0D1117"
+      fill-opacity="0.85"
+      stroke="#30363D"
+      stroke-width="2"
+    />
+    <!-- Inner subtle hexagon -->
+    <polygon
+      points="98,13 176,57 176,147 98,191 20,147 20,57"
+      fill="none"
+      stroke="#FF5722"
+      stroke-opacity="0.28"
+      stroke-width="1.2"
+    />
+
+    <!-- Merkle DAG Lattice rising from the Anvil -->
+    <g stroke-linecap="round" stroke-linejoin="round">
+      <!-- DAG edges -->
+      <line x1="98" y1="36" x2="64" y2="70" stroke="url(#moltenGrad)" stroke-width="2.4"/>
+      <line x1="98" y1="36" x2="132" y2="70" stroke="url(#moltenGrad)" stroke-width="2.4"/>
+      <line x1="64" y1="70" x2="48" y2="106" stroke="#FF7043" stroke-width="2"/>
+      <line x1="64" y1="70" x2="98" y2="106" stroke="#FF7043" stroke-width="2"/>
+      <line x1="132" y1="70" x2="98" y2="106" stroke="#FF7043" stroke-width="2"/>
+      <line x1="132" y1="70" x2="148" y2="106" stroke="#FF7043" stroke-width="2"/>
+      <!-- Cross-gate verification chord -->
+      <line x1="64" y1="70" x2="132" y2="70" stroke="#FFAB91" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="3 3"/>
+
+      <!-- Leaf nodes anchored to the anvil plane -->
+      <circle cx="48" cy="106" r="5" fill="#0D1117" stroke="#FF7043" stroke-width="2"/>
+      <circle cx="98" cy="106" r="5.5" fill="#0D1117" stroke="#FF5722" stroke-width="2.2"/>
+      <circle cx="148" cy="106" r="5" fill="#0D1117" stroke="#FF7043" stroke-width="2"/>
+
+      <!-- Intermediate gate nodes -->
+      <rect x="57" y="63" width="14" height="14" rx="2" transform="rotate(45 64 70)" fill="#161B22" stroke="#FF8A50" stroke-width="2"/>
+      <rect x="125" y="63" width="14" height="14" rx="2" transform="rotate(45 132 70)" fill="#161B22" stroke="#FF8A50" stroke-width="2"/>
+      <circle cx="64" cy="70" r="2.2" fill="#FF5722"/>
+      <circle cx="132" cy="70" r="2.2" fill="#FF5722"/>
+
+      <!-- Merkle Root Seal Node (Apex) -->
+      <polygon points="98,24 109,36 98,48 87,36" fill="url(#moltenGrad)" filter="url(#nodeGlow)"/>
+      <polygon points="98,30 104,36 98,42 92,36" fill="#0D1117"/>
+      <circle cx="98" cy="36" r="2.2" fill="#FFF3E0"/>
+    </g>
+
+    <!-- Forge Sparks -->
+    <polygon points="80,46 82.5,48.5 80,51 77.5,48.5" fill="#FFAB91" opacity="0.85"/>
+    <polygon points="117,44 119,46 117,48 115,46" fill="#FF8A50" opacity="0.8"/>
+    <polygon points="154,84 156,86 154,88 152,86" fill="#FF5722" opacity="0.7"/>
+
+    <!-- Geometric Foundry Anvil -->
+    <g>
+      <!-- Molten heat seam along anvil crown -->
+      <rect x="40" y="114" width="116" height="3.5" rx="1.5" fill="url(#moltenGrad)" filter="url(#nodeGlow)"/>
+      <!-- Anvil body (horn left, heel right, tapered waist) -->
+      <path
+        d="M 27 117 L 166 117 L 166 128 L 146 135 L 128 135 L 122 153 L 145 162 L 145 170 L 51 170 L 51 162 L 74 153 L 68 135 L 49 135 Z"
+        fill="url(#steelGrad)"
+        stroke="#6E7681"
+        stroke-width="1.6"
+        stroke-linejoin="round"
+      />
+      <!-- Forged top steel bevel -->
+      <line x1="31" y1="118.5" x2="164" y2="118.5" stroke="url(#steelBevel)" stroke-width="1.5"/>
+      <!-- Anvil base plate -->
+      <rect x="44" y="170" width="108" height="7" rx="2" fill="#1C2128" stroke="#484F58" stroke-width="1.2"/>
+      <!-- Subtle central forge channel -->
+      <line x1="98" y1="126" x2="98" y2="162" stroke="#FF5722" stroke-opacity="0.45" stroke-width="1.6"/>
+    </g>
+  </g>
+
+  <!-- Right Side: Brand Typography & Architecture Strip -->
+  <g transform="translate(258, 42)">
+    <!-- Eyebrow Pill -->
+    <rect x="0" y="0" width="368" height="26" rx="13" fill="#161B22" stroke="#FF5722" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="16" cy="13" r="4" fill="#FF5722"/>
+    <text
+      x="28"
+      y="17"
+      font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+      font-size="11.5"
+      font-weight="700"
+      letter-spacing="1.4"
+      fill="#FF8A50"
+    >BUILD &amp; MERGE MEMBRANE · ZERO-LLM TCB</text>
+
+    <!-- Primary Wordmark -->
+    <text
+      x="-2"
+      y="92"
+      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+      font-size="68"
+      font-weight="800"
+      letter-spacing="6"
+    ><tspan fill="url(#textSteel)">IRON</tspan><tspan fill="url(#moltenGrad)">FORGE</tspan></text>
+
+    <!-- Molten Forge Divider Rule -->
+    <rect x="0" y="106" width="540" height="3" rx="1.5" fill="url(#moltenRule)"/>
+
+    <!-- Subtitle -->
+    <text
+      x="0"
+      y="138"
+      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+      font-size="21.5"
+      font-weight="500"
+      letter-spacing="0.4"
+      fill="#C9D1D9"
+    >Post-Human Software Factory Control Plane</text>
+
+    <!-- Bottom Capability Pills -->
+    <g transform="translate(0, 158)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">
+      <rect x="0" y="0" width="148" height="26" rx="5" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+      <polygon points="14,9 18,13 14,17 10,13" fill="#FF5722"/>
+      <text x="26" y="17" fill="#C9D1D9">CLEANROOM LOCK</text>
+
+      <rect x="158" y="0" width="166" height="26" rx="5" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+      <polygon points="172,9 176,13 172,17 168,13" fill="#FF5722"/>
+      <text x="184" y="17" fill="#C9D1D9">N-PR DATALOG DAG</text>
+
+      <rect x="334" y="0" width="168" height="26" rx="5" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+      <polygon points="348,9 352,13 348,17 344,13" fill="#FF5722"/>
+      <text x="360" y="17" fill="#C9D1D9">MUTANT-POC PROOF</text>
+
+      <rect x="512" y="0" width="128" height="26" rx="5" fill="#161B22" stroke="#FF5722" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="576" y="17" text-anchor="middle" fill="#FFAB91">EU CRA 2027</text>
+    </g>
+  </g>
+</svg>

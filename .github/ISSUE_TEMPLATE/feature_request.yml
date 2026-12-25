@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose a new deterministic gate capability, language extractor, or wire protocol improvement.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        IRONFORGE maintains a strict **Zero-LLM TCB** (~25K LoC deterministic Rust + Datalog) and **0% production runtime overhead**. Please explain how your proposal preserves these invariants.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Security or Engineering Problem
+      description: What 2027 threat, CI bottleneck, or compliance gap does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Deterministic Design Proposal
+      description: Outline the affected crate(s), schemas, and deterministic verification mechanism.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: TCB Invariant Alignment
+      options:
+        - label: Introduces ZERO runtime LLMs into the IRONFORGE TCB
+          required: true
+        - label: Preserves 100% safe Rust (#![forbid(unsafe_code)]) and native cargo test execution
+          required: true
+        - label: Imposes 0.00% production runtime overhead
+          required: true

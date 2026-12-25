@@ -1,0 +1,41 @@
+# IRONFORGE Two-Plane CI Quarantine Reference Topology
+# Demonstrates strict Plane-A (Untrusted Forge) -> Pure Unified Diff -> Plane-B (Privileged Verifier) separation.
+
+services:
+  plane-a-forge:
+    image: debian:bookworm-slim
+    container_name: ironforge-plane-a
+    read_only: true
+    network_mode: none
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - .:/repo:ro
+      - diff-membrane:/membrane:rw
+    command: ["sh", "-c", "echo 'Plane A isolated: zero secrets, zero network, zero shared CI cache.'"]
+
+  plane-b-verifier:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ironforge:local
+    container_name: ironforge-plane-b
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - .:/workspace:ro
+      - diff-membrane:/membrane:ro
+      - bundle-out:/out:rw
+    command: ["verify", "/workspace/examples/clean_repo"]
+
+volumes:
+  diff-membrane:
+  bundle-out:

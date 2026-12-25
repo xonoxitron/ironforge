@@ -1,0 +1,26 @@
+[package]
+name = "ironforge-protocol"
+description = "Canonical wire schemas, RFC 8785 JCS hashing, DSSE v1.0, and BuildTrustBundle/v1 attestations for IRONFORGE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+intentseal-verify = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+blake3 = { workspace = true, features = ["std"] }
+sha2 = { workspace = true, features = ["std"] }
+ed25519-dalek = { workspace = true, features = ["std", "rand_core"] }
+base64 = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+chrono.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

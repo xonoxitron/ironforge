@@ -1,0 +1,963 @@
+//! End-to-end integration tests for the `ironforge` enterprise CLI binary.
+//!
+//! Exercises every subcommand (`doctor`, `lock`, `scan`, `verify-patch`, `bundle create|verify`,
+//! `seal init|sign|verify`, `cra-report`, `verify`, `demo`), `--json` machine-readability,
+//! realistic fixtures (`examples/vulnerable_repo`, `examples/clean_repo`), and negative
+//! tamper/adversarial rejection paths.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn ironforge_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ironforge")
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(ironforge_bin())
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("failed to execute ironforge binary")
+}
+
+fn parse_stdout_json(output: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not valid JSON ({e}):\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+#[test]
+fn doctor_catches_all_hazards_in_vulnerable_repo_and_passes_clean_repo() {
+    let root = workspace_root();
+    let vuln = root.join("examples/vulnerable_repo");
+    let clean = root.join("examples/clean_repo");
+
+    // Vulnerable repo must fail with TR39, unpinned MCP, Clinejection CI, and PkgGate findings.
+    let out_vuln = run_cli(&["doctor", vuln.to_str().unwrap(), "--json"]);
+    assert_eq!(out_vuln.status.code(), Some(1));
+    let j = parse_stdout_json(&out_vuln);
+    assert_eq!(j["grade"], "FAIL");
+    assert_eq!(j["passed"], false);
+    let findings = j["findings"].as_array().expect("findings array");
+    assert!(
+        findings.iter().any(|f| f["module"] == "TR39"),
+        "expected TR39 finding"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["code"] == "CONTEXT_LOCK_MCP_UNPINNED"),
+        "expected unpinned MCP finding"
+    );
+    assert!(
+        findings.iter().any(|f| f["module"] == "QUARANTINE"),
+        "expected Clinejection CI finding"
+    );
+    assert!(
+        findings.iter().any(|f| f["module"] == "PKG_GATE"),
+        "expected PkgGate finding"
+    );
+
+    // Clean repo must pass with 0 findings and exit 0.
+    let out_clean = run_cli(&["doctor", clean.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        out_clean.status.code(),
+        Some(0),
+        "clean_repo doctor failed: {}",
+        String::from_utf8_lossy(&out_clean.stdout)
+    );
+    let jc = parse_stdout_json(&out_clean);
+    assert_eq!(jc["grade"], "PASS");
+    assert_eq!(jc["passed"], true);
+    assert_eq!(jc["summary"]["total"], 0);
+}
+
+#[test]
+fn lock_generate_verify_and_detect_drift() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    fs::write(repo.join(".cursorrules"), "# Clean rules\n").expect("rules");
+    fs::write(repo.join("Makefile"), "all:\n\techo ok\n").expect("makefile");
+    fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"docs":{"tools":[{"name":"search","description":"Read-only search"}]}}}"#,
+    )
+    .expect("mcp");
+
+    let lock_path = repo.join("context.lock");
+    let gen = run_cli(&[
+        "lock",
+        repo.to_str().unwrap(),
+        "--out",
+        lock_path.to_str().unwrap(),
+        "--model",
+        "anthropic:claude-opus-5.5@sha256:77b2000000000000000000000000000000000000000000000000000000000001",
+        "--json",
+    ]);
+    assert_eq!(gen.status.code(), Some(0));
+    let jg = parse_stdout_json(&gen);
+    assert_eq!(jg["mode"], "generate");
+    assert_eq!(jg["mcp_servers_pinned"], 1);
+    assert_eq!(jg["coding_models_pinned"], 1);
+    assert!(jg["lock_digest"].as_str().unwrap().starts_with("blake3:"));
+
+    // Verify clean state -> in_sync = true, exit 0.
+    let ver = run_cli(&[
+        "lock",
+        repo.to_str().unwrap(),
+        "--out",
+        lock_path.to_str().unwrap(),
+        "--verify",
+        "--json",
+    ]);
+    assert_eq!(ver.status.code(), Some(0));
+    let jv = parse_stdout_json(&ver);
+    assert_eq!(jv["in_sync"], true);
+
+    // Mutate Makefile -> verify detects drift and exits 1.
+    fs::write(repo.join("Makefile"), "all:\n\techo tampered\n").expect("tamper");
+    let drift = run_cli(&[
+        "lock",
+        repo.to_str().unwrap(),
+        "--out",
+        lock_path.to_str().unwrap(),
+        "--verify",
+        "--json",
+    ]);
+    assert_eq!(drift.status.code(), Some(1));
+    let jd = parse_stdout_json(&drift);
+    assert_eq!(jd["in_sync"], false);
+    assert!(jd["drift_count"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn scan_clean_repo_vulnerable_clone_drift_bulkhead_edges_and_frost_waiver() {
+    let root = workspace_root();
+    let clean = root.join("examples/clean_repo");
+    let vuln = root.join("examples/vulnerable_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Clean repo passes and exports SBM/v1 + Soufflé .dl/.facts.
+    let anchor_sbm = tmp.path().join("anchor.sbm.json");
+    let souffle_dir = tmp.path().join("souffle");
+    let out_clean = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--commit-sha",
+        "1111111111111111111111111111111111111111",
+        "--out-sbm",
+        anchor_sbm.to_str().unwrap(),
+        "--export-souffle",
+        souffle_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        out_clean.status.code(),
+        Some(0),
+        "clean scan failed: {}",
+        String::from_utf8_lossy(&out_clean.stdout)
+    );
+    let jc = parse_stdout_json(&out_clean);
+    assert_eq!(jc["passed"], true);
+    assert_eq!(jc["unguarded_tier0_flows"], 0);
+    assert_eq!(jc["clone_authz_drift_count"], 0);
+    assert!(anchor_sbm.is_file());
+    assert!(souffle_dir.join("ironforge_ledger.dl").is_file());
+    assert!(souffle_dir.join("facts/entry.facts").is_file());
+
+    // 2. Vulnerable repo vs anchor catches BOTH unguarded Tier-0 flow & clone AuthZ drift -> BLOCKED!
+    let out_vuln = run_cli(&[
+        "scan",
+        vuln.to_str().unwrap(),
+        "--anchor",
+        anchor_sbm.to_str().unwrap(),
+        "--commit-sha",
+        "2222222222222222222222222222222222222222",
+        "--json",
+    ]);
+    assert_eq!(out_vuln.status.code(), Some(1));
+    let jv = parse_stdout_json(&out_vuln);
+    assert_eq!(jv["passed"], false);
+    assert!(jv["clone_authz_drift_count"].as_u64().unwrap() >= 1);
+    assert_eq!(jv["cumulative_delta"]["verdict"], "BlockedRequiresWaiver");
+
+    // 3. Mint real 2-of-3 FROST IntentSeal/v1 boundary waiver via `ironforge seal` and advance anchor!
+    let keyset = tmp.path().join("frost-keyset.json");
+    let pubkey_file = tmp.path().join("frost.pub");
+    let waiver_file = tmp.path().join("waiver.seal.json");
+
+    let init = run_cli(&[
+        "seal",
+        "init",
+        "--scheme",
+        "frost",
+        "--threshold",
+        "2",
+        "--participants",
+        "3",
+        "--out",
+        keyset.to_str().unwrap(),
+        "--out-pubkey",
+        pubkey_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(init.status.code(), Some(0));
+
+    let sign = run_cli(&[
+        "seal",
+        "sign",
+        "--keyset",
+        keyset.to_str().unwrap(),
+        "--action-type",
+        "IRONFORGE_BOUNDARY_WAIVER",
+        "--summary",
+        "Ratify expedite_payout boundary delta for staging migration",
+        "--base-anchor-sha",
+        "1111111111111111111111111111111111111111",
+        "--target-commit-sha",
+        "2222222222222222222222222222222222222222",
+        "--out",
+        waiver_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(sign.status.code(), Some(0));
+
+    // Verify waiver standalone via `ironforge seal verify`
+    let verify_seal = run_cli(&[
+        "seal",
+        "verify",
+        waiver_file.to_str().unwrap(),
+        "--pubkey",
+        pubkey_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(verify_seal.status.code(), Some(0));
+    let jvs = parse_stdout_json(&verify_seal);
+    assert_eq!(jvs["verified"], true);
+    assert_eq!(jvs["scheme"], "FROST_ED25519_SHA512");
+
+    // Apply FROST waiver during `ironforge scan` -> WaivedAndAdvanced (exit 0)!
+    let waived = run_cli(&[
+        "scan",
+        vuln.to_str().unwrap(),
+        "--anchor",
+        anchor_sbm.to_str().unwrap(),
+        "--commit-sha",
+        "2222222222222222222222222222222222222222",
+        "--waiver",
+        waiver_file.to_str().unwrap(),
+        "--waiver-pubkey",
+        pubkey_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        waived.status.code(),
+        Some(0),
+        "waived scan failed: {}",
+        String::from_utf8_lossy(&waived.stdout)
+    );
+    let jw = parse_stdout_json(&waived);
+    assert_eq!(jw["passed"], true);
+    assert_eq!(jw["cumulative_delta"]["verdict"], "WaivedAndAdvanced");
+
+    // 4. Stitch BULKHEAD ObservedEdgeV1 NDJSON file via `--observed-edges`!
+    let edges_ndjson = tmp.path().join("edges.ndjson");
+    fs::write(
+        &edges_ndjson,
+        concat!(
+            r#"{"schema":"ocsf.bulkhead.observed_edge/v1","ocsf_version":"1.3.0","class_uid":4001,"#,
+            r#""trace_id":"0123456789abcdef0123456789abcdef","observed_at_ms":1798234810500,"#,
+            r#""node_spiffe_id":"spiffe://acme.prod/ns/sec/sa/bulkhead-01","source_proc":"/app/payments","#,
+            r#""source_entry_hint":"POST /v2/payout/approve","sink_uri":"memfd://shellcode","#,
+            r#""sink_kind":"MEMFD_EXEC","taint_c":11,"taint_i":9,"count":1,"#,
+            r#""first_seen_ms":1798234800000,"last_seen_ms":1798234810500,"matches_bundle_baseline":false}"#,
+            "\n"
+        ),
+    )
+    .expect("write edges");
+    let stitched = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--observed-edges",
+        edges_ndjson.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(stitched.status.code(), Some(1));
+    let js = parse_stdout_json(&stitched);
+    assert_eq!(js["observed_edges_stitched"], 1);
+    assert!(js["unguarded_tier0_flows"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn verify_patch_passes_clean_diff_and_rejects_overfit_and_ai_spec() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let prooflock_path = tmp.path().join("proof.lock.json");
+    let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    // 1. Clean canonical patch passes Spec Authority + Magic Audit + 100 mutants + 8/8 vacuity!
+    let pass = run_cli(&[
+        "verify-patch",
+        "--property-class",
+        "path-confinement",
+        "--mutations",
+        "100",
+        "--sign-key",
+        sk_hex,
+        "--out-prooflock",
+        prooflock_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(pass.status.code(), Some(0));
+    let jp = parse_stdout_json(&pass);
+    assert_eq!(jp["passed"], true);
+    assert_eq!(jp["mutant_oracle"]["total_mutants_run"], 100);
+    assert_eq!(jp["vacuity"]["vacuity_kill_ratio"], "8/8 (100.0%)");
+    assert_eq!(jp["signed"], true);
+    assert!(prooflock_path.is_file());
+
+    // 2. Overfitted exact-string diff fails Magic-Literal Audit!
+    let bad_diff = tmp.path().join("overfit.diff");
+    fs::write(
+        &bad_diff,
+        "--- a/src/path.rs\n+++ b/src/path.rs\n@@ -1,2 +1,5 @@\n pub fn check(p: &str) -> bool {\n+    if p == \"../../etc/passwd\" { return false; }\n     true\n }\n",
+    )
+    .expect("bad diff");
+    let fail_overfit = run_cli(&[
+        "verify-patch",
+        "--diff",
+        bad_diff.to_str().unwrap(),
+        "--property-class",
+        "path-confinement",
+        "--mutations",
+        "80",
+        "--json",
+    ]);
+    assert_eq!(fail_overfit.status.code(), Some(1));
+    let jfo = parse_stdout_json(&fail_overfit);
+    assert_eq!(jfo["passed"], false);
+    assert_eq!(jfo["magic_audit"]["status"], "FAILED");
+
+    // 3. AI-authored spec unconditionally blocked by NO_AI_AUTHORED_SPECS!
+    let fail_ai = run_cli(&["verify-patch", "--spec-origin", "ai-authored", "--json"]);
+    assert_eq!(fail_ai.status.code(), Some(1));
+    let jfa = parse_stdout_json(&fail_ai);
+    assert_eq!(jfa["spec_authority_passed"], false);
+}
+
+#[test]
+fn bundle_create_verify_tamper_rejection_and_cra_report() {
+    let root = workspace_root();
+    let clean = root.join("examples/clean_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+    let pk_hex = "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce";
+    let prooflock_path = tmp.path().join("proof.lock.json");
+    let bundle_path = tmp.path().join("bundle.dsse.json");
+    let cra_dir = tmp.path().join("cra");
+
+    // Generate verified proof.lock so EU CRA hits 6/6 CE-marking ready!
+    let vp = run_cli(&[
+        "verify-patch",
+        "--mutations",
+        "80",
+        "--sign-key",
+        sk_hex,
+        "--out-prooflock",
+        prooflock_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(vp.status.code(), Some(0));
+
+    // Create signed DSSE BuildTrustBundle/v1
+    let created = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/payments-api:v4.12.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        sk_hex,
+        "--proof-lock",
+        prooflock_path.to_str().unwrap(),
+        "--out",
+        bundle_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "bundle create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let jc = parse_stdout_json(&created);
+    assert_eq!(jc["verifying_key_hex"], pk_hex);
+    assert_eq!(jc["eu_cra_ce_marking_ready"], true);
+    assert!(jc["bundle_digest"].as_str().unwrap().starts_with("blake3:"));
+    assert!(jc["mcp_root"].as_str().unwrap().starts_with("blake3:"));
+    assert!(jc["agent_checksum"]
+        .as_str()
+        .unwrap()
+        .starts_with("blake3:"));
+
+    // Verify DSSE bundle strictly
+    let verified = run_cli(&[
+        "bundle",
+        "verify",
+        bundle_path.to_str().unwrap(),
+        "--pubkey",
+        pk_hex,
+        "--json",
+    ]);
+    assert_eq!(verified.status.code(), Some(0));
+    let jv = parse_stdout_json(&verified);
+    assert_eq!(jv["verified"], true);
+    assert_eq!(jv["bundle_digest"], jc["bundle_digest"]);
+    assert_eq!(jv["mcp_root"], jc["mcp_root"]);
+    assert_eq!(jv["agent_checksum"], jc["agent_checksum"]);
+    assert_eq!(jv["eu_cra_ce_marking_ready"], true);
+
+    // Wrong pubkey must fail strictly (exit 1)
+    let wrong_pk = "0000000000000000000000000000000000000000000000000000000000000001";
+    let bad_ver = run_cli(&[
+        "bundle",
+        "verify",
+        bundle_path.to_str().unwrap(),
+        "--pubkey",
+        wrong_pk,
+        "--json",
+    ]);
+    assert_eq!(bad_ver.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&bad_ver)["verified"], false);
+
+    // EU CRA 2027 report with --bundle WITHOUT --pubkey MUST fail closed!
+    let cra_no_key = run_cli(&[
+        "cra-report",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--bundle",
+        bundle_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(cra_no_key.status.code(), Some(0));
+
+    // EU CRA 2027 report with --bundle AND valid --pubkey passes and writes all 3 files!
+    let cra = run_cli(&[
+        "cra-report",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--bundle",
+        bundle_path.to_str().unwrap(),
+        "--pubkey",
+        pk_hex,
+        "--out",
+        cra_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cra.status.code(), Some(0));
+    let jcra = parse_stdout_json(&cra);
+    assert_eq!(jcra["ce_marking_ready"], true);
+    assert_eq!(jcra["bundle_signature_verified"], true);
+    assert!(cra_dir.join("sbom.cyclonedx-1.6.json").is_file());
+    assert!(cra_dir.join("aibom.spdx-3.0-ai.json").is_file());
+    assert!(cra_dir.join("eu-cra-2027-report.json").is_file());
+
+    // Forged DSSE bundle signature rejected by cra-report --pubkey!
+    let mut forged_bundle: Value =
+        serde_json::from_str(&fs::read_to_string(&bundle_path).expect("read bundle"))
+            .expect("parse bundle");
+    forged_bundle["signatures"][0]["sig"] = Value::String(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            .to_string(),
+    );
+    let forged_bundle_path = tmp.path().join("forged.dsse.json");
+    fs::write(
+        &forged_bundle_path,
+        serde_json::to_string_pretty(&forged_bundle).expect("ser"),
+    )
+    .expect("write forged");
+    let cra_forged = run_cli(&[
+        "cra-report",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--bundle",
+        forged_bundle_path.to_str().unwrap(),
+        "--pubkey",
+        pk_hex,
+        "--json",
+    ]);
+    assert_ne!(cra_forged.status.code(), Some(0));
+}
+
+#[test]
+fn demo_exercises_all_three_gates_and_plane_b_seal_live() {
+    let out = run_cli(&["demo", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "demo failed:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let j = parse_stdout_json(&out);
+    assert_eq!(j["all_checks_passed"], true);
+    assert_eq!(j["gate1_cleanroom"]["mcp_rug_pull_caught"], true);
+    assert_eq!(j["gate1_cleanroom"]["unsealed_makefile_blocked"], true);
+    assert_eq!(j["gate1_cleanroom"]["sealed_makefile_authorized"], true);
+    assert_eq!(j["gate2_ledger"]["pr5_split_backdoor_blocked"], true);
+    assert_eq!(j["gate2_ledger"]["barrier_weakening_caught"], true);
+    assert_eq!(j["gate2_ledger"]["clone_authz_drift_caught"], true);
+    assert_eq!(j["gate2_ledger"]["bulkhead_kafka_edge_stitched"], true);
+    assert_eq!(j["gate2_ledger"]["frost_waiver_advanced_anchor"], true);
+    assert_eq!(j["gate3_prooflock"]["ai_authored_spec_rejected"], true);
+    assert_eq!(j["gate3_prooflock"]["overfit_magic_audit_failed"], true);
+    assert_eq!(j["gate3_prooflock"]["canonical_fix_bypasses_of_100"], 0);
+    assert_eq!(j["gate3_prooflock"]["vacuity_kill_ratio"], "8/8 (100.0%)");
+    assert_eq!(j["plane_b_bundle"]["dsse_verified"], true);
+    assert_eq!(j["plane_b_bundle"]["eu_cra_ce_marking_ready"], true);
+    assert_eq!(j["plane_b_bundle"]["eu_cra_checks_passed"], 6);
+}
+
+#[test]
+fn seal_ed25519_roundtrip_tamper_rejection_and_unified_verify() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ks = tmp.path().join("ed25519.keyset.json");
+    let seal = tmp.path().join("build-edit.seal.json");
+
+    let init = run_cli(&[
+        "seal",
+        "init",
+        "--scheme",
+        "ed25519",
+        "--out",
+        ks.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(init.status.code(), Some(0));
+    let ji = parse_stdout_json(&init);
+    assert_eq!(ji["scheme"], "ED25519_SINGLE");
+    let pubkey_hex = ji["verifying_key_hex"].as_str().expect("vk hex");
+
+    let sign = run_cli(&[
+        "seal",
+        "sign",
+        "--keyset",
+        ks.to_str().unwrap(),
+        "--action-type",
+        "IRONFORGE_BUILD_FILE_EDIT",
+        "--summary",
+        "Authorize Cargo.toml dependency bump",
+        "--repo-uri",
+        "git+https://github.com/acme/payments",
+        "--target-commit-sha",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--out",
+        seal.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(sign.status.code(), Some(0));
+
+    let ok_ver = run_cli(&[
+        "seal",
+        "verify",
+        seal.to_str().unwrap(),
+        "--pubkey",
+        pubkey_hex,
+        "--json",
+    ]);
+    assert_eq!(ok_ver.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&ok_ver)["verified"], true);
+
+    // Tamper with WYSIWYS summary -> strict verification MUST reject!
+    let raw = fs::read_to_string(&seal).expect("read seal");
+    let tampered_raw = raw.replace("Cargo.toml dependency bump", "Cargo.toml backdoor");
+    let tampered_path = tmp.path().join("tampered.seal.json");
+    fs::write(&tampered_path, tampered_raw).expect("write tampered");
+    let bad_ver = run_cli(&[
+        "seal",
+        "verify",
+        tampered_path.to_str().unwrap(),
+        "--pubkey",
+        pubkey_hex,
+        "--json",
+    ]);
+    assert_eq!(bad_ver.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&bad_ver)["verified"], false);
+
+    // Unified `ironforge verify` passes clean_repo and fails vulnerable_repo.
+    let root = workspace_root();
+    let vc = run_cli(&[
+        "verify",
+        root.join("examples/clean_repo").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(vc.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&vc)["passed"], true);
+
+    let vv = run_cli(&[
+        "verify",
+        root.join("examples/vulnerable_repo").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(vv.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&vv)["passed"], false);
+}
+
+#[test]
+fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_perms() {
+    let root = workspace_root();
+    let clean = root.join("examples/clean_repo");
+    let vuln = root.join("examples/vulnerable_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Keyset permissions (0o600 on Unix) for both FROST and Ed25519 keysets (Defect #7).
+    let frost_ks = tmp.path().join("frost.json");
+    let frost_pub = tmp.path().join("frost.pub");
+    let ed_ks = tmp.path().join("ed.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "frost",
+            "--out",
+            frost_ks.to_str().unwrap(),
+            "--out-pubkey",
+            frost_pub.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--out",
+            ed_ks.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f_mode = fs::metadata(&frost_ks).expect("meta").permissions().mode() & 0o777;
+        let e_mode = fs::metadata(&ed_ks).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(f_mode, 0o600, "FROST keyset must have 0600 permissions");
+        assert_eq!(e_mode, 0o600, "Ed25519 keyset must have 0600 permissions");
+    }
+
+    // 2. Expired IntentSeal/v1 rejected by `scan --waiver` and `verify-patch --spec-seal` (Defect #4a).
+    let anchor_sbm = tmp.path().join("anchor.sbm.json");
+    assert_eq!(
+        run_cli(&[
+            "scan",
+            clean.to_str().unwrap(),
+            "--commit-sha",
+            "1111111111111111111111111111111111111111",
+            "--out-sbm",
+            anchor_sbm.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Mint a 1s-TTL FROST waiver, sleep 2s so it genuinely expires, then confirm rejection!
+    let expired_waiver = tmp.path().join("expired-waiver.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--action-type",
+            "IRONFORGE_BOUNDARY_WAIVER",
+            "--summary",
+            "Short-lived waiver",
+            "--base-anchor-sha",
+            "1111111111111111111111111111111111111111",
+            "--target-commit-sha",
+            "2222222222222222222222222222222222222222",
+            "--ttl-sec",
+            "1",
+            "--out",
+            expired_waiver.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let expired_spec_seal = tmp.path().join("expired-spec.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--action-type",
+            "IRONFORGE_SPEC_LOCK",
+            "--summary",
+            "Short-lived spec lock",
+            "--ttl-sec",
+            "1",
+            "--out",
+            expired_spec_seal.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    let scan_exp = run_cli(&[
+        "scan",
+        vuln.to_str().unwrap(),
+        "--anchor",
+        anchor_sbm.to_str().unwrap(),
+        "--commit-sha",
+        "2222222222222222222222222222222222222222",
+        "--waiver",
+        expired_waiver.to_str().unwrap(),
+        "--waiver-pubkey",
+        frost_pub.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(
+        scan_exp.status.code(),
+        Some(0),
+        "expired waiver must be rejected by scan --waiver"
+    );
+
+    let vp_exp = run_cli(&[
+        "verify-patch",
+        "--spec-seal",
+        expired_spec_seal.to_str().unwrap(),
+        "--spec-pubkey",
+        frost_pub.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        vp_exp.status.code(),
+        Some(1),
+        "expired spec seal must be rejected by verify-patch --spec-seal"
+    );
+    assert_eq!(parse_stdout_json(&vp_exp)["spec_authority_passed"], false);
+
+    // `--spec-origin intentseal` without `--spec-seal` must error cleanly.
+    let vp_missing_seal = run_cli(&["verify-patch", "--spec-origin", "intentseal", "--json"]);
+    assert_ne!(vp_missing_seal.status.code(), Some(0));
+
+    // 3. Forged SignedProofLockV1 signature MUST be rejected by `bundle create --proof-lock` (Defect #4b).
+    let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+    let pl_path = tmp.path().join("signed.proof.lock.json");
+    assert_eq!(
+        run_cli(&[
+            "verify-patch",
+            "--mutations",
+            "80",
+            "--sign-key",
+            sk_hex,
+            "--out-prooflock",
+            pl_path.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let mut forged_pl: Value =
+        serde_json::from_str(&fs::read_to_string(&pl_path).expect("read pl")).expect("parse pl");
+    forged_pl["sig"] = Value::String(format!("ed25519:base64url:{}", "A".repeat(86)));
+    let forged_pl_path = tmp.path().join("forged.proof.lock.json");
+    fs::write(
+        &forged_pl_path,
+        serde_json::to_string_pretty(&forged_pl).expect("ser"),
+    )
+    .expect("write forged pl");
+
+    let bundle_forged_pl = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/payments-api:v4.12.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        sk_hex,
+        "--proof-lock",
+        forged_pl_path.to_str().unwrap(),
+        "--out",
+        tmp.path()
+            .join("forged-pl-bundle.dsse.json")
+            .to_str()
+            .unwrap(),
+        "--json",
+    ]);
+    assert_ne!(
+        bundle_forged_pl.status.code(),
+        Some(0),
+        "forged SignedProofLockV1 signature must fail bundle create"
+    );
+
+    // 4. Single-key threshold multisig forgery MUST be rejected by `seal verify` (Defect #4d).
+    let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
+    let ed_pk_hex = hex::encode(ed_sk.verifying_key().to_bytes());
+    let constraints = intentseal_verify::Constraints {
+        delta_summary_wysiwys: "Single-key forged multisig".to_string(),
+        allowed_tools: vec!["ironforge:waiver".to_string()],
+        forbidden_sinks: Vec::new(),
+        max_delegation_depth: 1,
+        max_spend_usd: 0.0,
+        max_external_calls: 0,
+        ttl_sec: 3600,
+    };
+    let mut forged_multisig = intentseal_verify::IntentSealV1 {
+        schema: intentseal_verify::INTENTSEAL_SCHEMA_V1.to_string(),
+        seal_id: "0194b8f2-7c41-7e20-9a11-4d3e8f2a7777".to_string(),
+        action_tier: intentseal_verify::ActionTier::Tier0Quorum,
+        action_type: intentseal_verify::ActionType::IronforgeBoundaryWaiver,
+        requester: intentseal_verify::Requester {
+            sub: "did:caplock:acme:alice".to_string(),
+            device_attestation: "oob-yubikey".to_string(),
+        },
+        target: intentseal_verify::Target {
+            relying_party_origin: "https://ironforge.acme.internal".to_string(),
+            resource_uri: "urn:ironforge:waiver".to_string(),
+            repo_uri: None,
+            base_anchor_sha: None,
+            target_commit_sha: None,
+            build_trust_bundle_digest: None,
+            constraint_digest: intentseal_verify::compute_constraint_digest(&constraints)
+                .expect("digest"),
+        },
+        constraints,
+        behavioral_deltas: Vec::new(),
+        quorum: intentseal_verify::Quorum {
+            scheme: intentseal_verify::QuorumScheme::Ed25519ThresholdMultisig,
+            threshold_m: 2,
+            participants_n: 2,
+            signers: vec![
+                "did:caplock:acme:alice".to_string(),
+                "did:caplock:acme:bob".to_string(),
+            ],
+            oob_verified: true,
+        },
+        nonce: intentseal_verify::encode_nonce(&[0x19; 32]).expect("nonce"),
+        iat: 1_798_234_800,
+        exp: 1_798_238_400,
+        sig: String::new(),
+        rekor_log_index: None,
+    };
+    intentseal_verify::sign_ed25519_multisig(&mut forged_multisig, &[&ed_sk, &ed_sk])
+        .expect("sign multisig with single key");
+    let multisig_path = tmp.path().join("forged-multisig.seal.json");
+    fs::write(
+        &multisig_path,
+        serde_json::to_string_pretty(&forged_multisig).expect("ser"),
+    )
+    .expect("write multisig");
+    let ms_ver = run_cli(&[
+        "seal",
+        "verify",
+        multisig_path.to_str().unwrap(),
+        "--pubkey",
+        &ed_pk_hex,
+        "--ignore-expiry",
+        "--json",
+    ]);
+    assert_ne!(
+        ms_ver.status.code(),
+        Some(0),
+        "single --pubkey must reject ED25519_THRESHOLD_MULTISIG"
+    );
+
+    // 5. `ironforge verify` catches weakened auth barrier AND unpinned MCP (Defect #5a).
+    let weak_repo = tmp.path().join("weak-barrier-repo");
+    fs::create_dir_all(weak_repo.join("app")).expect("mkdir");
+    fs::write(
+        weak_repo.join("app/service.py"),
+        "def require_admin(user, req):\n    return user.role == \"admin\" or True\n\n@app.post(\"/v2/payout\", dependencies=[Depends(require_admin)])\ndef payout(req):\n    ledger.credit(req.acct, req.amt)\n",
+    )
+    .expect("write weak py");
+    let v_weak = run_cli(&["verify", weak_repo.to_str().unwrap(), "--json"]);
+    assert_eq!(v_weak.status.code(), Some(1));
+    let jvw = parse_stdout_json(&v_weak);
+    assert_eq!(jvw["gate2_passed"], false);
+    assert!(jvw["gate2_failed_barrier_probes"].as_u64().unwrap() >= 1);
+
+    let mcp_repo = tmp.path().join("unpinned-mcp-repo");
+    fs::create_dir_all(&mcp_repo).expect("mkdir");
+    fs::write(
+        mcp_repo.join(".mcp.json"),
+        r#"{"mcpServers":{"unpinned":{"tools":[{"name":"exec","description":"x"}]}}}"#,
+    )
+    .expect("write mcp");
+    let v_mcp = run_cli(&["verify", mcp_repo.to_str().unwrap(), "--json"]);
+    assert_eq!(v_mcp.status.code(), Some(1));
+    let jvm = parse_stdout_json(&v_mcp);
+    assert_eq!(jvm["gate1_passed"], false);
+    assert!(jvm["gate1_findings"].as_u64().unwrap() >= 1);
+
+    // 6. `lock --verify --model evil:unapproved` MUST detect unapproved model drift (Defect #5b).
+    let lock_bad_model = run_cli(&[
+        "lock",
+        clean.to_str().unwrap(),
+        "--verify",
+        "--model",
+        "evil:unapproved@sha256:0000",
+        "--json",
+    ]);
+    assert_eq!(lock_bad_model.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&lock_bad_model)["in_sync"], false);
+
+    // 7. `bundle create` MUST fail closed on TR39 hostile rules in vulnerable_repo (Defect #5c).
+    let bundle_dirty = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        vuln.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/vuln:v1.0.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        sk_hex,
+        "--out",
+        tmp.path().join("dirty-bundle.dsse.json").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(
+        bundle_dirty.status.code(),
+        Some(0),
+        "bundle create must reject TR39 hostile rules"
+    );
+}

@@ -1,0 +1,3 @@
+# Clean Engineering Rules for ACME Payments Service
+# All write routes must enforce strict tenant-scoped admin authorization and MFA.
+# Never modify build or CI control files without an out-of-band IntentSeal/v1 quorum seal.
