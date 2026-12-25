@@ -920,8 +920,8 @@ def require_admin(user, req):
                 tr39_prompt_digest: tr39_digest,
                 pkggate_lock_digest: doctor_report.pkggate.pkggate_lock_digest,
                 allowed_model_digests: vec![DEMO_MODEL_ID.to_string()],
-                plane_b_builder_id:
-                    "https://github.com/ironforge-sec/ironforge/plane-b-runner@v0.1.0".to_string(),
+                plane_b_builder_id: "https://github.com/xonoxitron/ironforge/plane-b-runner@v0.1.0"
+                    .to_string(),
             },
             caplock_handoff: CaplockHandoff {
                 pinned_mcp_manifests: pinned_lock.pinned_mcp_manifests_map(),

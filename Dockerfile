@@ -25,7 +25,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 LABEL org.opencontainers.image.title="IRONFORGE" \
       org.opencontainers.image.description="Post-Human Software Factory Build & Merge Control Plane (Zero-LLM TCB)" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/ironforge-sec/ironforge"
+      org.opencontainers.image.source="https://github.com/xonoxitron/ironforge"
 
 COPY --from=builder /src/target/release/ironforge /usr/local/bin/ironforge
 

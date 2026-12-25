@@ -34,7 +34,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the maintainers responsible for enforcement at `conduct@ironforge.dev`. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the maintainers responsible for enforcement via GitHub Security/Private reporting or the maintainer contact listed in [`SECURITY.md`](SECURITY.md). All complaints will be reviewed and investigated promptly and fairly.
 
 ## Attribution
 

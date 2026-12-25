@@ -3,17 +3,27 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ironforge-sec/ironforge/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-2EA043?style=flat-square&logo=githubactions&logoColor=white" alt="CI Status" /></a>
+  <a href="https://github.com/xonoxitron/ironforge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/ironforge/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI Status" /></a>
+  <a href="https://github.com/xonoxitron/ironforge/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0-0D47A1?style=flat-square" alt="Version v0.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-FF5722?style=flat-square" alt="Apache-2.0 License" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20%7C%20100%25%20Safe-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2021" /></a>
   <a href="docs/EU_CRA_COMPLIANCE.md"><img src="https://img.shields.io/badge/EU%20CRA%202027-CE--Marking%20Ready-0D47A1?style=flat-square" alt="EU CRA 2027 Ready" /></a>
   <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Runtime%20LLM%20TCB-0%25%20Deterministic-FF5722?style=flat-square" alt="Zero-LLM TCB" /></a>
-  <a href="ARCHITECTURE.md#latency--ci-overhead-budget"><img src="https://img.shields.io/badge/Prod%20Runtime%20Tax-0.00%25-2EA043?style=flat-square" alt="0% Prod Tax" /></a>
+  <a href="ARCHITECTURE.md#5-latency--ci-overhead-budget"><img src="https://img.shields.io/badge/Prod%20Runtime%20Tax-0.00%25-2EA043?style=flat-square" alt="0% Prod Tax" /></a>
 </p>
 
 <p align="center">
   <strong>Hermetic Cleanroom · Cumulative N-PR Security-Boundary Ledger · Externally-Anchored Adversarial Proof-Gate</strong><br/>
   <em>Deterministic Rust + Pure-Rust Fixed-Point Datalog control plane sealing autonomous AI software pipelines ahead of the December 11, 2027 EU Cyber Resilience Act mandate.</em>
+</p>
+
+<p align="center">
+  <a href="#5-minute-quickstart-zero-saas-zero-llm-keys">Quickstart</a> ·
+  <a href="#architecture-overview">Architecture</a> ·
+  <a href="#live-verification--measured-benchmarks">Benchmarks</a> ·
+  <a href="#xonoxitron-deterministic-ai-security-stack">Ecosystem</a> ·
+  <a href="#documentation--governance">Docs</a> ·
+  <a href="llms.txt"><code>llms.txt</code></a>
 </p>
 
 ---
@@ -205,19 +215,28 @@ All results below were measured live on the optimized release binary (`target/re
 
 ---
 
-## Cross-Plane Interoperability (4 Open Protocols)
+## `xonoxitron` Deterministic AI-Security Stack
 
-IRONFORGE operates **100% standalone** on Day 1 and composes cleanly across the 3-tool deterministic stack over four Apache-2.0 wire contracts:
+**IRONFORGE**, **CAPLOCK**, and **BULKHEAD** each run **100% standalone** on Day 1 and compose seamlessly across the full autonomous-software lifecycle over four open Apache-2.0 wire contracts (`IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, and `KillSignal/v1` / `OCSF ObservedEdge`):
+
+| Repository | Plane | License | Core Role |
+| :--- | :--- | :---: | :--- |
+| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | Build & Merge Control Plane | Apache-2.0 | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Datalog boundary ledger, Mutant-PoC ProofLock, RFC 9591 FROST `IntentSeal/v1`, and signed EU CRA 2027 `BuildTrustBundle/v1` |
+| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `3 µs` offline Biscuit capability tokens, `FIDES` `(C,I)` dynamic taint gate, `<50 ms` recursive epoch revocation, `CHeaT` tripwires, and keyless LLM inference broker |
+| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | Linux eBPF Host Containment Plane | Apache-2.0 | Verifier-safe eBPF CO-RE 64B causal flight recorder, sub-200ms Airlock Dinic min-cut, live RAM-KEV ELF reachability, JIT-LLM malware sniffer, and `<24h` atomic EU CRA forensics |
 
 1. **`IntentSeal/v1`** — Consumes out-of-band FIDO2/FROST human quorum seals for build-control file edits, Tier-0 $N$-PR boundary waivers, and externally anchored security specs.
 2. **`BuildTrustBundle/v1`** — Emits signed `in-toto` / Sigstore OCI bundles carrying Cognitive-SLSA provenance, `CAPLOCK` pinned MCP Merkle roots & Tier-0 sinks, `BULKHEAD` expected service edges & RAM-KEV symbol maps, and the **EU CRA Dec 11, 2027** compliance dossier.
 3. **`LineageTaint/v1` (`16B X-Caplock-Lineage`)** — Bridged between `CAPLOCK` and `BULKHEAD` for runtime enforcement of pinned manifests.
 4. **`OCSF ObservedEdge` Feedback Loop** — Ingests runtime edges and sanitized exploit reproducers from `BULKHEAD` into `ironforge-ledger` and `ironforge-prooflock` to close async-bus/reflection blind spots permanently.
 
+Related security & bare-metal projects by [`@xonoxitron`](https://github.com/xonoxitron): [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) · [`boresight`](https://github.com/xonoxitron/boresight) · [`metamorph`](https://github.com/xonoxitron/metamorph) · [`asmie`](https://github.com/xonoxitron/asmie) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio)
+
 ---
 
 ## Documentation & Governance
 
+- [llms.txt](llms.txt) — Coding-agent & LLM architecture, API, wire-contract, and CLI index (`llmstxt.org`)
 - [ARCHITECTURE.md](ARCHITECTURE.md) — TCB boundaries, pure-Rust Datalog engine + `.dl` export, Plane A/B isolation, canonical schemas
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Adversary model, R1–R6 hardening matrix, honest residual risks
 - [docs/EU_CRA_COMPLIANCE.md](docs/EU_CRA_COMPLIANCE.md) — Regulation (EU) 2024/2847 CE-marking & dossier mapping
@@ -227,6 +246,10 @@ IRONFORGE operates **100% standalone** on Day 1 and composes cleanly across the 
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 
+## Keywords
+
+`AI code security` · `autonomous coding agents` · `supply chain security` · `DevSecOps` · `AppSec` · `CI/CD security` · `deterministic Datalog` · `SLSA provenance` · `in-toto DSSE` · `CycloneDX SBOM` · `SPDX 3.0 AI-BOM` · `EU Cyber Resilience Act` · `EU CRA 2027` · `MCP security` · `TR39 Unicode smuggling` · `slopsquatting defense` · `RFC 9591 FROST` · `IntentSeal` · `mutant testing` · `Rust security`
+
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Created by **Matteo Pisani ([@xonoxitron](https://github.com/xonoxitron))** · Licensed under the [Apache License, Version 2.0](LICENSE).

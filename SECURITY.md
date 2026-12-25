@@ -20,8 +20,8 @@ Security vulnerabilities in any of the following components are treated as **Cri
 **Do NOT open public GitHub issues for suspected security vulnerabilities.**
 
 Please report vulnerabilities privately via:
-- **Email:** `security@ironforge.dev`
-- **GitHub Security Advisories:** Private vulnerability reporting on this repository
+1. **GitHub Private Vulnerability Reporting** *(preferred)*: [https://github.com/xonoxitron/ironforge/security/advisories/new](https://github.com/xonoxitron/ironforge/security/advisories/new)
+2. **Direct Maintainer Contact:** Contact [`@xonoxitron`](https://github.com/xonoxitron) privately via GitHub.
 
 Please include:
 1. Affected crate(s), commit SHA or version, and reproduction steps

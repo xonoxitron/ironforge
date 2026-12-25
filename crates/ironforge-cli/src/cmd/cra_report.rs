@@ -88,7 +88,7 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
         None,
         &[],
         &[],
-        "https://github.com/ironforge-sec/ironforge/plane-b-runner@v0.1.0",
+        "https://github.com/xonoxitron/ironforge/plane-b-runner@v0.1.0",
         None,
         false,
         &[],

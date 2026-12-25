@@ -14,9 +14,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-authors = ["IRONFORGE Contributors"]
-homepage = "https://ironforge.dev"
-repository = "https://github.com/ironforge-sec/ironforge"
+authors = ["Matteo Pisani (@xonoxitron)"]
+homepage = "https://github.com/xonoxitron/ironforge"
+repository = "https://github.com/xonoxitron/ironforge"
 keywords = ["security", "supply-chain", "datalog", "slsa", "eu-cra"]
 categories = ["development-tools", "cryptography", "command-line-utilities"]
 
