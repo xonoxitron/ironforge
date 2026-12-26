@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Multi-stage hermetic Rust build for IRONFORGE (Plane-B Zero-LLM Control Plane)
 
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:1.96-slim-bookworm AS builder
 
 WORKDIR /src
 

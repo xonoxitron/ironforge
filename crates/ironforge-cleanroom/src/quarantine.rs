@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value as YamlValue;
+use serde_yaml_ng::Value as YamlValue;
 use walkdir::WalkDir;
 
 use crate::error::{
@@ -419,7 +419,7 @@ pub fn audit_workflow_yaml(
         });
     }
     let mut doc: YamlValue =
-        serde_yaml::from_str(content).map_err(|source| CleanroomError::Yaml {
+        serde_yaml_ng::from_str(content).map_err(|source| CleanroomError::Yaml {
             context: file.to_string(),
             source,
         })?;

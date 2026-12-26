@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use intentseal_verify::{
     compute_constraint_digest, encode_nonce, frost_generate_dealer_keys, sign_ed25519_single,
@@ -24,6 +23,7 @@ use ironforge_cleanroom::{
     Tr39Category, CONTEXT_LOCK_FILENAME, EXTENDED_BUILD_CONTROL_GLOBS,
 };
 use ironforge_protocol::{CodingModelPin, PkgGatePolicy};
+use jiff::{SignedDuration, Timestamp};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng as _;
 use serde_json::json;
@@ -959,7 +959,7 @@ fn pkggate_per_version_14_day_quarantine_blocks_new_version_of_old_package() {
 }"#,
     );
 
-    let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
+    let now: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
     let opts = PkgGateOptions {
         policy: PkgGatePolicy::default(), // 14-day minimum per-version age
         now,
@@ -969,8 +969,8 @@ fn pkggate_per_version_14_day_quarantine_blocks_new_version_of_old_package() {
                 ecosystem: PackageEcosystem::Npm,
                 name: "lodash".to_string(),
                 version: "4.17.22".to_string(),
-                published_at: now - Duration::days(2),
-                package_created_at: Some(now - Duration::days(3650)),
+                published_at: now - SignedDuration::from_hours(2 * 24),
+                package_created_at: Some(now - SignedDuration::from_hours(3650 * 24)),
                 trusted_publisher: true,
                 maintainers: vec!["jdalton".to_string()],
                 previous_maintainers: vec!["jdalton".to_string()],
@@ -982,8 +982,8 @@ fn pkggate_per_version_14_day_quarantine_blocks_new_version_of_old_package() {
                 ecosystem: PackageEcosystem::Npm,
                 name: "express".to_string(),
                 version: "4.21.0".to_string(),
-                published_at: now - Duration::days(90),
-                package_created_at: Some(now - Duration::days(4000)),
+                published_at: now - SignedDuration::from_hours(90 * 24),
+                package_created_at: Some(now - SignedDuration::from_hours(4000 * 24)),
                 trusted_publisher: true,
                 maintainers: vec!["expressjs".to_string()],
                 previous_maintainers: vec!["expressjs".to_string()],
@@ -1011,7 +1011,7 @@ fn pkggate_maintainer_and_repo_ownership_drift_alerts() {
     let dir = TempDir::new().expect("tempdir");
     write_repo_file(dir.path(), "requirements.txt", "requests==2.33.0\n");
 
-    let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
+    let now: Timestamp = "2026-12-25T12:00:00Z".parse().unwrap();
     let opts = PkgGateOptions {
         policy: PkgGatePolicy::default(),
         now,
@@ -1019,8 +1019,8 @@ fn pkggate_maintainer_and_repo_ownership_drift_alerts() {
             ecosystem: PackageEcosystem::PyPi,
             name: "requests".to_string(),
             version: "2.33.0".to_string(),
-            published_at: now - Duration::days(45),
-            package_created_at: Some(now - Duration::days(3000)),
+            published_at: now - SignedDuration::from_hours(45 * 24),
+            package_created_at: Some(now - SignedDuration::from_hours(3000 * 24)),
             trusted_publisher: false,
             maintainers: vec!["shady-buyer-99".to_string()],
             previous_maintainers: vec!["psf-requests".to_string()],

@@ -9,7 +9,6 @@ use std::fs;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
-use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::SigningKey;
 use intentseal_verify::{
     compute_constraint_digest, encode_nonce, frost_generate_dealer_keys, sign_frost_ed25519,
@@ -43,6 +42,7 @@ use ironforge_protocol::{
     CONTINUOUS_BOUNDARY_DELTA_WAIVED, IN_TOTO_STATEMENT_V1, OCSF_CLASS_NETWORK_ACTIVITY,
     OCSF_OBSERVED_EDGE_SCHEMA_V1, OCSF_VERSION_V1_3_0,
 };
+use jiff::{SignedDuration, Timestamp};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng as _;
 use serde::Serialize;
@@ -250,7 +250,7 @@ jobs:
         .iter()
         .any(|d| d.kind == ironforge_cleanroom::ContextDriftKind::McpToolRugPull);
 
-    let now_utc = Utc::now();
+    let now_utc = Timestamp::now();
     let doc_opts = DoctorOptions {
         live_mcp_tools: live_mcp_rugpull,
         pkggate: PkgGateOptions {
@@ -259,7 +259,7 @@ jobs:
                 ecosystem: PackageEcosystem::Npm,
                 name: "express-auth-middleware-v2".to_string(),
                 version: "1.0.0".to_string(),
-                published_at: now_utc - ChronoDuration::days(2),
+                published_at: now_utc - SignedDuration::from_hours(2 * 24),
                 package_created_at: None,
                 trusted_publisher: false,
                 maintainers: vec!["new-unverified-acct".to_string()],
@@ -872,7 +872,7 @@ def require_admin(user, req):
     // PLANE B: SIGNED BUILDTRUSTBUNDLE/V1 DSSE ENVELOPE + EU CRA 2027 DOSSIER
     // =========================================================================
     let pb_start = Instant::now();
-    let now_rfc3339 = Utc::now().to_rfc3339();
+    let now_rfc3339 = Timestamp::now().to_string();
     let sbom = CycloneDx16Builder::new(
         "payments-api",
         "4.12.0",

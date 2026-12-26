@@ -32,7 +32,7 @@ ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.1.0" }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 ryu-js = "1.0"
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
 toml = "0.8"
 
 # Cryptography & Hashing (ALIGNED on rand_core 0.6 / digest 0.10 — DO NOT MIX v2/v3)
@@ -50,7 +50,7 @@ zeroize = "1.8"
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 
 # Error Handling, CLI, Tracing & Terminal UX
 thiserror = { version = "2.0", default-features = false }

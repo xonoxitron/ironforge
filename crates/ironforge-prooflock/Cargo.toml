@@ -23,7 +23,6 @@ rand_core.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true
 thiserror.workspace = true
-chrono.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

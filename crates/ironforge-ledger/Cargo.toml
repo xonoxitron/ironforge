@@ -14,7 +14,7 @@ ironforge-protocol.workspace = true
 intentseal-verify = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-serde_yaml.workspace = true
+serde_yaml_ng.workspace = true
 blake3 = { workspace = true, features = ["std"] }
 thiserror.workspace = true
 walkdir.workspace = true

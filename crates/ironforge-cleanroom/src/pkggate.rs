@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Utc};
 use ironforge_protocol::{blake3_merkle_root, PkgGatePolicy};
+use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -73,11 +73,11 @@ pub struct PackageReleaseMetadata {
     /// Exact published version (e.g., `"1.4.2"`).
     pub version: String,
     /// Publication timestamp for this exact version (enforces per-version quarantine).
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
     /// Optional initial creation timestamp of the package itself (historical age does NOT bypass
     /// per-version quarantine for newly published versions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_created_at: Option<DateTime<Utc>>,
+    pub package_created_at: Option<Timestamp>,
     /// Whether this release carries verified registry Trusted Publisher / OIDC provenance.
     #[serde(default)]
     pub trusted_publisher: bool,
@@ -160,7 +160,7 @@ pub struct PkgGateOptions {
     /// Canonical `PkgGatePolicy` from `ironforge-protocol` (`context.lock`).
     pub policy: PkgGatePolicy,
     /// Reference UTC clock used for deterministic release-age quarantine evaluation.
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// Optional in-memory registry metadata records (merged with `.ironforge/pkggate-metadata.json` if present).
     pub registry_metadata: Vec<PackageReleaseMetadata>,
     /// Explicit package names exempt from typosquat/slopsquat heuristics (internal/private packages).
@@ -171,7 +171,7 @@ impl Default for PkgGateOptions {
     fn default() -> Self {
         Self {
             policy: PkgGatePolicy::default(),
-            now: Utc::now(),
+            now: Timestamp::now(),
             registry_metadata: Vec::new(),
             allowlisted_packages: BTreeSet::new(),
         }
@@ -1589,13 +1589,15 @@ pub fn evaluate_release_metadata(
     dep: &ParsedDependency,
     meta: &PackageReleaseMetadata,
     policy: &PkgGatePolicy,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<PkgGateFinding> {
     let mut findings = Vec::new();
 
     // 1. Per-version release-age quarantine check (resets on every newly published version!).
-    let min_secs = i64::from(policy.per_version_min_age_days).saturating_mul(86_400);
-    if meta.published_at.timestamp() <= 0 {
+    let min_age = SignedDuration::from_secs(
+        i64::from(policy.per_version_min_age_days).saturating_mul(86_400),
+    );
+    if meta.published_at <= Timestamp::UNIX_EPOCH {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::ReleaseAgeQuarantineViolation,
             severity: Severity::Critical,
@@ -1609,7 +1611,7 @@ pub fn evaluate_release_metadata(
                 meta.version,
                 dep.name,
                 dep.ecosystem.as_str(),
-                meta.published_at.to_rfc3339(),
+                meta.published_at,
                 policy.per_version_min_age_days
             ),
             remediation: format!(
@@ -1618,9 +1620,10 @@ pub fn evaluate_release_metadata(
             ),
         });
     } else {
-        let age_secs = (now - meta.published_at).num_seconds();
-        if age_secs < min_secs {
-            let (severity, message) = if age_secs < 0 {
+        let age = now.duration_since(meta.published_at);
+        if age < min_age {
+            let age_secs = age.as_secs();
+            let (severity, message) = if age.is_negative() {
                 (
                     Severity::Critical,
                     format!(

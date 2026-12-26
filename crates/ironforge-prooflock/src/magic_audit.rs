@@ -936,14 +936,10 @@ fn looks_like_specific_literal_target(s: &str) -> bool {
     }
     // 4. Literal multi-label hostname (e.g., `metadata.google.internal`)
     let labels: Vec<&str> = s.split('.').collect();
-    if labels.len() >= 3
+    labels.len() >= 3
         && labels
             .iter()
             .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    {
-        return true;
-    }
-    false
 }
 
 fn extract_js_anchored_regex_literal(line: &str) -> Option<String> {
@@ -1148,10 +1144,7 @@ fn is_rust_lifetime_apostrophe(bytes: &[u8], i: usize) -> bool {
     if bytes.get(i..i + 7) == Some(b"'static") && bytes.get(i + 7) != Some(&b'\'') {
         return true;
     }
-    if bytes.get(i..i + 2) == Some(b"'_") && bytes.get(i + 2) != Some(&b'\'') {
-        return true;
-    }
-    false
+    bytes.get(i..i + 2) == Some(b"'_") && bytes.get(i + 2) != Some(&b'\'')
 }
 
 /// Strips purely diagnostic/error/log message call arguments (`Err(...)`, `bail!(...)`,

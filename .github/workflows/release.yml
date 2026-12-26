@@ -34,7 +34,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release ironforge binary
-        run: cargo build --release --bin ironforge --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin ironforge --target ${{ matrix.target }}
       - name: Package artifact and checksum
         shell: bash
         run: |
@@ -61,6 +61,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
           merge-multiple: true
       - name: Generate consolidated SHA256SUMS

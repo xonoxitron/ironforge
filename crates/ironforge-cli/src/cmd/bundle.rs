@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::Utc;
 use clap::{Args, Subcommand};
 use ironforge_cleanroom::{
     audit_repo_packages, generate_context_lock, load_context_lock, scan_repo_rules,
@@ -28,6 +27,7 @@ use ironforge_protocol::{
     SharedDaemonProfile, Spdx30AiBom, Spdx30AiBomBuilder, StaticDsseKeyResolver, Subject,
     BUILD_TRUST_BUNDLE_PREDICATE_V1, CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, IN_TOTO_STATEMENT_V1,
 };
+use jiff::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -312,7 +312,7 @@ pub fn assemble_bundle_from_repo(
     };
 
     // 5. Build CycloneDX 1.6 SBOM + SPDX 3.0 AI-BOM + EU CRA 2027 dossier.
-    let now_rfc3339 = Utc::now().to_rfc3339();
+    let now_rfc3339 = Timestamp::now().to_string();
     let product_name = derive_product_name(subject_name, repo_path);
     let product_version = derive_product_version(subject_name);
     let serial_uuid = Uuid::now_v7().to_string();

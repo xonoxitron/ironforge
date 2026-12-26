@@ -5,7 +5,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, TimeZone, Utc};
 use intentseal_verify::{StaticKeyResolver, VerifyOptions};
 use ironforge_cleanroom::{
     audit_repo_ci, audit_repo_packages, audit_workflow_yaml, check_package_name, compile_glob_set,
@@ -26,6 +25,7 @@ use ironforge_protocol::{
     blake3_digest, BuildControlFilesLock, ContextLockV1, PkgGatePolicy, RulesFileLock,
     CONTEXT_LOCK_SCHEMA_V1, DEFAULT_BUILD_CONTROL_POLICY, DEFAULT_MARKDOWN_IMG_POLICY,
 };
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -1408,10 +1408,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 
 #[test]
 fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
-    let now = Utc
-        .with_ymd_and_hms(2026, 12, 25, 12, 0, 0)
-        .single()
-        .expect("now");
+    let now: Timestamp = "2026-12-25T12:00:00Z".parse().expect("now");
     let policy = PkgGatePolicy {
         per_version_min_age_days: 14,
         require_trusted_publisher: false,
@@ -1442,7 +1439,7 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     // 1. 13d 23h59m59s -> QUARANTINED (High)
     let just_under = evaluate_release_metadata(
         &dep,
-        &make_meta(now - (Duration::days(14) - Duration::seconds(1))),
+        &make_meta(now - (SignedDuration::from_hours(14 * 24) - SignedDuration::from_secs(1))),
         &policy,
         now,
     );
@@ -1456,15 +1453,19 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     // 2. 14d minus 1 nanosecond -> QUARANTINED (High)
     let subsec_under = evaluate_release_metadata(
         &dep,
-        &make_meta(now - (Duration::days(14) - Duration::nanoseconds(1))),
+        &make_meta(now - (SignedDuration::from_hours(14 * 24) - SignedDuration::from_nanos(1))),
         &policy,
         now,
     );
     assert_eq!(subsec_under.len(), 1);
 
     // 3. Exact 14d 00h00m00s -> ALLOWED!
-    let exact_14d =
-        evaluate_release_metadata(&dep, &make_meta(now - Duration::days(14)), &policy, now);
+    let exact_14d = evaluate_release_metadata(
+        &dep,
+        &make_meta(now - SignedDuration::from_hours(14 * 24)),
+        &policy,
+        now,
+    );
     assert!(
         exact_14d.is_empty(),
         "exact 14d must be allowed: {exact_14d:?}"
@@ -1473,18 +1474,26 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     // 4. 2d 23h59m59s -> Critical vs 3d 00h00m00s -> High
     let under_3d = evaluate_release_metadata(
         &dep,
-        &make_meta(now - (Duration::days(3) - Duration::seconds(1))),
+        &make_meta(now - (SignedDuration::from_hours(3 * 24) - SignedDuration::from_secs(1))),
         &policy,
         now,
     );
     assert_eq!(under_3d[0].severity, Severity::Critical);
-    let exact_3d =
-        evaluate_release_metadata(&dep, &make_meta(now - Duration::days(3)), &policy, now);
+    let exact_3d = evaluate_release_metadata(
+        &dep,
+        &make_meta(now - SignedDuration::from_hours(3 * 24)),
+        &policy,
+        now,
+    );
     assert_eq!(exact_3d[0].severity, Severity::High);
 
     // 5. Future / clock-skew timestamp (+1s and +365d, even with min_age_days=0) -> Critical!
-    let future_1s =
-        evaluate_release_metadata(&dep, &make_meta(now + Duration::seconds(1)), &policy, now);
+    let future_1s = evaluate_release_metadata(
+        &dep,
+        &make_meta(now + SignedDuration::from_secs(1)),
+        &policy,
+        now,
+    );
     assert_eq!(future_1s.len(), 1);
     assert_eq!(future_1s[0].severity, Severity::Critical);
     assert!(future_1s[0].message.contains("future/clock-skew"));
@@ -1495,7 +1504,7 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     };
     let future_zero_policy = evaluate_release_metadata(
         &dep,
-        &make_meta(now + Duration::seconds(60)),
+        &make_meta(now + SignedDuration::from_secs(60)),
         &zero_day_policy,
         now,
     );
@@ -1503,7 +1512,7 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     assert_eq!(future_zero_policy[0].severity, Severity::Critical);
 
     // 6. Epoch-0 (1970-01-01T00:00:00Z) and pre-epoch (-1s) -> QUARANTINED fail-closed (Critical)!
-    let epoch_0 = Utc.timestamp_opt(0, 0).single().expect("epoch 0");
+    let epoch_0 = Timestamp::from_second(0).expect("epoch 0");
     let epoch_0_res = evaluate_release_metadata(&dep, &make_meta(epoch_0), &policy, now);
     assert_eq!(epoch_0_res.len(), 1);
     assert_eq!(
@@ -1512,7 +1521,7 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
     );
     assert_eq!(epoch_0_res[0].severity, Severity::Critical);
 
-    let pre_epoch = Utc.timestamp_opt(-1, 0).single().expect("pre-epoch");
+    let pre_epoch = Timestamp::from_second(-1).expect("pre-epoch");
     let pre_epoch_res = evaluate_release_metadata(&dep, &make_meta(pre_epoch), &policy, now);
     assert_eq!(pre_epoch_res.len(), 1);
     assert_eq!(pre_epoch_res[0].severity, Severity::Critical);
@@ -1727,15 +1736,12 @@ fn doctor_error_paths_explicit_lock_policy_adoption_and_enum_labels() {
     )
     .expect("write lock");
 
-    let now = Utc
-        .with_ymd_and_hms(2026, 12, 25, 12, 0, 0)
-        .single()
-        .expect("now");
+    let now: Timestamp = "2026-12-25T12:00:00Z".parse().expect("now");
     let meta_20d = vec![PackageReleaseMetadata {
         ecosystem: PackageEcosystem::Npm,
         name: "lodash".to_string(),
         version: "4.17.21".to_string(),
-        published_at: now - Duration::days(20),
+        published_at: now - SignedDuration::from_hours(20 * 24),
         package_created_at: None,
         trusted_publisher: true,
         maintainers: vec![],

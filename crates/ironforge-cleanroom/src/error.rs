@@ -79,9 +79,9 @@ pub enum CleanroomError {
     Yaml {
         /// File or subsystem context.
         context: String,
-        /// Underlying `serde_yaml` error.
+        /// Underlying `serde_yaml_ng` error.
         #[source]
-        source: serde_yaml::Error,
+        source: serde_yaml_ng::Error,
     },
 
     /// TOML manifest parsing error.

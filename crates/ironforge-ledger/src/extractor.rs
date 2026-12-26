@@ -1487,7 +1487,7 @@ impl ExtractorState {
     // OpenAPI / Swagger YAML & JSON
     // -------------------------------------------------------------------------
     fn scan_openapi_yaml(&mut self, rel: &str, content: &str) {
-        if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(content) {
+        if let Ok(val) = serde_yaml_ng::from_str::<serde_json::Value>(content) {
             self.extract_openapi_value(rel, &val);
         }
     }
@@ -1582,7 +1582,7 @@ impl ExtractorState {
     // -------------------------------------------------------------------------
     fn scan_k8s_yaml(&mut self, rel: &str, content: &str) {
         use serde::Deserialize as _;
-        for (doc_idx, doc) in serde_yaml::Deserializer::from_str(content).enumerate() {
+        for (doc_idx, doc) in serde_yaml_ng::Deserializer::from_str(content).enumerate() {
             let Ok(val) = serde_json::Value::deserialize(doc) else {
                 continue;
             };

@@ -8,7 +8,12 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # curve25519-dalek 4.1.3 is pinned by frost-ed25519 2.2.0 (=4.1.3) and ed25519-dalek 2.2.0 (^4).
+    # Per RUSTSEC-2026-0620, 4.0.0-4.1.3 is ONLY affected when compiled with nightly Rust on AVX-512 CPUs;
+    # IRONFORGE compiles strictly on stable Rust where the AVX-512 backend is disabled (official workaround).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 bug only affects nightly builds; IRONFORGE builds strictly on stable Rust" },
+]
 
 [licenses]
 version = 2
