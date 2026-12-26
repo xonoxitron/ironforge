@@ -3333,3 +3333,73 @@ fn regression_verify_diff_base_shallow_clone_gives_fetch_depth_hint() {
         "expected actionable shallow-clone hint, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn regression_write_outputs_allow_symlinked_parent_dir_like_macos_tmp() {
+    // Simulates macOS `/tmp -> /private/tmp`: parent directory is a valid symlink to a directory.
+    // Writing regular output files inside it MUST succeed, while writing to a symlink leaf file
+    // inside that same directory MUST still fail closed without clobbering the target.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clean = workspace_root().join("examples/clean_repo");
+    let real_dir = tmp.path().join("private_tmp");
+    fs::create_dir_all(&real_dir).unwrap();
+    let mac_tmp = tmp.path().join("tmp_link");
+    std::os::unix::fs::symlink(&real_dir, &mac_tmp).unwrap();
+
+    let sarif_out = mac_tmp.join("verify.sarif");
+    let md_out = mac_tmp.join("summary.md");
+    let sbom_out = mac_tmp.join("clean.cdx.json");
+
+    let r_ver = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--sarif",
+        sarif_out.to_str().unwrap(),
+        "--markdown-out",
+        md_out.to_str().unwrap(),
+        "--sbom-out",
+        sbom_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r_ver.status.code(),
+        Some(0),
+        "verify into symlinked parent dir failed: {}",
+        String::from_utf8_lossy(&r_ver.stdout)
+    );
+    assert!(real_dir.join("verify.sarif").is_file());
+    assert!(real_dir.join("summary.md").is_file());
+    assert!(real_dir.join("clean.cdx.json").is_file());
+
+    // Symlink leaf inside symlinked parent dir MUST STILL be rejected!
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, "UNTOUCHED").unwrap();
+    let leaf_link = mac_tmp.join("evil.sarif");
+    std::os::unix::fs::symlink(&victim, &leaf_link).unwrap();
+
+    let r_fail = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--sarif",
+        leaf_link.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_fail.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+
+    // Dangling parent symlink MUST also fail closed!
+    let dangling_parent = tmp.path().join("dangling_dir");
+    std::os::unix::fs::symlink(tmp.path().join("nonexistent_dir"), &dangling_parent).unwrap();
+    let r_dang = run_cli(&[
+        "sbom",
+        clean.to_str().unwrap(),
+        "--deterministic",
+        "--out",
+        dangling_parent.join("out.json").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_dang.status.code(), Some(0));
+}

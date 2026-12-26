@@ -185,7 +185,7 @@ All results below were measured live on the optimized release binary (`./target/
 | **1,000-Function Clone Family Detection** (`50×5` + `750` diverse) | `1,181.44 ms` | `10.54 ms` | **`8.06 ms`** (`7.60 ms` min) | `124,069 fns/s` | **`1.31×`** / **`146.6×`** |
 | **1,000-Component Deterministic CycloneDX 1.6 SBOM** (NEW) | — | — | **`7.44 ms`** (`6.90 ms` min) | `134,409 comps/s` | Validated + canonical JCS |
 
-### Workspace Test Suite (`cargo test --workspace --locked` — **362 / 362 Passed, 0 Failed**)
+### Workspace Test Suite (`cargo test --workspace --locked` — **363 / 363 Passed, 0 Failed**)
 
 | Crate | Tests Passed | Key Verified Properties |
 |---|---:|---|
@@ -194,8 +194,8 @@ All results below were measured live on the optimized release binary (`./target/
 | `ironforge-cleanroom` (Gate 1) | **91 / 91** | Fused SWAR + SIMD BLAKE3 TR39 (`2.65 GB/s`), **exhaustive `1,112,064`-scalar L1 confusable parity**, single-walk `CleanroomRepoIndex`, MCP rug pulls, build locks, *Clinejection* CI quarantine, zero-copy `PkgGate` (npm/PyPI/Cargo/`go.mod` + SRI/SHA-256 hashes) + **`proptest` fuzzers** |
 | `ironforge-ledger` (Gate 2) | **99 / 99** | Parallel polyglot extraction (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++), cross-file import/alias resolver, Flat-CSR bit-parallel + sink-pull Datalog (**256-case differential oracle** vs textbook `BTreeSet` for both pull & forward thresholds), two-level BLAKE3 incremental cache (**256-case adversarial/symlink/overflow fuzzer**), borrowed-token LSH clones, `--git-window`, barrier probes |
 | `ironforge-prooflock` (Gate 3) | **59 / 59** | `NO_AI_AUTHORED_SPECS` ban, CTI/`BULKHEAD` expiry guards, shared `diff_util` spec/magic auditors, reusable pipe-drainer pool (grandchild-fd-leak resilience) + `PersistentSubprocessPatchTarget` NDJSON worker pool (crash/hang/flood respawn + bit-identical `oracle_receipt_digest`), `8/8` vacuity, Tier-2/3 certs + **`proptest` fuzzers** |
-| `ironforge-cli` | **39 / 39** | End-to-end live binary tests for all 11 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, `bench`), SARIF 2.1.0, diff-aware `verify --diff-base` (legacy-debt ignore, shallow-clone hints, build-file block), GFM Markdown PR summary escaping, symlink-refusing file writes, cold-vs-warm `--cache-dir` parity, `bundle --sbom-out`, and `1` vs `4` thread `bench` determinism |
-| **Total Workspace** | **362 / 362** | **`+82` new tests over `v0.2.0` · `31/31` `#![no_std]` · `0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
+| `ironforge-cli` | **40 / 40** | End-to-end live binary tests for all 11 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, `bench`), SARIF 2.1.0, diff-aware `verify --diff-base` (legacy-debt ignore, shallow-clone hints, build-file block), GFM Markdown PR summary escaping, symlink-refusing file writes, cold-vs-warm `--cache-dir` parity, `bundle --sbom-out`, and `1` vs `4` thread `bench` determinism |
+| **Total Workspace** | **363 / 363** | **`+83` new tests over `v0.2.0` · `31/31` `#![no_std]` · `0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
 
 ### Measured Release Binary Transcript — `ironforge demo` (`22 ms` Total)
 

@@ -438,16 +438,24 @@ pub fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    match fs::symlink_metadata(parent) {
+    // Allow symlinked parent directories that resolve to an existing directory (e.g. macOS
+    // `/tmp -> /private/tmp`) while rejecting dangling parent symlinks and non-directories.
+    match fs::metadata(parent) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if !meta.is_dir() {
                 bail!(
-                    "refusing to write {label} inside unsafe parent directory `{}`",
+                    "refusing to write {label}: parent path `{}` is not a directory",
                     parent.display()
                 );
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(parent).is_ok() {
+                bail!(
+                    "refusing to write {label} through dangling parent symlink `{}`",
+                    parent.display()
+                );
+            }
             fs::create_dir_all(parent).with_context(|| {
                 format!(
                     "failed to create parent directory for {label} `{}`",

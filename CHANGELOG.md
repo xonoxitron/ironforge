@@ -44,8 +44,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Deterministic sticky-comment GFM PR summary (`<!-- ironforge-pr-summary:v1 -->`) with strict HTML/table cell escaping on `verify` and `scan`.
 - **Expanded `ironforge bench` (`6 → 9` Suites):**
   - Added `--suite warm-cache`, `--suite tr39-hostile`, and `--suite sbom` (plus `persistent_worker_p50_ms` telemetry inside `mutants_200_subprocess`) while keeping `ironforge.bench.report/v1` and all 6 existing suite IDs 100% backward-compatible.
-- **Formal Verification & Adversarial Fuzzing (`280 → 362` Tests, `+82` New):**
-  - Added 256-case differential Datalog `proptest` (testing BOTH sink-pull threshold `2048` and forward fallback `0` against an independent `BTreeSet` oracle), exhaustive `1,112,064`-scalar TR39 confusable parity test, 256-case adversarial cache fuzzer (`cache_adversarial.rs`, incl. overflow-abort & Unix `(dev, ino)` TOCTOU protection), CycloneDX 1.6 / PURL / `go.mod` / lockfile `proptest`s, persistent-worker & grandchild-fd-leak resilience tests, and 15 end-to-end CLI integration & security regression tests (`31/31` `#![no_std]` on `intentseal-verify`, `0` warnings, `0` new crates in `Cargo.lock`).
+- **Formal Verification & Adversarial Fuzzing (`280 → 363` Tests, `+83` New):**
+  - Added 256-case differential Datalog `proptest` (testing BOTH sink-pull threshold `2048` and forward fallback `0` against an independent `BTreeSet` oracle), exhaustive `1,112,064`-scalar TR39 confusable parity test, 256-case adversarial cache fuzzer (`cache_adversarial.rs`, incl. overflow-abort & Unix `(dev, ino)` TOCTOU protection), CycloneDX 1.6 / PURL / `go.mod` / lockfile `proptest`s, persistent-worker & grandchild-fd-leak resilience tests, and 16 end-to-end CLI integration & security regression tests (`31/31` `#![no_std]` on `intentseal-verify`, `0` warnings, `0` new crates in `Cargo.lock`).
 
 ## [0.2.0] - 2026-12-26
 
