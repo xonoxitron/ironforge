@@ -490,10 +490,9 @@ fn parse_integrity_hash(raw: &str) -> Option<(&'static str, String)> {
         ("SHA-512", h, 128)
     } else if let Some(h) = raw.strip_prefix("sha256:") {
         ("SHA-256", h, 64)
-    } else if let Some(h) = raw.strip_prefix("blake3:") {
-        ("BLAKE3", h, 64)
     } else {
-        return None;
+        let h = raw.strip_prefix("blake3:")?;
+        ("BLAKE3", h, 64)
     };
     let lower = hex_part.to_ascii_lowercase();
     if is_valid_lowercase_hex(&lower, expected_len) {
