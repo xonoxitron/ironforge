@@ -461,16 +461,12 @@ pub fn is_valid_purl(purl: &str) -> bool {
     let Some((name, version)) = name_and_ver.rsplit_once('@') else {
         return false;
     };
-    if name.is_empty()
+    !(name.is_empty()
         || version.is_empty()
         || name.starts_with('/')
         || name.ends_with('/')
         || name.contains("//")
-        || version.contains('/')
-    {
-        return false;
-    }
-    true
+        || version.contains('/'))
 }
 
 fn validate_cyclonedx_component<'a>(
