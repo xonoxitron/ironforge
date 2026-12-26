@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Single static `ironforge` binary with Molten-Steel `owo-colors` UX and global `--json` across all 9 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `verify`, `demo`), `0600` secret keyset protection, plus `examples/vulnerable_repo/` and `examples/clean_repo/`.
 - **Governance, Agent Indexing, CI/CD & Containers:**
   - `ARCHITECTURE.md`, `THREAT_MODEL.md`, `llms.txt` (`llmstxt.org`), `docs/EU_CRA_COMPLIANCE.md`, `docs/GETTING_STARTED.md`, `docs/assets/logo.svg`, `.github/workflows/{ci,release,security-audit}.yml`, `deny.toml`, `Makefile`, multi-stage `Dockerfile`, and Plane-A/Plane-B `docker-compose.yml`.
-  - **199 / 199** workspace tests passing (`19/19` `#![no_std]`), zero `unsafe`, zero non-test panics, zero `fmt`/`clippy`/`rustdoc` warnings.
+  - **200 / 200** workspace tests passing (`19/19` `#![no_std]`), zero `unsafe`, zero non-test panics, zero `fmt`/`clippy`/`rustdoc` warnings.
 
 [Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/xonoxitron/ironforge/releases/tag/v0.1.0

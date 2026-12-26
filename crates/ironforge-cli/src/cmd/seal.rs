@@ -127,6 +127,14 @@ pub struct SealSignArgs {
     #[arg(long, default_value = "did:caplock:ironforge:operator")]
     pub requester: String,
 
+    /// Optional out-of-band hardware device attestation (`<approved-oob-prefix>:<16+ lowercase hex>`).
+    ///
+    /// Approved prefixes: `oob-ios-secure-enclave:`, `oob-android-strongbox:`,
+    /// `oob-fido2-screen-token:`, `oob-yubikey-bio:`. Defaults to a deterministic
+    /// `oob-fido2-screen-token:<16-hex>` attestation derived via BLAKE3 from the verifying key.
+    #[arg(long)]
+    pub device_attestation: Option<String>,
+
     /// Seal validity lifetime in seconds.
     #[arg(long, default_value_t = 3600)]
     pub ttl_sec: u64,
@@ -380,6 +388,9 @@ fn run_init(args: &SealInitArgs, json_mode: bool) -> Result<i32> {
 
 fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
     let action_type = parse_action_type(&args.action_type)?;
+    if let Some(ref custom_attestation) = args.device_attestation {
+        validate_oob_device_attestation(custom_attestation)?;
+    }
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -453,6 +464,13 @@ fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
                 None => ActionTier::Tier0Quorum,
             };
 
+            let verifying_key_hex = ks.verifying_key_hex().to_string();
+            let device_attestation = match &args.device_attestation {
+                Some(att) => att.clone(),
+                None => default_oob_device_attestation("frost-ed25519", &verifying_key_hex),
+            };
+            validate_oob_device_attestation(&device_attestation)?;
+
             let mut seal = IntentSealV1 {
                 schema: INTENTSEAL_SCHEMA_V1.to_string(),
                 seal_id,
@@ -460,7 +478,7 @@ fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
                 action_type,
                 requester: Requester {
                     sub: args.requester.clone(),
-                    device_attestation: "oob-hardware-frost:verified".to_string(),
+                    device_attestation,
                 },
                 target: Target {
                     relying_party_origin: args.origin.clone(),
@@ -491,7 +509,7 @@ fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
             sign_frost_ed25519(&mut seal, &chosen_pkgs, &pkp, &mut rng)
                 .map_err(|e| anyhow!("RFC 9591 FROST signing failed: {e}"))?;
 
-            (seal, ks.verifying_key_hex().to_string())
+            (seal, verifying_key_hex)
         }
         Some(KeySetFile::Ed25519Single {
             signer_did,
@@ -504,12 +522,18 @@ fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
                 Some(t) => parse_action_tier(t)?,
                 None => ActionTier::Tier0SingleOob,
             };
+            let device_attestation = match &args.device_attestation {
+                Some(att) => att.clone(),
+                None => default_oob_device_attestation("ed25519-single", &public_key_hex),
+            };
+            validate_oob_device_attestation(&device_attestation)?;
             let mut seal = build_single_seal(
                 args,
                 seal_id,
                 action_tier,
                 action_type,
                 signer_did,
+                device_attestation,
                 constraints,
                 constraint_digest.clone(),
                 nonce,
@@ -531,12 +555,18 @@ fn run_sign(args: &SealSignArgs, json_mode: bool) -> Result<i32> {
                 Some(t) => parse_action_tier(t)?,
                 None => ActionTier::Tier0SingleOob,
             };
+            let device_attestation = match &args.device_attestation {
+                Some(att) => att.clone(),
+                None => default_oob_device_attestation("ed25519-single", &pk_hex),
+            };
+            validate_oob_device_attestation(&device_attestation)?;
             let mut seal = build_single_seal(
                 args,
                 seal_id,
                 action_tier,
                 action_type,
                 "did:caplock:ironforge:signer-1".to_string(),
+                device_attestation,
                 constraints,
                 constraint_digest.clone(),
                 nonce,
@@ -629,6 +659,7 @@ fn build_single_seal(
     action_tier: ActionTier,
     action_type: ActionType,
     signer_did: String,
+    device_attestation: String,
     constraints: Constraints,
     constraint_digest: String,
     nonce: String,
@@ -642,7 +673,7 @@ fn build_single_seal(
         action_type,
         requester: Requester {
             sub: args.requester.clone(),
-            device_attestation: "oob-hardware-ed25519:verified".to_string(),
+            device_attestation,
         },
         target: Target {
             relying_party_origin: args.origin.clone(),
@@ -792,4 +823,97 @@ fn parse_action_tier(raw: &str) -> Result<ActionTier> {
             "unknown --action-tier `{other}`; expected TIER_0_QUORUM, TIER_0_SINGLE_OOB, or TIER_1_STANDARD"
         ),
     }
+}
+
+/// Minimum lowercase hexadecimal evidence length required by canonical OOB device attestations.
+const MIN_OOB_EVIDENCE_HEX_LEN: usize = 16;
+
+/// Approved out-of-band hardware device attestation prefixes (strictly aligned with `CAPLOCK`).
+const APPROVED_OOB_ATTESTATION_PREFIXES: &[&str] = &[
+    "oob-ios-secure-enclave",
+    "oob-android-strongbox",
+    "oob-fido2-screen-token",
+    "oob-yubikey-bio",
+];
+
+/// Forbidden same-workstation attestation prefixes rejected for Tier-0 out-of-band ceremonies.
+const FORBIDDEN_WORKSTATION_PREFIXES: &[&str] = &[
+    "host-tpm",
+    "local-touchid",
+    "workstation",
+    "browser-webauthn",
+];
+
+/// Default OOB hardware device prefix emitted when `--device-attestation` is omitted.
+const DEFAULT_OOB_ATTESTATION_PREFIX: &str = "oob-fido2-screen-token";
+
+/// Domain separator for deterministic BLAKE3 derivation of default OOB attestation evidence.
+const DEFAULT_OOB_ATTESTATION_DOMAIN: &[u8] = b"ironforge.oob_device_attestation/v1\0";
+
+/// Derives a canonical, deterministic out-of-band hardware device attestation
+/// (`oob-fido2-screen-token:<16-char non-zero lowercase hex>`) via BLAKE3 over the signing scheme
+/// tag and verifying public key.
+pub(crate) fn default_oob_device_attestation(scheme_tag: &str, verifying_key_hex: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DEFAULT_OOB_ATTESTATION_DOMAIN);
+    hasher.update(scheme_tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(verifying_key_hex.as_bytes());
+    let digest = hasher.finalize();
+    let digest_bytes = digest.as_bytes();
+    let mut evidence = [
+        digest_bytes[0],
+        digest_bytes[1],
+        digest_bytes[2],
+        digest_bytes[3],
+        digest_bytes[4],
+        digest_bytes[5],
+        digest_bytes[6],
+        digest_bytes[7],
+    ];
+    if evidence.iter().all(|&b| b == 0) {
+        evidence[7] = 1;
+    }
+    format!("{DEFAULT_OOB_ATTESTATION_PREFIX}:{}", hex::encode(evidence))
+}
+
+/// Strictly validates an out-of-band hardware device attestation string against the canonical
+/// `<approved-oob-prefix>:<16+ even-length non-zero lowercase hex>` wire format enforced by
+/// `CAPLOCK` and `IntentSeal/v1` golden vectors.
+pub(crate) fn validate_oob_device_attestation(raw: &str) -> Result<()> {
+    let Some((prefix, evidence)) = raw.split_once(':') else {
+        bail!(
+            "invalid --device-attestation `{raw}`: expected `<approved-oob-prefix>:<16+ even-length lowercase hex>`"
+        );
+    };
+
+    if FORBIDDEN_WORKSTATION_PREFIXES.contains(&prefix) {
+        bail!(
+            "invalid --device-attestation `{raw}`: same-workstation attestation `{prefix}` is forbidden for Tier-0 out-of-band ceremonies"
+        );
+    }
+
+    if !APPROVED_OOB_ATTESTATION_PREFIXES.contains(&prefix) {
+        bail!(
+            "invalid --device-attestation `{raw}`: untrusted or non-OOB device attestation prefix `{prefix}` (allowed: {})",
+            APPROVED_OOB_ATTESTATION_PREFIXES.join(", ")
+        );
+    }
+
+    if evidence.len() < MIN_OOB_EVIDENCE_HEX_LEN
+        || evidence.len() % 2 != 0
+        || !evidence
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!(
+            "invalid --device-attestation `{raw}`: evidence must be even-length lowercase hex with at least {MIN_OOB_EVIDENCE_HEX_LEN} characters"
+        );
+    }
+
+    if evidence.bytes().all(|b| b == b'0') {
+        bail!("invalid --device-attestation `{raw}`: attestation evidence must not be all-zero");
+    }
+
+    Ok(())
 }

@@ -6,7 +6,7 @@
 
 - **Zero Runtime LLMs in TCB:** Every accept/reject decision across all 6 crates is 100% deterministic Rust + fixed-point Datalog; coding agents run strictly upstream in untrusted Plane A with zero secrets and zero shared CI caches.
 - **100% Safe Rust (`#![forbid(unsafe_code)]`):** Enforced workspace-wide via [`Cargo.toml`](https://github.com/xonoxitron/ironforge/blob/main/Cargo.toml); compiles natively with `cargo` (Rust 1.85+, edition 2021) without `clang`, `souffle`, or kernel drivers.
-- **`#![no_std]` + `alloc` Core Verifier:** [`crates/intentseal-verify`](https://github.com/xonoxitron/ironforge/blob/main/crates/intentseal-verify/Cargo.toml) builds and passes `19/19` tests with `--no-default-features` (embeddable in WASI/microVMs); full workspace passes `199/199` tests with `0` warnings and `0` non-test `.unwrap()`/`.expect()`/`panic!`.
+- **`#![no_std]` + `alloc` Core Verifier:** [`crates/intentseal-verify`](https://github.com/xonoxitron/ironforge/blob/main/crates/intentseal-verify/Cargo.toml) builds and passes `19/19` tests with `--no-default-features` (embeddable in WASI/microVMs); full workspace passes `200/200` tests with `0` warnings and `0` non-test `.unwrap()`/`.expect()`/`panic!`.
 - **Canonical Determinism:** All hashed/signed JSON obeys strict RFC 8785 JCS (`ryu-js`, UTF-16 §3.2.3 key ordering, `-0.0 -> 0`, non-finite `f32`/`f64` rejected, `MAX_JCS_DEPTH=128`) and `BTreeMap`/`BTreeSet` iteration order.
 - **Hard Spec Authority Ban (`NO_AI_AUTHORED_SPECS`):** Gate 3 unconditionally rejects AI-authored acceptance specs; only out-of-band human/FROST `IntentSeal/v1` (`IRONFORGE_SPEC_LOCK`), signed CTI Property Packs, verified `BULKHEAD` reproducers, or deterministic reference oracles are accepted.
 - **Crypto Pinning:** Aligned on `ed25519-dalek 2.2` (`verify_strict`, rejecting malleable `(R, S+L)` and small-order keys), `frost-ed25519 2.2` (RFC 9591 $M$-of-$N$), `blake3 1.8` (`pure`), `sha2 0.10`, and `rand_core 0.6` — do not mix incompatible `rand_core`/`digest` major versions.
@@ -29,7 +29,7 @@
 - [`ironforge-prooflock`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/lib.rs) (42 tests): Gate 3 Externally-Anchored Adversarial Proof-Gate.
   - Modules: [`spec_authority.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/spec_authority.rs), [`magic_audit.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/magic_audit.rs), [`mutant_oracle/mod.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/mutant_oracle/mod.rs) (`encoding.rs`, `transforms.rs`), [`proof_lock.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/proof_lock.rs), [`crypto.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-prooflock/src/crypto.rs).
   - Public API: `verify_spec_authority`, `audit_spec_diff`, `enforce_spec_diff_integrity`, `audit_patch_diff`, `audit_patch_diff_bytes`, `MutantGenerator`, `MutantOracle`, `MutantOracleConfig`, `PropertyClass`, `PatchTarget`, `FnPatchTarget`, `SubprocessPatchTarget`, `standard_fault_mutants`, `verify_spec_non_vacuous`, `verify_mutant_oracle_non_vacuous`, `ProofLockBuilder`, `sign_proof_lock`, `verify_proof_lock`, `verify_signed_proof_lock`, `verify_proof_lock_with_certificates`, `FormalCertificateV1`, `TrustedKeyStore`.
-- [`ironforge-cli`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/main.rs) (12 tests): Static `ironforge` binary.
+- [`ironforge-cli`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/main.rs) (13 tests): Static `ironforge` binary.
   - Command modules: [`doctor.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/doctor.rs), [`lock.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/lock.rs), [`scan.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/scan.rs), [`verify_patch.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/verify_patch.rs), [`bundle.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/bundle.rs), [`seal.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/seal.rs), [`cra_report.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/cra_report.rs), [`verify.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/verify.rs), [`demo.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/cmd/demo.rs), plus [`keys.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/keys.rs) (`0600` keyset protection) and [`theme.rs`](https://github.com/xonoxitron/ironforge/blob/main/crates/ironforge-cli/src/theme.rs).
 
 ## The 3 Deterministic Gates
@@ -79,7 +79,7 @@ All 9 subcommands support global `--json` for deterministic machine-readable CI 
 - `ironforge verify [PATH] [--strict]` — Unified Gate 1 Cleanroom + Gate 2 Ledger + 6-principal barrier probe verification.
 - `ironforge verify-patch [--diff FILE] [--property-class CLASS] [--seed-input STR] [--mutations 100] [--prng-seed U64] [--spec-origin deterministic|intentseal|ai-authored] [--spec-seal FILE --spec-pubkey KEY] [--target-cmd CMD] [--baseline-cmd CMD] [--target-id ID] [--commit-sha SHA] [--out-prooflock FILE] [--sign-key KEY]` — Gate 3 Spec Authority + Magic-Literal Audit + Tier-1 Mutant-PoC + 8/8 Vacuity + signed `proof.lock`.
 - `ironforge seal init [--scheme frost|ed25519] [--threshold 2] [--participants 3] [--seed HEX] [--signer-did DID]... [--out FILE] [--out-pubkey FILE]` — Generate Ed25519 or RFC 9591 FROST keysets (`0600` permissions, refuses symlink overwrite).
-- `ironforge seal sign [--keyset FILE | --sign-key KEY] [--action-type TYPE] [--action-tier TIER] [--summary TEXT] [--origin URL] [--resource URI] [--repo-uri URI] [--base-anchor-sha SHA] [--target-commit-sha SHA] [--bundle-digest DIGEST] [--requester DID] [--ttl-sec 3600] [--rekor-log-index U64] [--out FILE]` — Sign `IntentSeal/v1` envelope.
+- `ironforge seal sign [--keyset FILE | --sign-key KEY] [--action-type TYPE] [--action-tier TIER] [--summary TEXT] [--origin URL] [--resource URI] [--repo-uri URI] [--base-anchor-sha SHA] [--target-commit-sha SHA] [--bundle-digest DIGEST] [--requester DID] [--device-attestation ATT] [--ttl-sec 3600] [--rekor-log-index U64] [--out FILE]` — Sign `IntentSeal/v1` envelope.
 - `ironforge seal verify <SEAL_PATH> --pubkey KEY [--origin URL] [--ignore-expiry]` — Strictly verify `IntentSeal/v1`.
 - `ironforge bundle create --repo DIR --subject URI --subject-sha256 HEX --sign-key KEY [--context-lock FILE] [--sbm FILE] [--proof-lock FILE] [--proof-lock-pubkey KEY] [--model-digest ID]... [--intentseal-ref REF]... [--builder-id URI] [--proc PATH] [--multitenant] [--immutable-pool URI]... [--delta-status STATUS] [--rekor-uuid UUID] [--out FILE]` — Assemble and Ed25519-sign `BuildTrustBundle/v1` DSSE v1.0 envelope.
 - `ironforge bundle verify <BUNDLE_PATH> --pubkey KEY [--model ID]` — Strictly verify DSSE `BuildTrustBundle/v1` and output `bundle_digest`, `mcp_root`, and `agent_checksum`.
@@ -87,7 +87,7 @@ All 9 subcommands support global `--json` for deterministic machine-readable CI 
 
 ## Documentation
 
-- [README.md](https://github.com/xonoxitron/ironforge/blob/main/README.md): Overview, Mermaid pipeline architecture, quickstart, live benchmarks (`199/199` tests), and ecosystem links.
+- [README.md](https://github.com/xonoxitron/ironforge/blob/main/README.md): Overview, Mermaid pipeline architecture, quickstart, live benchmarks (`200/200` tests), and ecosystem links.
 - [ARCHITECTURE.md](https://github.com/xonoxitron/ironforge/blob/main/ARCHITECTURE.md): Two-plane topology, TCB boundaries, crate dependency graph, Datalog relations, and latency budget.
 - [THREAT_MODEL.md](https://github.com/xonoxitron/ironforge/blob/main/THREAT_MODEL.md): 2027 adversary model, explicit trust boundaries, R1–R6 hardening matrix, and irreducible residual risks.
 - [docs/GETTING_STARTED.md](https://github.com/xonoxitron/ironforge/blob/main/docs/GETTING_STARTED.md): Local build, 5-minute observe-only workflow, Docker Compose Plane-A/Plane-B isolation, and `CAPLOCK`/`BULKHEAD` wiring.
@@ -104,7 +104,7 @@ All 9 subcommands support global `--json` for deterministic machine-readable CI 
 cargo check -p intentseal-verify --no-default-features
 cargo test -p intentseal-verify --no-default-features --locked
 
-# Full deterministic quality gate (0 warnings, 199/199 tests)
+# Full deterministic quality gate (0 warnings, 200/200 tests)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

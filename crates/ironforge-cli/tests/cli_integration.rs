@@ -1552,3 +1552,304 @@ fn verify_patch_all_property_classes_and_valid_frost_spec_seal() {
     assert_eq!(jvf["passed"], true);
     assert_eq!(jvf["spec_authority_passed"], true);
 }
+
+#[test]
+fn seal_sign_canonical_oob_device_attestation_and_validation() {
+    fn assert_canonical_oob_attestation(raw: &str, expected_prefix: Option<&str>) {
+        const APPROVED: &[&str] = &[
+            "oob-ios-secure-enclave",
+            "oob-android-strongbox",
+            "oob-fido2-screen-token",
+            "oob-yubikey-bio",
+        ];
+        let (prefix, evidence) = raw
+            .split_once(':')
+            .expect("device_attestation must contain `:` separator");
+        assert!(
+            APPROVED.contains(&prefix),
+            "unexpected OOB prefix `{prefix}` in `{raw}`"
+        );
+        if let Some(exp) = expected_prefix {
+            assert_eq!(prefix, exp, "prefix mismatch in `{raw}`");
+        }
+        assert!(
+            evidence.len() >= 16 && evidence.len() % 2 == 0,
+            "evidence `{evidence}` must be >=16 even-length hex chars"
+        );
+        assert!(
+            evidence
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "evidence `{evidence}` must be lowercase hex"
+        );
+        assert!(
+            !evidence.bytes().all(|b| b == b'0'),
+            "evidence `{evidence}` must not be all-zero"
+        );
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Default FROST `ironforge seal sign` emits deterministic canonical `oob-fido2-screen-token:<16-hex>`.
+    let frost_ks = tmp.path().join("frost.json");
+    let frost_pub = tmp.path().join("frost.pub");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "frost",
+            "--threshold",
+            "2",
+            "--participants",
+            "3",
+            "--out",
+            frost_ks.to_str().unwrap(),
+            "--out-pubkey",
+            frost_pub.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let frost_seal_1 = tmp.path().join("frost-default-1.seal.json");
+    let frost_seal_2 = tmp.path().join("frost-default-2.seal.json");
+    for out_path in [&frost_seal_1, &frost_seal_2] {
+        let sign = run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--action-type",
+            "MINT_HOP0_AGENT_MANDATE",
+            "--origin",
+            "https://caplock.acme.internal",
+            "--resource",
+            "urn:caplock:agent:interop",
+            "--summary",
+            "Authorize Hop-0 agent mandate",
+            "--out",
+            out_path.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(sign.status.code(), Some(0));
+        let ver = run_cli(&[
+            "seal",
+            "verify",
+            out_path.to_str().unwrap(),
+            "--pubkey",
+            frost_pub.to_str().unwrap(),
+            "--origin",
+            "https://caplock.acme.internal",
+            "--json",
+        ]);
+        assert_eq!(ver.status.code(), Some(0));
+    }
+    let att_frost_1 = serde_json::from_str::<Value>(
+        &fs::read_to_string(&frost_seal_1).expect("read frost seal 1"),
+    )
+    .expect("parse frost seal 1")["requester"]["device_attestation"]
+        .as_str()
+        .expect("device_attestation str")
+        .to_string();
+    let att_frost_2 = serde_json::from_str::<Value>(
+        &fs::read_to_string(&frost_seal_2).expect("read frost seal 2"),
+    )
+    .expect("parse frost seal 2")["requester"]["device_attestation"]
+        .as_str()
+        .expect("device_attestation str")
+        .to_string();
+    assert_canonical_oob_attestation(&att_frost_1, Some("oob-fido2-screen-token"));
+    assert_eq!(
+        att_frost_1, att_frost_2,
+        "default OOB attestation must be deterministic for the same keyset"
+    );
+
+    // 2. Default Ed25519 keyset and raw `--sign-key` emit identical canonical OOB attestation for the same key.
+    let ed_seed = "5555555555555555555555555555555555555555555555555555555555555555";
+    let ed_ks = tmp.path().join("ed25519.json");
+    let ed_pub = tmp.path().join("ed25519.pub");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--seed",
+            ed_seed,
+            "--out",
+            ed_ks.to_str().unwrap(),
+            "--out-pubkey",
+            ed_pub.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let ed_seal_ks = tmp.path().join("ed-keyset.seal.json");
+    let ed_seal_raw = tmp.path().join("ed-raw.seal.json");
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            ed_ks.to_str().unwrap(),
+            "--action-type",
+            "IRONFORGE_BUILD_FILE_EDIT",
+            "--out",
+            ed_seal_ks.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "sign",
+            "--sign-key",
+            ed_seed,
+            "--action-type",
+            "IRONFORGE_BUILD_FILE_EDIT",
+            "--out",
+            ed_seal_raw.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let att_ed_ks =
+        serde_json::from_str::<Value>(&fs::read_to_string(&ed_seal_ks).expect("read ed ks seal"))
+            .expect("parse ed ks seal")["requester"]["device_attestation"]
+            .as_str()
+            .expect("att")
+            .to_string();
+    let att_ed_raw =
+        serde_json::from_str::<Value>(&fs::read_to_string(&ed_seal_raw).expect("read ed raw seal"))
+            .expect("parse ed raw seal")["requester"]["device_attestation"]
+            .as_str()
+            .expect("att")
+            .to_string();
+    assert_canonical_oob_attestation(&att_ed_ks, Some("oob-fido2-screen-token"));
+    assert_eq!(att_ed_ks, att_ed_raw);
+    assert_ne!(att_ed_ks, att_frost_1);
+
+    // 3. Explicit `--device-attestation` succeeds for every approved OOB prefix.
+    for (idx, valid_att) in [
+        "oob-ios-secure-enclave:9f3a88c1e0b24d77",
+        "oob-android-strongbox:1a2b3c4d5e6f7081",
+        "oob-fido2-screen-token:deadbeefcafebabe01",
+        "oob-yubikey-bio:0123456789abcdef0123456789abcdef",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out_path = tmp.path().join(format!("custom-{idx}.seal.json"));
+        let sign = run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--device-attestation",
+            valid_att,
+            "--out",
+            out_path.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(
+            sign.status.code(),
+            Some(0),
+            "expected valid --device-attestation `{valid_att}` to succeed: {}",
+            String::from_utf8_lossy(&sign.stdout)
+        );
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&out_path).expect("read custom seal"))
+                .expect("parse custom seal");
+        assert_eq!(parsed["requester"]["device_attestation"], *valid_att);
+        assert_canonical_oob_attestation(valid_att, None);
+        assert_eq!(
+            run_cli(&[
+                "seal",
+                "verify",
+                out_path.to_str().unwrap(),
+                "--pubkey",
+                frost_pub.to_str().unwrap(),
+                "--json",
+            ])
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+
+    // 4. Invalid `--device-attestation` strings MUST be rejected fail-closed with valid JSON error.
+    for (idx, invalid_att) in [
+        "oob-hardware-frost:verified",
+        "oob-hardware-ed25519:verified",
+        "oob-yubikey-5c:verified",
+        "host-tpm:9f3a88c1e0b24d77",
+        "local-touchid:9f3a88c1e0b24d77",
+        "workstation:9f3a88c1e0b24d77",
+        "browser-webauthn:9f3a88c1e0b24d77",
+        "oob-ios-secure-enclave",
+        "oob-ios-secure-enclave:9f3a88c1e0b24d",
+        "oob-ios-secure-enclave:9f3a88c1e0b24d77a",
+        "oob-ios-secure-enclave:9F3A88C1E0B24D77",
+        "oob-ios-secure-enclave:0000000000000000",
+        "oob-ios-secure-enclave:9f3a88c1e0b24dzz",
+        "oob-ios-secure-enclave:9f3a88c1e0b24d77 ",
+        "",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out_path = tmp.path().join(format!("rejected-{idx}.seal.json"));
+        let res = run_cli(&[
+            "seal",
+            "sign",
+            "--keyset",
+            frost_ks.to_str().unwrap(),
+            "--device-attestation",
+            invalid_att,
+            "--out",
+            out_path.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_ne!(
+            res.status.code(),
+            Some(0),
+            "invalid --device-attestation `{invalid_att}` must be rejected"
+        );
+        let j = parse_stdout_json(&res);
+        assert!(
+            j["error"].is_string(),
+            "rejected --device-attestation `{invalid_att}` must emit JSON error: {j}"
+        );
+        assert!(
+            !out_path.exists(),
+            "seal file must not be written for rejected --device-attestation `{invalid_att}`"
+        );
+    }
+
+    // Also confirm rejection on the raw `--sign-key` single Ed25519 path.
+    let bad_single = tmp.path().join("rejected-single.seal.json");
+    let res_single = run_cli(&[
+        "seal",
+        "sign",
+        "--sign-key",
+        ed_seed,
+        "--device-attestation",
+        "host-tpm:9f3a88c1e0b24d77",
+        "--out",
+        bad_single.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(res_single.status.code(), Some(0));
+    assert!(parse_stdout_json(&res_single)["error"].is_string());
+    assert!(!bad_single.exists());
+}

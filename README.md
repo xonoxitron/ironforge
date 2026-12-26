@@ -162,7 +162,7 @@ IRONFORGE is organized as a strict `#![forbid(unsafe_code)]` Rust workspace of *
 
 All results below were measured live on the optimized release binary (`target/release/ironforge`, Rust 1.96, Linux x86_64, **0 runtime LLMs**, **0.00% production runtime tax**, `#![forbid(unsafe_code)]`, **0 warnings** across `fmt`, `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc`):
 
-### Workspace Test Suite (`cargo test --workspace` — **199 / 199 Passed, 0 Failed**)
+### Workspace Test Suite (`cargo test --workspace` — **200 / 200 Passed, 0 Failed**)
 
 | Crate | Tests Passed | Key Verified Properties |
 |---|---:|---|
@@ -171,8 +171,8 @@ All results below were measured live on the optimized release binary (`target/re
 | `ironforge-cleanroom` (Gate 1) | **58 / 58** | TR39 Unicode Tags/Bidi/fullwidth/confusables/binary & multi-byte UTF-8 boundary indexing, containment & symlink escape defense, MCP `tools/list` rug pulls & `.vscode/mcp.json`, case-insensitive & space/C-quote/octal/Windows R1 diff build locks + FROST seals, *Clinejection* YAML anchor/merge/block-scalar/`workflow_run` CI quarantine, per-version exact 14d/epoch-0 `PkgGate` + PEP 508/lockfile v1–v3 |
 | `ironforge-ledger` (Gate 2) | **51 / 51** | Comment/string-safe polyglot extraction (Python/TS/Rust/Go/OpenAPI/Terraform/K8s), 5-PR split backdoor, zero-new-edge barrier weakening + 6-principal probes (`MAX_PREDICATE_DEPTH=64` + 20K flat-chain safety), clone AuthZ drift (`3/4 = 75%` vs `4/5 = 80%`), `BULKHEAD` Kafka stitching, ARN escalation & waiver bait-and-switch defense, injective Soufflé `.dl`/`.facts` TSV escaping |
 | `ironforge-prooflock` (Gate 3) | **42 / 42** | `NO_AI_AUTHORED_SPECS` hard ban (incl. non-UTF-8/whitespace smuggling), CTI & `BULKHEAD` expiry/skew/overflow guards, multi-line/comment-safe spec-diff vacuity guard, condition-only magic-literal & exact-regex overfit audit (0 FP on clean error/log strings), exact `60..=200` `ChaCha20Rng` oracle across all 9 classes, async-stdin `SubprocessPatchTarget` timeout reaping, `8/8` vacuity killer, Tier-2/3 certs |
-| `ironforge-cli` | **12 / 12** | End-to-end live binary tests for all 9 subcommands, every error path emitting valid `--json` & non-zero exit, `--strict` exit codes, UTF-8-safe theme formatting, fail-closed DSSE/`proof.lock`/expired-seal/multisig/unbound-spec checks, `0600` secret keyset overwrite & symlink refusal |
-| **Total Workspace** | **199 / 199** | **`0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
+| `ironforge-cli` | **13 / 13** | End-to-end live binary tests for all 9 subcommands, every error path emitting valid `--json` & non-zero exit, `--strict` exit codes, UTF-8-safe theme formatting, canonical `CAPLOCK`-compatible OOB `--device-attestation` emission/validation, fail-closed DSSE/`proof.lock`/expired-seal/multisig/unbound-spec checks, `0600` secret keyset overwrite & symlink refusal |
+| **Total Workspace** | **200 / 200** | **`0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
 
 ### Measured Release Binary Transcript — `ironforge demo` (`32 ms` Total)
 

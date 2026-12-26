@@ -47,6 +47,7 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng as _;
 use serde::Serialize;
 
+use crate::cmd::seal::default_oob_device_attestation;
 use crate::cmd::verify_patch::canonical_path_confinement_validator;
 use crate::theme;
 
@@ -1167,7 +1168,10 @@ fn mint_demo_frost_seal(
         action_type,
         requester: Requester {
             sub: "did:caplock:acme:eng-alice".to_string(),
-            device_attestation: "oob-yubikey-5c:verified".to_string(),
+            device_attestation: default_oob_device_attestation(
+                "frost-ed25519",
+                &hex::encode(frost_keys.group_verifying_key),
+            ),
         },
         target: Target {
             relying_party_origin: DEMO_ORIGIN.to_string(),
