@@ -764,3 +764,56 @@ fn cache_extract_then_scan_upgrades_snapshot_cleanly() {
     assert!(s5.full_snapshot_hit);
     assert_eq!(r5.manifest_digest, r2.manifest_digest);
 }
+
+#[test]
+fn cache_overflow_string_gt_4mib_skips_persist_without_truncation() {
+    // Create a valid Python file > MAX_STRING_BYTES (4 MiB) with max_file_bytes raised to 6 MiB,
+    // so a single function body exceeds MAX_STRING_BYTES. Cache persistence MUST abort cleanly
+    // (leaving NO silently-truncated/poisoned snapshot on disk) and cold extraction succeeds!
+    let repo_dir = tempfile::tempdir().expect("repo");
+    let cache_dir = tempfile::tempdir().expect("cache");
+
+    let mut huge_fn = String::with_capacity(4_300_000);
+    huge_fn.push_str("def require_huge(user):\n");
+    // Padding > 4 MiB inside a single function body -> exceeds MAX_STRING_BYTES (4 MiB)
+    let pad_line = "    x = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n";
+    while huge_fn.len() < 4 * 1024 * 1024 + 8192 {
+        huge_fn.push_str(pad_line);
+    }
+    huge_fn.push_str("    return user.authenticated and user.role == 'admin'\n");
+    fs::write(repo_dir.path().join("huge.py"), &huge_fn).expect("write huge.py");
+
+    let opts = ExtractOptions {
+        max_file_bytes: 6 * 1024 * 1024,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        ..ExtractOptions::default()
+    };
+
+    let (g1, s1) =
+        extract_repository_cached(repo_dir.path(), "sha-huge", &opts).expect("extract huge");
+    assert!(!s1.full_snapshot_hit);
+    assert_eq!(g1.files_scanned, 1);
+    assert!(
+        g1.functions[0].body.len() > 4 * 1024 * 1024,
+        "in-memory extracted body must remain intact"
+    );
+
+    // No truncated snapshot file should have been written to cache_dir!
+    let snap_count = fs::read_dir(cache_dir.path())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        snap_count, 0,
+        "overflowing cache encode must refuse to persist silently truncated snapshot"
+    );
+
+    // Second run still returns the full non-truncated body cleanly!
+    let (g2, s2) =
+        extract_repository_cached(repo_dir.path(), "sha-huge", &opts).expect("extract huge 2");
+    assert!(!s2.full_snapshot_hit);
+    assert_eq!(g2, g1);
+}

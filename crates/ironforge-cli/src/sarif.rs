@@ -1,7 +1,6 @@
 //! CLI output format selector (`human|json|sarif`) and SARIF 2.1.0 report adapters.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -15,6 +14,8 @@ use ironforge_prooflock::{
     MagicAuditFindingKind, MagicAuditReport, MagicAuditSeverity, MutantOracleReport, VacuityReport,
 };
 use ironforge_protocol::{SarifLog, SarifRunBuilder, SarifSeverity, SbmManifestV1};
+
+use crate::keys;
 
 /// Output format for CLI commands supporting human, JSON, OASIS SARIF 2.1.0, and GFM Markdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -41,23 +42,12 @@ impl OutputFormat {
     }
 }
 
-/// Writes a serialized OASIS SARIF 2.1.0 log to `path`, creating parent directories as needed.
+/// Writes a serialized OASIS SARIF 2.1.0 log to `path`, refusing symlinks and non-regular files.
 pub fn write_sarif_file(path: &Path, log: &SarifLog) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create parent directory for SARIF file `{}`",
-                    path.display()
-                )
-            })?;
-        }
-    }
     let body = log
         .to_json_pretty()
         .context("failed to serialize SARIF 2.1.0 JSON")?;
-    fs::write(path, format!("{body}\n"))
-        .with_context(|| format!("failed to write SARIF file `{}`", path.display()))
+    keys::write_regular_file_no_symlink(path, format!("{body}\n").as_bytes(), "SARIF file")
 }
 
 const fn map_cleanroom_severity(sev: Severity) -> SarifSeverity {

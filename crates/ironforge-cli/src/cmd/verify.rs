@@ -531,6 +531,21 @@ fn validate_git_ref_arg(raw: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn is_shallow_git_repo(repo: &Path) -> bool {
+    if repo.join(".git/shallow").exists() {
+        return true;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .is_some_and(|s| s.trim() == "true")
+}
+
 fn resolve_diff_base_and_changed_files(
     repo: &Path,
     diff_base_ref: &str,
@@ -545,10 +560,16 @@ fn resolve_diff_base_and_changed_files(
         .output()
         .with_context(|| format!("failed to invoke `git rev-parse` in `{}`", repo.display()))?;
     if !rev_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rev_out.stderr).trim().to_string();
+        if is_shallow_git_repo(repo) {
+            bail!(
+                "failed to resolve --diff-base `{clean_ref}` in shallow clone (.git/shallow detected); \
+                 configure actions/checkout with `fetch-depth: 0` or supply an explicit `--anchor <sbm.json>` (git: {stderr})"
+            );
+        }
         bail!(
-            "failed to resolve --diff-base `{clean_ref}` in `{}`: {}",
-            repo.display(),
-            String::from_utf8_lossy(&rev_out.stderr).trim()
+            "failed to resolve --diff-base `{clean_ref}` in `{}`: {stderr}",
+            repo.display()
         );
     }
     let base_sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
@@ -558,7 +579,7 @@ fn resolve_diff_base_and_changed_files(
     let diff_out = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["diff", "--name-only", "-z", &range])
+        .args(["diff", "--name-only", "-z", &range, "--"])
         .output()
         .with_context(|| format!("failed to invoke `git diff` in `{}`", repo.display()))?;
     if !diff_out.status.success() {

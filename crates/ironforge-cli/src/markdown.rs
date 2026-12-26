@@ -6,16 +6,17 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use ironforge_cleanroom::{DoctorReport, Severity};
 use ironforge_ledger::{
     BarrierMutationKind, BarrierProbeReport, CloneDriftFinding, CumulativeDeltaReport,
     ExtractedBarrierDetail,
 };
 use ironforge_protocol::SbmManifestV1;
+
+use crate::keys;
 
 /// Sticky PR comment marker emitted on the first line of every Markdown summary.
 pub const IRONFORGE_PR_SUMMARY_MARKER: &str = "<!-- ironforge-pr-summary:v1 -->";
@@ -66,16 +67,20 @@ struct MarkdownFindingRow {
 }
 
 /// Escapes untrusted text so it can be safely embedded inside a GitHub-Flavored Markdown table
-/// cell without breaking columns or injecting raw HTML/script tags.
+/// cell without breaking columns, injecting raw HTML/script tags, or rendering active Markdown
+/// images/links.
 #[must_use]
 pub fn escape_markdown_cell(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 8);
+    let mut out = String::with_capacity(raw.len() + 16);
     for ch in raw.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '|' => out.push_str("\\|"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '`' => out.push_str("&#96;"),
             '\r' | '\n' | '\t' => out.push(' '),
             c if (c as u32) < 0x20 || c == '\u{007F}' => {}
@@ -464,18 +469,7 @@ pub fn render_pr_markdown(ctx: &PrMarkdownContext<'_>) -> String {
     out
 }
 
-/// Writes a rendered Markdown summary to `path`, creating parent directories as needed.
+/// Writes a rendered Markdown summary to `path`, refusing symlinks and non-regular files.
 pub fn write_markdown_file(path: &Path, body: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create parent directory for Markdown summary `{}`",
-                    path.display()
-                )
-            })?;
-        }
-    }
-    fs::write(path, body)
-        .with_context(|| format!("failed to write Markdown summary `{}`", path.display()))
+    keys::write_regular_file_no_symlink(path, body.as_bytes(), "Markdown summary")
 }

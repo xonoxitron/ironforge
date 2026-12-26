@@ -400,3 +400,119 @@ pub fn resolve_commit_sha(repo_path: &Path, explicit_sha: Option<&str>) -> Strin
 pub fn keyid_hex(pk: &[u8; 32]) -> String {
     compute_keyid_from_bytes(pk)
 }
+
+/// Safely writes `bytes` to a regular output file at `path`, refusing symlinks and non-regular
+/// files (FIFOs, devices, directories) and replacing any existing regular file atomically via a
+/// sibling `create_new` temporary file.
+pub fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OUT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    // Refuse symlinked or non-regular destination before touching disk.
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to write {label} through symlink `{}`",
+                    path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to write {label} to non-regular file `{}`",
+                    path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect {label} destination `{}`", path.display())
+            });
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!(
+                    "refusing to write {label} inside unsafe parent directory `{}`",
+                    parent.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for {label} `{}`",
+                    path.display()
+                )
+            })?;
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect parent directory for {label} `{}`",
+                    path.display()
+                )
+            });
+        }
+    }
+
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = OUT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".ironforge-out-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err)
+                        .with_context(|| format!("failed to write {label} `{}`", path.display()));
+                }
+                drop(file);
+                // Re-verify destination is not a symlink immediately before rename.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        let _ = fs::remove_file(&tmp_path);
+                        bail!(
+                            "refusing to overwrite symlink or non-regular {label} `{}`",
+                            path.display()
+                        );
+                    }
+                }
+                if let Err(err) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!("failed to finalize {label} `{}`", path.display())
+                    });
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create temporary file for {label} `{}`",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "exhausted temporary filename attempts while writing {label} `{}`",
+        path.display()
+    )
+}

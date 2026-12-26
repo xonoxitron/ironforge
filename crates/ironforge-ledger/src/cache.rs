@@ -179,14 +179,17 @@ pub fn extract_repository_cached(
     stats.full_snapshot_hit = false;
 
     if cache_dir_usable {
-        let encoded = encode_snapshot_from_files_bytes(
-            &extract_opts_hash,
-            &repo_tree_blake3,
-            None,
-            &encoded_files_section,
-            &graph,
-        );
-        write_cache_atomic(cache_dir, &cache_path, &encoded);
+        if let Some(ref files_bytes) = encoded_files_section {
+            if let Some(encoded) = encode_snapshot_from_files_bytes(
+                &extract_opts_hash,
+                &repo_tree_blake3,
+                None,
+                files_bytes,
+                &graph,
+            ) {
+                write_cache_atomic(cache_dir, &cache_path, &encoded);
+            }
+        }
     }
 
     Ok((graph, stats))
@@ -280,14 +283,15 @@ pub fn scan_repository_cached(
                 stats.cache_misses = 0;
                 stats.full_snapshot_hit = false;
                 if cache_dir_usable {
-                    let encoded = encode_snapshot_from_files_bytes(
+                    if let Some(encoded) = encode_snapshot_from_files_bytes(
                         &extract_opts_hash,
                         &repo_tree_blake3,
                         Some((&scan_opts_hash, &report)),
                         files_bytes,
                         &report.graph,
-                    );
-                    write_cache_atomic(cache_dir, &cache_path, &encoded);
+                    ) {
+                        write_cache_atomic(cache_dir, &cache_path, &encoded);
+                    }
                 }
                 return Ok((report, stats));
             }
@@ -314,14 +318,17 @@ pub fn scan_repository_cached(
 
     let report = build_scan_report(graph, &commit_sha, options)?;
     if cache_dir_usable {
-        let encoded = encode_snapshot_from_files_bytes(
-            &extract_opts_hash,
-            &repo_tree_blake3,
-            Some((&scan_opts_hash, &report)),
-            &encoded_files_section,
-            &report.graph,
-        );
-        write_cache_atomic(cache_dir, &cache_path, &encoded);
+        if let Some(ref files_bytes) = encoded_files_section {
+            if let Some(encoded) = encode_snapshot_from_files_bytes(
+                &extract_opts_hash,
+                &repo_tree_blake3,
+                Some((&scan_opts_hash, &report)),
+                files_bytes,
+                &report.graph,
+            ) {
+                write_cache_atomic(cache_dir, &cache_path, &encoded);
+            }
+        }
     }
 
     Ok((report, stats))
@@ -368,7 +375,7 @@ fn extract_with_indexed_file_cache(
     commit_sha: &str,
     hashed_files: Vec<HashedRepoFile>,
     verified: Option<&VerifiedCacheFile>,
-) -> (ExtractedGraph, Vec<u8>, usize, usize, bool) {
+) -> (ExtractedGraph, Option<Vec<u8>>, usize, usize, bool) {
     let mut index_corrupt = false;
     let mut cached_blobs: HashMap<(&str, [u8; 32]), &[u8], FxBuildHasher> =
         HashMap::with_hasher(FxBuildHasher);
@@ -422,7 +429,8 @@ fn extract_with_indexed_file_cache(
         file_blake3: [u8; 32],
         output: FileExtractOutput,
         /// Either borrowed verbatim from the prior snapshot (zero re-encode!) or freshly encoded.
-        encoded_blob: BlobBytes<'a>,
+        /// `None` if a field exceeded codec bounds (`MAX_STRING_BYTES` / `MAX_CACHE_ENTRIES`).
+        encoded_blob: Option<BlobBytes<'a>>,
         was_hit: bool,
         had_corrupt_blob: bool,
     }
@@ -459,7 +467,7 @@ fn extract_with_indexed_file_cache(
                             rel_path,
                             file_blake3,
                             output,
-                            encoded_blob: BlobBytes::Borrowed(raw_blob),
+                            encoded_blob: Some(BlobBytes::Borrowed(raw_blob)),
                             was_hit: true,
                             had_corrupt_blob: false,
                         };
@@ -473,7 +481,7 @@ fn extract_with_indexed_file_cache(
                     rel_path,
                     file_blake3,
                     output,
-                    encoded_blob: BlobBytes::Owned(bw.buf),
+                    encoded_blob: bw.finish().map(BlobBytes::Owned),
                     was_hit: false,
                     had_corrupt_blob: true,
                 }
@@ -486,7 +494,7 @@ fn extract_with_indexed_file_cache(
                     rel_path: hf.rel_path,
                     file_blake3: hf.file_blake3,
                     output,
-                    encoded_blob: BlobBytes::Owned(bw.buf),
+                    encoded_blob: bw.finish().map(BlobBytes::Owned),
                     was_hit: false,
                     had_corrupt_blob: false,
                 }
@@ -498,6 +506,7 @@ fn extract_with_indexed_file_cache(
     let mut misses = 0usize;
     let mut total_blob_bytes = 0usize;
     let mut index_bytes_est = 4usize;
+    let mut can_encode_files = processed.len() <= MAX_CACHE_ENTRIES;
 
     for pf in &processed {
         if pf.was_hit {
@@ -508,32 +517,62 @@ fn extract_with_indexed_file_cache(
         if pf.had_corrupt_blob {
             index_corrupt = true;
         }
-        total_blob_bytes = total_blob_bytes.saturating_add(pf.encoded_blob.as_slice().len());
-        index_bytes_est = index_bytes_est.saturating_add(4 + pf.rel_path.len() + 32 + 8);
+        if let Some(ref blob) = pf.encoded_blob {
+            total_blob_bytes = total_blob_bytes.saturating_add(blob.as_slice().len());
+            index_bytes_est = index_bytes_est.saturating_add(4 + pf.rel_path.len() + 32 + 8);
+        } else {
+            can_encode_files = false;
+        }
+    }
+
+    if total_blob_bytes.saturating_add(index_bytes_est) > MAX_CACHE_FILE_BYTES {
+        can_encode_files = false;
     }
 
     // Assemble next `files_section` (index table + contiguous raw blobs via fast `memcpy`) while
     // moving `FileExtractOutput` into `ExtractorState` with ZERO clones!
-    let mut files_w = BinWriter::with_capacity(index_bytes_est.saturating_add(total_blob_bytes));
-    files_w.write_u32(processed.len() as u32);
-    let mut blob_cursor: usize = 0;
-    for pf in &processed {
-        let blob_len = pf.encoded_blob.as_slice().len();
-        files_w.write_str(&pf.rel_path);
-        files_w.write_bytes_raw(&pf.file_blake3);
-        files_w.write_u32(blob_cursor as u32);
-        files_w.write_u32(blob_len as u32);
-        blob_cursor = blob_cursor.saturating_add(blob_len);
+    if can_encode_files {
+        let mut files_w =
+            BinWriter::with_capacity(index_bytes_est.saturating_add(total_blob_bytes));
+        if let Ok(count_u32) = u32::try_from(processed.len()) {
+            files_w.write_u32(count_u32);
+        } else {
+            files_w.overflowed = true;
+        }
+        let mut blob_cursor: usize = 0;
+        for pf in &processed {
+            let blob_len = pf.encoded_blob.as_ref().map_or(0, |b| b.as_slice().len());
+            files_w.write_str(&pf.rel_path);
+            files_w.write_bytes_raw(&pf.file_blake3);
+            if let (Ok(cur_u32), Ok(len_u32)) =
+                (u32::try_from(blob_cursor), u32::try_from(blob_len))
+            {
+                files_w.write_u32(cur_u32);
+                files_w.write_u32(len_u32);
+            } else {
+                files_w.overflowed = true;
+            }
+            blob_cursor = blob_cursor.saturating_add(blob_len);
+        }
+        let mut ctx = ExtractorState::new(commit_sha.to_string());
+        for pf in processed {
+            if let Some(ref blob) = pf.encoded_blob {
+                files_w.write_bytes_raw(blob.as_slice());
+            } else {
+                files_w.overflowed = true;
+            }
+            ctx.merge_file_output(pf.output);
+        }
+        let graph = ctx.finalize();
+        (graph, files_w.finish(), hits, misses, index_corrupt)
+    } else {
+        let mut ctx = ExtractorState::new(commit_sha.to_string());
+        for pf in processed {
+            ctx.merge_file_output(pf.output);
+        }
+        let graph = ctx.finalize();
+        (graph, None, hits, misses, index_corrupt)
     }
-
-    let mut ctx = ExtractorState::new(commit_sha.to_string());
-    for pf in processed {
-        files_w.write_bytes_raw(pf.encoded_blob.as_slice());
-        ctx.merge_file_output(pf.output);
-    }
-    let graph = ctx.finalize();
-
-    (graph, files_w.buf, hits, misses, index_corrupt)
 }
 
 type IndexedFileBlob<'a> = (&'a str, [u8; 32], &'a [u8]);
@@ -748,6 +787,13 @@ fn load_verified_cache(cache_dir: &Path, cache_path: &Path) -> CacheLoadOutcome 
     if !fd_meta.is_file() || fd_meta.len() > MAX_CACHE_FILE_BYTES as u64 {
         return CacheLoadOutcome::CorruptOrIncompatible;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
+            return CacheLoadOutcome::CorruptOrIncompatible;
+        }
+    }
 
     let cap = (fd_meta.len() as usize).min(MAX_CACHE_FILE_BYTES);
     let mut raw = Vec::with_capacity(cap);
@@ -893,55 +939,94 @@ fn write_cache_atomic(cache_dir: &Path, cache_path: &Path, bytes: &[u8]) {
 
 struct BinWriter {
     buf: Vec<u8>,
+    overflowed: bool,
 }
 
 impl BinWriter {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(cap),
+            buf: Vec::with_capacity(cap.min(MAX_CACHE_FILE_BYTES)),
+            overflowed: false,
         }
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.overflowed && self.buf.len() <= MAX_CACHE_FILE_BYTES).then_some(self.buf)
     }
 
     #[inline]
     fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
+        if !self.overflowed {
+            self.buf.push(v);
+        }
     }
 
     #[inline]
     fn write_bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        if !self.overflowed {
+            self.buf.push(u8::from(v));
+        }
     }
 
     #[inline]
     fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        if !self.overflowed {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     #[inline]
     fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        if !self.overflowed {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     #[inline]
     fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        if !self.overflowed {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     #[inline]
     fn write_f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        if !self.overflowed {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     #[inline]
     fn write_bytes_raw(&mut self, bytes: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        if self.buf.len().saturating_add(bytes.len()) > MAX_CACHE_FILE_BYTES {
+            self.overflowed = true;
+            return;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     #[inline]
     fn write_str(&mut self, s: &str) {
-        let len = s.len().min(MAX_STRING_BYTES) as u32;
-        self.write_u32(len);
-        self.buf.extend_from_slice(&s.as_bytes()[..len as usize]);
+        if self.overflowed {
+            return;
+        }
+        if s.len() > MAX_STRING_BYTES {
+            self.overflowed = true;
+            return;
+        }
+        let Ok(len_u32) = u32::try_from(s.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        if self.buf.len().saturating_add(4 + s.len()) > MAX_CACHE_FILE_BYTES {
+            self.overflowed = true;
+            return;
+        }
+        self.write_u32(len_u32);
+        self.buf.extend_from_slice(s.as_bytes());
     }
 
     #[inline]
@@ -956,35 +1041,76 @@ impl BinWriter {
     }
 
     fn write_vec<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
-        self.write_u32(items.len() as u32);
+        if self.overflowed {
+            return;
+        }
+        if items.len() > MAX_CACHE_ENTRIES {
+            self.overflowed = true;
+            return;
+        }
+        let Ok(len_u32) = u32::try_from(items.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        self.write_u32(len_u32);
         for item in items {
+            if self.overflowed {
+                return;
+            }
             f(self, item);
         }
     }
 
     fn write_chunked_vec<T: Sync>(&mut self, items: &[T], encode_item: fn(&mut Self, &T)) {
+        if self.overflowed {
+            return;
+        }
+        if items.len() > MAX_CACHE_ENTRIES {
+            self.overflowed = true;
+            return;
+        }
         if items.len() < PARALLEL_CODEC_MIN_ITEMS {
             self.write_u32(1);
             let mut sub = BinWriter::with_capacity(items.len() * 64 + 4);
             sub.write_vec(items, encode_item);
-            self.write_u32(sub.buf.len() as u32);
-            self.write_bytes_raw(&sub.buf);
+            let Some(sub_buf) = sub.finish() else {
+                self.overflowed = true;
+                return;
+            };
+            let Ok(len_u32) = u32::try_from(sub_buf.len()) else {
+                self.overflowed = true;
+                return;
+            };
+            self.write_u32(len_u32);
+            self.write_bytes_raw(&sub_buf);
             return;
         }
         let chunk_size = items.len().div_ceil(PARALLEL_CODEC_CHUNKS).max(1);
-        let chunks: Vec<Vec<u8>> = items
+        let chunks: Vec<Option<Vec<u8>>> = items
             .par_chunks(chunk_size)
             .map(|chunk| {
                 let mut sub = BinWriter::with_capacity(chunk.len() * 128 + 4);
                 sub.write_vec(chunk, encode_item);
-                sub.buf
+                sub.finish()
             })
             .collect();
-        self.write_u32(chunks.len() as u32);
-        for c in &chunks {
-            self.write_u32(c.len() as u32);
+        let Ok(chunk_count_u32) = u32::try_from(chunks.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        self.write_u32(chunk_count_u32);
+        for c_opt in &chunks {
+            let Some(c) = c_opt else {
+                self.overflowed = true;
+                return;
+            };
+            let Ok(len_u32) = u32::try_from(c.len()) else {
+                self.overflowed = true;
+                return;
+            };
+            self.write_u32(len_u32);
         }
-        for c in &chunks {
+        for c in chunks.iter().flatten() {
             self.write_bytes_raw(c);
         }
     }
@@ -1642,7 +1768,7 @@ fn read_fingerprint_entry(r: &mut BinReader<'_>) -> Option<(String, FunctionFing
     Some((key, fp))
 }
 
-fn encode_manifest_and_digest(report: &LedgerScanReport) -> Vec<u8> {
+fn encode_manifest_and_digest(report: &LedgerScanReport) -> Option<Vec<u8>> {
     let mut w = BinWriter::with_capacity(16 * 1024);
     let m = &report.manifest;
     w.write_str(&m.schema);
@@ -1660,7 +1786,7 @@ fn encode_manifest_and_digest(report: &LedgerScanReport) -> Vec<u8> {
     w.write_vec(&m.opaque_escapes, write_sbm_escape);
     w.write_vec(&m.observed_edges, write_observed_edge);
     w.write_str(&report.manifest_digest);
-    w.buf
+    w.finish()
 }
 
 fn decode_manifest_and_digest(slice: &[u8]) -> Option<(SbmManifestV1, String)> {
@@ -1697,7 +1823,7 @@ fn decode_manifest_and_digest(slice: &[u8]) -> Option<(SbmManifestV1, String)> {
     (r.remaining() == 0).then_some((manifest, manifest_digest))
 }
 
-fn encode_datalog_and_souffle(report: &LedgerScanReport) -> Vec<u8> {
+fn encode_datalog_and_souffle(report: &LedgerScanReport) -> Option<Vec<u8>> {
     let mut w = BinWriter::with_capacity(16 * 1024);
     let d = &report.datalog;
     w.write_u32(d.fixpoint_iterations as u32);
@@ -1729,12 +1855,16 @@ fn encode_datalog_and_souffle(report: &LedgerScanReport) -> Vec<u8> {
         w.write_str(&f.old_policy_digest);
         w.write_str(&f.new_policy_digest);
     });
-    w.write_u32(report.souffle_export.facts.len() as u32);
+    if report.souffle_export.facts.len() > MAX_CACHE_ENTRIES {
+        return None;
+    }
+    let facts_len = u32::try_from(report.souffle_export.facts.len()).ok()?;
+    w.write_u32(facts_len);
     for (name, content) in &report.souffle_export.facts {
         w.write_str(name);
         w.write_str(content);
     }
-    w.buf
+    w.finish()
 }
 
 fn decode_datalog_and_souffle(slice: &[u8]) -> Option<(DatalogResult, SouffleExport)> {
@@ -1797,7 +1927,7 @@ fn decode_datalog_and_souffle(slice: &[u8]) -> Option<(DatalogResult, SouffleExp
     (r.remaining() == 0).then_some((datalog, souffle_export))
 }
 
-fn encode_clone_analysis(ca: &CloneAnalysisResult) -> Vec<u8> {
+fn encode_clone_analysis(ca: &CloneAnalysisResult) -> Option<Vec<u8>> {
     let mut w = BinWriter::with_capacity(16 * 1024);
     w.write_vec(&ca.sbm_clone_families, |w, c| {
         w.write_str(&c.fn_id);
@@ -1821,7 +1951,7 @@ fn encode_clone_analysis(ca: &CloneAnalysisResult) -> Vec<u8> {
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     w.write_chunked_vec(&fp_entries, write_fingerprint_entry);
-    w.buf
+    w.finish()
 }
 
 fn decode_clone_analysis(slice: &[u8]) -> Option<CloneAnalysisResult> {
@@ -1858,9 +1988,9 @@ fn decode_clone_analysis(slice: &[u8]) -> Option<CloneAnalysisResult> {
     })
 }
 
-fn encode_scan_section(report: &LedgerScanReport) -> Vec<u8> {
+fn encode_scan_section(report: &LedgerScanReport) -> Option<Vec<u8>> {
     // Encode all 3 independent sub-sections in parallel!
-    let ((man_buf, dl_buf), ca_buf) = rayon::join(
+    let ((man_opt, dl_opt), ca_opt) = rayon::join(
         || {
             rayon::join(
                 || encode_manifest_and_digest(report),
@@ -1869,14 +1999,20 @@ fn encode_scan_section(report: &LedgerScanReport) -> Vec<u8> {
         },
         || encode_clone_analysis(&report.clone_analysis),
     );
+    let man_buf = man_opt?;
+    let dl_buf = dl_opt?;
+    let ca_buf = ca_opt?;
+    let man_len = u32::try_from(man_buf.len()).ok()?;
+    let dl_len = u32::try_from(dl_buf.len()).ok()?;
+    let ca_len = u32::try_from(ca_buf.len()).ok()?;
     let mut w = BinWriter::with_capacity(12 + man_buf.len() + dl_buf.len() + ca_buf.len());
-    w.write_u32(man_buf.len() as u32);
-    w.write_u32(dl_buf.len() as u32);
-    w.write_u32(ca_buf.len() as u32);
+    w.write_u32(man_len);
+    w.write_u32(dl_len);
+    w.write_u32(ca_len);
     w.write_bytes_raw(&man_buf);
     w.write_bytes_raw(&dl_buf);
     w.write_bytes_raw(&ca_buf);
-    w.buf
+    w.finish()
 }
 
 fn encode_snapshot_from_files_bytes(
@@ -1885,43 +2021,50 @@ fn encode_snapshot_from_files_bytes(
     scan_snapshot: Option<(&[u8; 32], &LedgerScanReport)>,
     files_section_bytes: &[u8],
     graph: &ExtractedGraph,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     // Encode `graph_section` and `scan_section` concurrently!
-    let (graph_bytes, scan_opt) = rayon::join(
+    let (graph_opt, scan_opt) = rayon::join(
         || {
             let mut gw = BinWriter::with_capacity(32 * 1024);
             write_extracted_graph(&mut gw, graph);
-            gw.buf
+            gw.finish()
         },
-        || scan_snapshot.map(|(hash, report)| (*hash, encode_scan_section(report))),
+        || scan_snapshot.map(|(hash, report)| encode_scan_section(report).map(|b| (*hash, b))),
     );
 
+    let graph_bytes = graph_opt?;
     let (has_scan_snapshot, scan_opts_hash, scan_bytes) = match scan_opt {
-        Some((hash, bytes)) => (1u8, hash, bytes),
+        Some(Some((hash, bytes))) => (1u8, hash, bytes),
+        Some(None) => return None,
         None => (0u8, [0u8; 32], Vec::new()),
     };
 
     let files_off = HEADER_LEN;
     let files_len = files_section_bytes.len();
-    let graph_off = files_off + files_len;
+    let graph_off = files_off.checked_add(files_len)?;
     let graph_len = graph_bytes.len();
-    let scan_off = graph_off + graph_len;
+    let scan_off = graph_off.checked_add(graph_len)?;
     let scan_len = scan_bytes.len();
 
-    let total_payload = scan_off + scan_len;
-    let mut w = BinWriter::with_capacity(total_payload + FOOTER_LEN);
+    let total_payload = scan_off.checked_add(scan_len)?;
+    let total_file = total_payload.checked_add(FOOTER_LEN)?;
+    if total_file > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+
+    let mut w = BinWriter::with_capacity(total_file);
     w.write_bytes_raw(&CACHE_MAGIC);
     w.write_u32(EXTRACTOR_CACHE_SCHEMA_VER);
     w.write_bytes_raw(extract_opts_hash);
     w.write_bytes_raw(repo_tree_blake3);
     w.write_u8(has_scan_snapshot);
     w.write_bytes_raw(&scan_opts_hash);
-    w.write_u32(files_off as u32);
-    w.write_u32(files_len as u32);
-    w.write_u32(graph_off as u32);
-    w.write_u32(graph_len as u32);
-    w.write_u32(scan_off as u32);
-    w.write_u32(scan_len as u32);
+    w.write_u32(u32::try_from(files_off).ok()?);
+    w.write_u32(u32::try_from(files_len).ok()?);
+    w.write_u32(u32::try_from(graph_off).ok()?);
+    w.write_u32(u32::try_from(graph_len).ok()?);
+    w.write_u32(u32::try_from(scan_off).ok()?);
+    w.write_u32(u32::try_from(scan_len).ok()?);
     debug_assert_eq!(w.buf.len(), HEADER_LEN);
 
     w.write_bytes_raw(files_section_bytes);
@@ -1930,7 +2073,7 @@ fn encode_snapshot_from_files_bytes(
 
     let footer = blake3_bytes(&w.buf);
     w.write_bytes_raw(&footer);
-    w.buf
+    w.finish()
 }
 
 fn decode_graph_section(v: &VerifiedCacheFile) -> Option<ExtractedGraph> {

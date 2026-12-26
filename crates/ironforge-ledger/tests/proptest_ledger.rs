@@ -2841,3 +2841,58 @@ fn imports_external_library_import_does_not_false_positive_to_local_file() {
     );
     assert!(report.manifest.unguarded_flows.is_empty());
 }
+
+#[test]
+fn regression_jvm_reversed_parens_and_spel_word_boundary() {
+    // Reproduces adversarial reversed parens in JVM route/barrier annotations (`) (`) plus
+    // custom identifiers ending in `permitAll()` (e.g. `my_permitAll()` / `custom.permitAll()`).
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/BadAnnotations.java".to_string(),
+        r#"
+@GetMapping ) (
+@PreAuthorize ) (
+@RequestMapping ) (
+public class BadAnnotations {
+    @PostMapping("/v2/safe-custom")
+    @PreAuthorize("my_permitAll() and helper.permitAll()")
+    public void safeCustom() {
+        Runtime.getRuntime().exec("id");
+    }
+}
+"#
+        .to_string(),
+    );
+
+    let report = scan_memory_repository(&files, "sha-jvm-reg", &LedgerScanOptions::default())
+        .expect("reversed parens must not panic");
+    let barrier = report
+        .graph
+        .barriers
+        .iter()
+        .find(|b| b.name.contains("safeCustom"))
+        .expect("expected PreAuthorize barrier on safeCustom");
+    assert!(
+        barrier.raw_body.contains("my_permitAll()"),
+        "my_permitAll() must NOT be rewritten to my_true: {}",
+        barrier.raw_body
+    );
+    assert!(
+        barrier.raw_body.contains("helper.permitAll()"),
+        "helper.permitAll() must NOT be rewritten to helper.true: {}",
+        barrier.raw_body
+    );
+}
+
+#[test]
+fn regression_rust_use_reversed_braces_no_panic() {
+    // Reproduces adversarial `use foo}bar{baz;` where `}` precedes `{`.
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/bad_use.rs".to_string(),
+        "use foo}bar{baz;\nuse a::}b::{;\nfn main() {}\n".to_string(),
+    );
+    let report = scan_memory_repository(&files, "sha-rust-reg", &LedgerScanOptions::default())
+        .expect("reversed braces in Rust use tree must not panic");
+    assert_eq!(report.graph.files_scanned, 1);
+}

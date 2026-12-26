@@ -340,8 +340,10 @@ fn parse_rust_use_tree(prefix: &str, tree: &str, out: &mut Vec<FileImport>) {
         } else {
             format!("{prefix}::{before}")
         };
-        if let Some(close_idx) = tree.rfind('}') {
-            let inner = &tree[brace_idx + 1..close_idx];
+        if let Some(inner) = tree
+            .rfind('}')
+            .and_then(|close_idx| tree.get(brace_idx + 1..close_idx))
+        {
             for item in split_top_level_commas(inner) {
                 parse_rust_use_tree(&combined_prefix, item, out);
             }

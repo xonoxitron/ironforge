@@ -159,6 +159,7 @@ fn scan_clean_repo_vulnerable_clone_drift_bulkhead_edges_and_frost_waiver() {
     let out_clean = run_cli(&[
         "scan",
         clean.to_str().unwrap(),
+        "--no-cache",
         "--commit-sha",
         "1111111111111111111111111111111111111111",
         "--out-sbm",
@@ -185,6 +186,7 @@ fn scan_clean_repo_vulnerable_clone_drift_bulkhead_edges_and_frost_waiver() {
     let out_vuln = run_cli(&[
         "scan",
         vuln.to_str().unwrap(),
+        "--no-cache",
         "--anchor",
         anchor_sbm.to_str().unwrap(),
         "--commit-sha",
@@ -256,6 +258,7 @@ fn scan_clean_repo_vulnerable_clone_drift_bulkhead_edges_and_frost_waiver() {
     let waived = run_cli(&[
         "scan",
         vuln.to_str().unwrap(),
+        "--no-cache",
         "--anchor",
         anchor_sbm.to_str().unwrap(),
         "--commit-sha",
@@ -294,6 +297,7 @@ fn scan_clean_repo_vulnerable_clone_drift_bulkhead_edges_and_frost_waiver() {
     let stitched = run_cli(&[
         "scan",
         clean.to_str().unwrap(),
+        "--no-cache",
         "--observed-edges",
         edges_ndjson.to_str().unwrap(),
         "--json",
@@ -607,6 +611,7 @@ fn seal_ed25519_roundtrip_tamper_rejection_and_unified_verify() {
     let vc = run_cli(&[
         "verify",
         root.join("examples/clean_repo").to_str().unwrap(),
+        "--no-cache",
         "--json",
     ]);
     assert_eq!(vc.status.code(), Some(0));
@@ -615,6 +620,7 @@ fn seal_ed25519_roundtrip_tamper_rejection_and_unified_verify() {
     let vv = run_cli(&[
         "verify",
         root.join("examples/vulnerable_repo").to_str().unwrap(),
+        "--no-cache",
         "--json",
     ]);
     assert_eq!(vv.status.code(), Some(1));
@@ -677,6 +683,7 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
         run_cli(&[
             "scan",
             clean.to_str().unwrap(),
+            "--no-cache",
             "--commit-sha",
             "1111111111111111111111111111111111111111",
             "--out-sbm",
@@ -740,6 +747,7 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
     let scan_exp = run_cli(&[
         "scan",
         vuln.to_str().unwrap(),
+        "--no-cache",
         "--anchor",
         anchor_sbm.to_str().unwrap(),
         "--commit-sha",
@@ -1108,6 +1116,7 @@ fn cli_every_subcommand_error_paths_emit_valid_json_and_nonzero_exit() {
             vec![
                 "scan",
                 clean.to_str().unwrap(),
+                "--no-cache",
                 "--anchor",
                 missing.to_str().unwrap(),
                 "--json",
@@ -1118,6 +1127,7 @@ fn cli_every_subcommand_error_paths_emit_valid_json_and_nonzero_exit() {
             vec![
                 "scan",
                 clean.to_str().unwrap(),
+                "--no-cache",
                 "--anchor",
                 corrupt.to_str().unwrap(),
                 "--json",
@@ -1128,6 +1138,7 @@ fn cli_every_subcommand_error_paths_emit_valid_json_and_nonzero_exit() {
             vec![
                 "scan",
                 clean.to_str().unwrap(),
+                "--no-cache",
                 "--observed-edges",
                 corrupt.to_str().unwrap(),
                 "--json",
@@ -1138,6 +1149,7 @@ fn cli_every_subcommand_error_paths_emit_valid_json_and_nonzero_exit() {
             vec![
                 "scan",
                 clean.to_str().unwrap(),
+                "--no-cache",
                 "--waiver",
                 corrupt.to_str().unwrap(),
                 "--json",
@@ -1966,6 +1978,7 @@ fn sarif_scan_and_verify_emit_github_code_scanning_fields() {
     let out_scan = run_cli(&[
         "scan",
         vuln.to_str().unwrap(),
+        "--no-cache",
         "--sarif",
         scan_sarif_path.to_str().unwrap(),
         "--json",
@@ -1986,6 +1999,7 @@ fn sarif_scan_and_verify_emit_github_code_scanning_fields() {
     let out_ver = run_cli(&[
         "verify",
         clean.to_str().unwrap(),
+        "--no-cache",
         "--format",
         "sarif",
         "--sarif",
@@ -3143,4 +3157,179 @@ fn scan_format_markdown_and_markdown_out_on_vulnerable_repo() {
     assert_eq!(stdout, file_body);
     assert!(stdout.starts_with("<!-- ironforge-pr-summary:v1 -->\n"));
     assert!(stdout.contains("LEDGER_CLONE_AUTHZ_DRIFT"));
+}
+
+#[test]
+fn regression_markdown_escapes_backslash_pipe_and_image_links() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("md_breakout");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/evil.py"),
+        "def run():\n    eval(\"![exfil](https://evil.test/p) \\| break\")\n",
+    )
+    .unwrap();
+
+    let res = run_cli(&[
+        "scan",
+        repo.to_str().unwrap(),
+        "--no-cache",
+        "--format",
+        "markdown",
+    ]);
+    assert_eq!(res.status.code(), Some(1));
+    let md = String::from_utf8_lossy(&res.stdout);
+    assert!(
+        !md.contains("![exfil]("),
+        "raw Markdown image syntax must be escaped: {md}"
+    );
+    assert!(
+        md.contains("!\\[exfil\\](https://evil.test/p)"),
+        "expected escaped brackets in Markdown output: {md}"
+    );
+    assert!(
+        md.contains("\\\\\\|"),
+        "backslash before pipe must become \\\\\\| to prevent GFM table breakout: {md}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_sbom_markdown_sarif_refuse_symlink_clobber() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clean = workspace_root().join("examples/clean_repo");
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+
+    let sym_sbom = tmp.path().join("sbom-link.json");
+    let sym_md = tmp.path().join("md-link.md");
+    let sym_sarif = tmp.path().join("sarif-link.sarif");
+    std::os::unix::fs::symlink(&victim, &sym_sbom).unwrap();
+    std::os::unix::fs::symlink(&victim, &sym_md).unwrap();
+    std::os::unix::fs::symlink(&victim, &sym_sarif).unwrap();
+
+    let r_sbom = run_cli(&[
+        "sbom",
+        clean.to_str().unwrap(),
+        "--deterministic",
+        "--out",
+        sym_sbom.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_sbom.status.code(), Some(0));
+
+    let r_md = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--markdown-out",
+        sym_md.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_md.status.code(), Some(0));
+
+    let r_sarif = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--sarif",
+        sym_sarif.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_sarif.status.code(), Some(0));
+
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "DO_NOT_OVERWRITE",
+        "symlink target MUST never be clobbered"
+    );
+}
+
+#[test]
+fn regression_sbom_scoped_npm_percent_encoded_and_double_slash_name() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("scoped_repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"scoped-demo","version":"1.0.0","dependencies":{"@types/node":"20.11.0","weird//pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let sbom_out = tmp.path().join("scoped.cdx.json");
+    let res = run_cli(&[
+        "sbom",
+        repo.to_str().unwrap(),
+        "--deterministic",
+        "--out",
+        sbom_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "sbom failed on scoped/double-slash package names: {}",
+        String::from_utf8_lossy(&res.stdout)
+    );
+    let j = parse_stdout_json(&res);
+    let comps = j["sbom"]["components"].as_array().unwrap();
+    assert!(
+        comps
+            .iter()
+            .any(|c| c["purl"] == "pkg:npm/%40types/node@20.11.0"),
+        "expected PURL-spec percent-encoded scoped npm package: {comps:?}"
+    );
+    assert!(
+        comps.iter().any(|c| c["purl"] == "pkg:npm/weird/pkg@1.0.0"),
+        "expected collapsed double-slash PURL passing validation: {comps:?}"
+    );
+
+    let ver = run_cli(&["sbom", "--verify", sbom_out.to_str().unwrap(), "--json"]);
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&ver)["verified"], true);
+}
+
+#[test]
+fn regression_verify_diff_base_shallow_clone_gives_fetch_depth_hint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let upstream = tmp.path().join("upstream");
+    let shallow = tmp.path().join("shallow");
+    fs::create_dir_all(&upstream).unwrap();
+    init_temp_git_repo(&upstream);
+
+    fs::write(upstream.join("app.py"), "def a():\n    return 1\n").unwrap();
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "c1"]);
+
+    fs::write(upstream.join("app.py"), "def a():\n    return 2\n").unwrap();
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "c2"]);
+
+    let file_url = format!("file://{}", upstream.display());
+    let clone_status = Command::new("git")
+        .args(["clone", "--depth", "1", &file_url])
+        .arg(&shallow)
+        .output()
+        .expect("git shallow clone");
+    assert!(
+        clone_status.status.success(),
+        "shallow clone failed: {}",
+        String::from_utf8_lossy(&clone_status.stderr)
+    );
+
+    let res = run_cli(&[
+        "verify",
+        shallow.to_str().unwrap(),
+        "--diff-base",
+        "HEAD~1",
+        "--no-cache",
+        "--json",
+    ]);
+    assert_ne!(res.status.code(), Some(0));
+    let j = parse_stdout_json(&res);
+    let err = j["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("shallow") && err.contains("fetch-depth: 0"),
+        "expected actionable shallow-clone hint, got: {err}"
+    );
 }

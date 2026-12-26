@@ -363,7 +363,7 @@ fn parse_jvm_route_annotation(ann: &str) -> Option<(Option<&'static str>, String
         .next()?;
     let args = rest
         .find('(')
-        .and_then(|s| rest.rfind(')').map(|e| &rest[s + 1..e]))
+        .and_then(|s| rest.rfind(')').and_then(|e| rest.get(s + 1..e)))
         .unwrap_or("");
 
     match name {
@@ -425,7 +425,7 @@ fn extract_jvm_annotation_barrier(
         .next()?;
     let args = rest
         .find('(')
-        .and_then(|s| rest.rfind(')').map(|e| &rest[s + 1..e]))?;
+        .and_then(|s| rest.rfind(')').and_then(|e| rest.get(s + 1..e)))?;
 
     match name {
         "PreAuthorize" => {
@@ -561,11 +561,18 @@ pub(crate) fn normalize_spel_predicate(expr: &str) -> String {
             }
         }
 
-        // Well-known Spring Security SpEL helper functions
-        if let Some((replacement, consumed)) = try_translate_spel_call(rest) {
-            out.push_str(&replacement);
-            i += consumed;
-            continue;
+        // Well-known Spring Security SpEL helper functions (only on non-identifier boundary so
+        // e.g. `my_permitAll()` or `helper.permitAll()` is not mis-translated).
+        let at_word_boundary = !out
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if at_word_boundary {
+            if let Some((replacement, consumed)) = try_translate_spel_call(rest) {
+                out.push_str(&replacement);
+                i += consumed;
+                continue;
+            }
         }
 
         if let Some(ch) = rest.chars().next() {

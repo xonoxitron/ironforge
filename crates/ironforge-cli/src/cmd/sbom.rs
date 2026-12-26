@@ -17,8 +17,8 @@ use ironforge_cleanroom::{
     audit_repo_packages, PackageEcosystem, ParsedDependency, PkgGateOptions,
 };
 use ironforge_protocol::{
-    CycloneDx16Builder, CycloneDx16Sbom, CycloneDxComponent, CycloneDxDependency, CycloneDxHash,
-    CycloneDxProperty,
+    is_valid_lowercase_hex, CycloneDx16Builder, CycloneDx16Sbom, CycloneDxComponent,
+    CycloneDxDependency, CycloneDxHash, CycloneDxProperty,
 };
 use jiff::Timestamp;
 use serde::Serialize;
@@ -387,7 +387,7 @@ pub fn build_cyclonedx_from_dependencies(
         entry.source_files.insert(dep.source_file.clone());
         if let Some(ref h) = dep.integrity_hash {
             if let Some((alg, hex_val)) = parse_integrity_hash(h) {
-                entry.hashes.insert(alg.to_string(), hex_val.to_string());
+                entry.hashes.insert(alg.to_string(), hex_val);
             }
         }
     }
@@ -469,22 +469,12 @@ pub fn build_cyclonedx_from_dependencies(
     })
 }
 
-/// Writes a [`CycloneDx16Sbom`] as pretty-printed JSON to `path`, creating parent directories.
+/// Writes a [`CycloneDx16Sbom`] as pretty-printed JSON to `path`, refusing symlinks and
+/// non-regular files.
 pub fn write_sbom_file(path: &Path, sbom: &CycloneDx16Sbom) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create parent directory for SBOM file `{}`",
-                    path.display()
-                )
-            })?;
-        }
-    }
     let body = serde_json::to_string_pretty(sbom)
         .context("failed to serialize CycloneDX 1.6 SBOM JSON")?;
-    fs::write(path, format!("{body}\n"))
-        .with_context(|| format!("failed to write SBOM file `{}`", path.display()))
+    keys::write_regular_file_no_symlink(path, format!("{body}\n").as_bytes(), "SBOM file")
 }
 
 fn is_lockfile_source(path: &str) -> bool {
@@ -495,23 +485,22 @@ fn is_lockfile_source(path: &str) -> bool {
     )
 }
 
-fn parse_integrity_hash(raw: &str) -> Option<(&'static str, &str)> {
-    if let Some(hex_part) = raw.strip_prefix("sha512:") {
-        if hex_part.len() == 128 {
-            return Some(("SHA-512", hex_part));
-        }
+fn parse_integrity_hash(raw: &str) -> Option<(&'static str, String)> {
+    let (alg, hex_part, expected_len) = if let Some(h) = raw.strip_prefix("sha512:") {
+        ("SHA-512", h, 128)
+    } else if let Some(h) = raw.strip_prefix("sha256:") {
+        ("SHA-256", h, 64)
+    } else if let Some(h) = raw.strip_prefix("blake3:") {
+        ("BLAKE3", h, 64)
+    } else {
+        return None;
+    };
+    let lower = hex_part.to_ascii_lowercase();
+    if is_valid_lowercase_hex(&lower, expected_len) {
+        Some((alg, lower))
+    } else {
+        None
     }
-    if let Some(hex_part) = raw.strip_prefix("sha256:") {
-        if hex_part.len() == 64 {
-            return Some(("SHA-256", hex_part));
-        }
-    }
-    if let Some(hex_part) = raw.strip_prefix("blake3:") {
-        if hex_part.len() == 64 {
-            return Some(("BLAKE3", hex_part));
-        }
-    }
-    None
 }
 
 fn sanitize_purl_version(raw: &str) -> String {
@@ -534,16 +523,27 @@ fn sanitize_purl_version(raw: &str) -> String {
 }
 
 fn sanitize_purl_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '?' && *c != '#')
-        .collect();
-    let trimmed = cleaned.trim_matches('/');
-    if trimmed.is_empty() {
+    let mut segments: Vec<String> = Vec::new();
+    for seg in raw.trim().split('/') {
+        let mut encoded = String::with_capacity(seg.len());
+        for ch in seg.chars() {
+            if ch.is_control() || ch.is_whitespace() || ch == '?' || ch == '#' {
+                continue;
+            }
+            match ch {
+                '%' => encoded.push_str("%25"),
+                '@' => encoded.push_str("%40"),
+                other => encoded.push(other),
+            }
+        }
+        if !encoded.is_empty() {
+            segments.push(encoded);
+        }
+    }
+    if segments.is_empty() {
         "ironforge-app".to_string()
     } else {
-        trimmed.to_string()
+        segments.join("/")
     }
 }
 
