@@ -47,7 +47,7 @@ pub use crate::error::{CleanroomError, Severity};
 pub use crate::pkggate::{
     audit_repo_packages, audit_repo_packages_with_index, check_package_name, damerau_levenshtein,
     evaluate_release_metadata, inspect_build_rs, inspect_cargo_lock, inspect_cargo_toml,
-    inspect_package_json, inspect_package_lock_json, inspect_pyproject_toml,
+    inspect_go_mod, inspect_package_json, inspect_package_lock_json, inspect_pyproject_toml,
     inspect_requirements_txt, inspect_setup_py, load_pkggate_metadata_file, PackageEcosystem,
     PackageReleaseMetadata, ParsedDependency, PkgGateFinding, PkgGateFindingKind, PkgGateOptions,
     PkgGateReport, DEFAULT_PKGGATE_METADATA_PATH,

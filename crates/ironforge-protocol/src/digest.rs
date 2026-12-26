@@ -12,10 +12,23 @@ pub const BLAKE3_PREFIX: &str = "blake3:";
 /// Prefix for canonical 71-byte SHA-256 digest strings (`"sha256:<64-lowercase-hex>"`).
 pub const SHA256_PREFIX: &str = "sha256:";
 
+/// Minimum buffer size (128 KiB) at which [`blake3_digest`] switches to `blake3/rayon`
+/// multi-threaded SIMD chunk hashing (inheriting any active Rayon thread pool).
+const BLAKE3_RAYON_THRESHOLD_BYTES: usize = 128 * 1024;
+
 /// Computes `"blake3:<64-lowercase-hex>"` over arbitrary bytes.
+///
+/// Uses native SIMD BLAKE3 and automatically parallelizes inputs `>= 128 KiB` via
+/// `blake3::Hasher::update_rayon` (bit-identical to single-threaded BLAKE3).
 #[must_use]
 pub fn blake3_digest(bytes: &[u8]) -> String {
-    let hash = blake3::hash(bytes);
+    let hash = if bytes.len() >= BLAKE3_RAYON_THRESHOLD_BYTES {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(bytes);
+        hasher.finalize()
+    } else {
+        blake3::hash(bytes)
+    };
     format!("{BLAKE3_PREFIX}{}", hex::encode(hash.as_bytes()))
 }
 

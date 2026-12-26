@@ -17,15 +17,16 @@ use ironforge_ledger::{
     apply_waiver_and_advance_anchor, auto_probe_mutated_barriers, evaluate_cumulative_delta,
     extract_predicate_from_barrier_source, extract_repository, probe_all_extracted_barriers,
     reevaluate_with_compromised_barriers, resolve_git_anchor_days, run_boundary_probes,
-    scan_git_window, scan_git_window_with_waiver, scan_repository, AnchorState, BarrierProbeReport,
-    CommitBlameAttribution, CumulativeDeltaReport, DeltaVerdict, GitWindowOptions, RouteProbeSpec,
-    WaiverVerifyOptions,
+    scan_git_window, scan_git_window_with_waiver, scan_repository_cached, AnchorState,
+    BarrierProbeReport, CacheStats, CommitBlameAttribution, CumulativeDeltaReport, DeltaVerdict,
+    GitWindowOptions, RouteProbeSpec, WaiverVerifyOptions,
 };
 use ironforge_protocol::{parse_observed_edges, SbmManifestV1};
 use serde::Serialize;
 
 use crate::config::load_ironforge_config;
 use crate::keys;
+use crate::markdown::{render_pr_markdown, write_markdown_file, PrMarkdownContext};
 use crate::sarif::{scan_to_sarif, write_sarif_file, OutputFormat};
 use crate::theme;
 
@@ -107,13 +108,25 @@ pub struct ScanArgs {
     #[arg(long, default_value = "30d")]
     pub window: String,
 
-    /// Output format on stdout (`human`, `json`, or `sarif`).
+    /// Output format on stdout (`human`, `json`, `sarif`, or `markdown`).
     #[arg(long, value_enum)]
     pub format: Option<OutputFormat>,
 
     /// Write OASIS SARIF 2.1.0 JSON report to this file path (in addition to stdout rendering).
     #[arg(long)]
     pub sarif: Option<PathBuf>,
+
+    /// Write deterministic GitHub-Flavored Markdown PR summary to this file path.
+    #[arg(long)]
+    pub markdown_out: Option<PathBuf>,
+
+    /// Directory for incremental BLAKE3 extraction & scan cache (defaults to `<repo>/.ironforge/cache`).
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable the incremental BLAKE3 extraction & scan cache (force cold scan).
+    #[arg(long)]
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +174,8 @@ struct ScanOutputJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     out_sbm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cache_stats: Option<CacheStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     git_window: Option<GitWindowSummaryJson>,
     barrier_probes: Vec<BarrierProbeReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,7 +216,14 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         Vec::new()
     };
     let observed_count = observed_edges.len();
-    let scan_opts = loaded_cfg.to_ledger_scan_options(observed_edges);
+    let mut scan_opts = loaded_cfg.to_ledger_scan_options(observed_edges);
+    if !args.no_cache {
+        scan_opts.extract.cache_dir = Some(
+            args.cache_dir
+                .clone()
+                .unwrap_or_else(|| args.path.join(".ironforge/cache")),
+        );
+    }
 
     // 2. Branch: Live Git-History Multi-Commit Window Scanner vs standard disk scan.
     let git_range_spec = if let Some(ref spec) = args.git_window {
@@ -226,6 +248,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         delta_report,
         waiver_summary,
         git_window_summary,
+        cache_stats,
     ) = if let Some(range_spec) = git_range_spec {
         let gw_opts = GitWindowOptions {
             scan: scan_opts,
@@ -316,10 +339,11 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
             Some(gw_report.delta),
             waiver_sum,
             Some(gw_sum),
+            None,
         )
     } else {
         let commit_sha = keys::resolve_commit_sha(&args.path, args.commit_sha.as_deref());
-        let mut report = scan_repository(&args.path, &commit_sha, &scan_opts)
+        let (mut report, stats) = scan_repository_cached(&args.path, &commit_sha, &scan_opts)
             .with_context(|| format!("Gate 2 SBM/v1 scan failed on `{}`", args.path.display()))?;
 
         let anchor_state = if let Some(ref anchor_path) = args.anchor {
@@ -437,6 +461,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
             delta_report,
             waiver_summary,
             None,
+            if args.no_cache { None } else { Some(stats) },
         )
     };
 
@@ -510,6 +535,35 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         write_sarif_file(path, log)?;
     }
 
+    let markdown_body = if out_fmt == OutputFormat::Markdown || args.markdown_out.is_some() {
+        let repo_str = args.path.display().to_string();
+        let diff_label = git_window_summary.as_ref().map(|g| g.range_spec.as_str());
+        let md_ctx = PrMarkdownContext {
+            repo_path: &repo_str,
+            commit_sha: &commit_sha,
+            diff_base: diff_label,
+            changed_files: &[],
+            passed,
+            gate1: None,
+            gate1_build_mutations: &[],
+            gate2_passed: passed,
+            manifest_digest: &report.manifest_digest,
+            manifest: &report.manifest,
+            barriers_detail: &report.graph.barriers,
+            clone_drift: &report.clone_analysis.drift_findings,
+            barrier_probes: &probe_reports,
+            cumulative_delta: delta_report.as_ref(),
+            sbom_ref: None,
+            elapsed_ms,
+        };
+        Some(render_pr_markdown(&md_ctx))
+    } else {
+        None
+    };
+    if let (Some(ref path), Some(ref body)) = (&args.markdown_out, &markdown_body) {
+        write_markdown_file(path, body)?;
+    }
+
     let output_json = ScanOutputJson {
         repo_path: args.path.display().to_string(),
         commit_sha,
@@ -533,6 +587,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
             .as_ref()
             .map(|p| p.display().to_string()),
         out_sbm: args.out_sbm.as_ref().map(|p| p.display().to_string()),
+        cache_stats,
         git_window: git_window_summary,
         barrier_probes: probe_reports,
         cumulative_delta: delta_report,
@@ -548,6 +603,11 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         OutputFormat::Sarif => {
             if let Some(ref log) = sarif_log {
                 println!("{}", log.to_json_pretty()?);
+            }
+        }
+        OutputFormat::Markdown => {
+            if let Some(ref body) = markdown_body {
+                print!("{body}");
             }
         }
         OutputFormat::Human => {

@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use base64::Engine as _;
 use ironforge_protocol::{blake3_merkle_root, PkgGatePolicy};
 use jiff::{SignedDuration, Timestamp};
 use rayon::prelude::*;
 use regex::Regex;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -21,6 +24,54 @@ use crate::repo_index::{CleanroomRepoIndex, IndexedFile};
 /// Default optional repository-local path for cached `PkgGate` registry provenance metadata.
 pub const DEFAULT_PKGGATE_METADATA_PATH: &str = ".ironforge/pkggate-metadata.json";
 
+/// Deterministic, `#![forbid(unsafe_code)]` 64-bit FxHash hasher for bounded internal
+/// line-number and corpus lookup maps.
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u64::from(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u64::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Package registry ecosystem inspected by `PkgGate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +82,8 @@ pub enum PackageEcosystem {
     PyPi,
     /// Rust crates.io (`Cargo.toml`, `Cargo.lock`, `build.rs`).
     Cargo,
+    /// Go module ecosystem (`go.mod`).
+    Go,
 }
 
 impl PackageEcosystem {
@@ -41,6 +94,18 @@ impl PackageEcosystem {
             Self::Npm => "npm",
             Self::PyPi => "pypi",
             Self::Cargo => "cargo",
+            Self::Go => "go",
+        }
+    }
+
+    /// Returns the canonical Package URL (PURL) type identifier for this ecosystem.
+    #[must_use]
+    pub const fn purl_type(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::PyPi => "pypi",
+            Self::Cargo => "cargo",
+            Self::Go => "golang",
         }
     }
 }
@@ -60,6 +125,11 @@ pub struct ParsedDependency {
     pub line: usize,
     /// `true` if declared under dev/optional/build dependencies.
     pub is_dev: bool,
+    /// Optional normalized cryptographic integrity hash extracted from lockfiles
+    /// (e.g., `"sha256:<64-hex>"` from `Cargo.lock` or `"sha512:<128-hex>"` /
+    /// `"sha256:<64-hex>"` decoded from npm SRI `integrity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_hash: Option<String>,
 }
 
 /// Per-version registry provenance metadata used to enforce 14-day release-age quarantine
@@ -427,6 +497,44 @@ const POPULAR_CARGO: &[&str] = &[
     "ryu-js",
 ];
 
+const POPULAR_GO: &[&str] = &[
+    "github.com/gin-gonic/gin",
+    "github.com/stretchr/testify",
+    "golang.org/x/crypto",
+    "golang.org/x/net",
+    "golang.org/x/sys",
+    "golang.org/x/sync",
+    "golang.org/x/text",
+    "google.golang.org/grpc",
+    "google.golang.org/protobuf",
+    "github.com/spf13/cobra",
+    "github.com/spf13/viper",
+    "go.uber.org/zap",
+    "github.com/prometheus/client_golang",
+    "github.com/jackc/pgx",
+    "gorm.io/gorm",
+    "github.com/gorilla/mux",
+    "github.com/labstack/echo",
+    "github.com/gofiber/fiber",
+    "github.com/redis/go-redis",
+    "k8s.io/client-go",
+    "k8s.io/apimachinery",
+    "github.com/aws/aws-sdk-go-v2",
+    "github.com/sirupsen/logrus",
+    "github.com/rs/zerolog",
+    "github.com/google/uuid",
+    "github.com/pkg/errors",
+    "gopkg.in/yaml.v3",
+    "github.com/golang-jwt/jwt",
+    "github.com/hashicorp/vault",
+    "github.com/docker/docker",
+    "github.com/opencontainers/runc",
+    "go.opentelemetry.io/otel",
+    "github.com/joho/godotenv",
+    "github.com/mattn/go-sqlite3",
+    "github.com/lib/pq",
+];
+
 /// Documented AI-hallucinated slopsquat package names (Spracklen et al. / field telemetry).
 const KNOWN_SLOPSQUAT_NAMES: &[&str] = &[
     "huggingface-cli",
@@ -449,45 +557,57 @@ const KNOWN_SLOPSQUAT_NAMES: &[&str] = &[
     "tokio-http-helper",
 ];
 
-const SLOP_PREFIXES: &[&str] = &[
-    "py",
-    "python",
-    "node",
-    "js",
-    "ts",
-    "react",
-    "vue",
-    "next",
-    "express",
-    "flask",
-    "django",
-    "fastapi",
-    "rust",
-    "cargo",
-    "aws",
-    "ai",
-    "llm",
-    "mcp",
-    "langchain",
-    "openai",
-];
+#[inline]
+fn is_slop_prefix(s: &str) -> bool {
+    matches!(
+        s,
+        "py" | "python"
+            | "node"
+            | "js"
+            | "ts"
+            | "react"
+            | "vue"
+            | "next"
+            | "express"
+            | "flask"
+            | "django"
+            | "fastapi"
+            | "rust"
+            | "cargo"
+            | "go"
+            | "golang"
+            | "aws"
+            | "ai"
+            | "llm"
+            | "mcp"
+            | "langchain"
+            | "openai"
+    )
+}
 
-const SLOP_SUFFIXES: &[&str] = &[
-    "helper",
-    "helpers",
-    "utils",
-    "util",
-    "tools",
-    "toolkit",
-    "wrapper",
-    "manager",
-    "middleware",
-    "client",
-    "sdk",
-    "kit",
-];
+#[inline]
+fn is_slop_suffix(s: &str) -> bool {
+    matches!(
+        s,
+        "helper"
+            | "helpers"
+            | "utils"
+            | "util"
+            | "tools"
+            | "toolkit"
+            | "wrapper"
+            | "manager"
+            | "middleware"
+            | "client"
+            | "sdk"
+            | "kit"
+    )
+}
 
-const SLOP_VERSION_TAILS: &[&str] = &["v2", "v3", "v4", "plus", "pro", "ng", "ext"];
+#[inline]
+fn is_slop_version_tail(s: &str) -> bool {
+    matches!(s, "v2" | "v3" | "v4" | "plus" | "pro" | "ng" | "ext")
+}
 
 /// Stack-allocated 3-row rolling OSA Damerau-Levenshtein distance for ASCII byte slices
 /// where `b.len() <= 64` (zero heap allocations).
@@ -668,7 +788,7 @@ fn normalize_pkg_name_cow(ecosystem: PackageEcosystem, name: &str) -> Cow<'_, st
     let needs_transform = trimmed.bytes().any(|b| match ecosystem {
         PackageEcosystem::PyPi => b.is_ascii_uppercase() || b == b'_' || b == b'.',
         PackageEcosystem::Cargo => b.is_ascii_uppercase() || b == b'_',
-        PackageEcosystem::Npm => b.is_ascii_uppercase(),
+        PackageEcosystem::Npm | PackageEcosystem::Go => b.is_ascii_uppercase(),
     });
     if !needs_transform {
         return Cow::Borrowed(trimmed);
@@ -677,7 +797,7 @@ fn normalize_pkg_name_cow(ecosystem: PackageEcosystem, name: &str) -> Cow<'_, st
     match ecosystem {
         PackageEcosystem::PyPi => Cow::Owned(lower.replace(['_', '.'], "-")),
         PackageEcosystem::Cargo => Cow::Owned(lower.replace('_', "-")),
-        PackageEcosystem::Npm => Cow::Owned(lower),
+        PackageEcosystem::Npm | PackageEcosystem::Go => Cow::Owned(lower),
     }
 }
 
@@ -733,7 +853,7 @@ struct PopularCorpusEntry {
 /// Pre-normalized popular-package index per ecosystem enabling O(1) exact lookups,
 /// O(1) character-mask lower-bound pruning, and length-bucketed edit-distance scans.
 struct PopularCorpusIndex {
-    exact_set: HashSet<String>,
+    exact_set: HashSet<String, FxBuildHasher>,
     /// Bucketed by normalized character length.
     by_len: Vec<Vec<PopularCorpusEntry>>,
     max_len: usize,
@@ -741,7 +861,7 @@ struct PopularCorpusIndex {
 
 impl PopularCorpusIndex {
     fn build(ecosystem: PackageEcosystem, corpus: &'static [&'static str]) -> Self {
-        let mut exact_set = HashSet::with_capacity(corpus.len() * 2);
+        let mut exact_set = HashSet::with_capacity_and_hasher(corpus.len() * 2, FxBuildHasher);
         let mut entries: Vec<(usize, PopularCorpusEntry)> = Vec::with_capacity(corpus.len());
         let mut max_len = 0usize;
 
@@ -798,19 +918,50 @@ fn popular_corpus_index(ecosystem: PackageEcosystem) -> &'static PopularCorpusIn
             CARGO_IDX
                 .get_or_init(|| PopularCorpusIndex::build(PackageEcosystem::Cargo, POPULAR_CARGO))
         }
+        PackageEcosystem::Go => {
+            static GO_IDX: OnceLock<PopularCorpusIndex> = OnceLock::new();
+            GO_IDX.get_or_init(|| PopularCorpusIndex::build(PackageEcosystem::Go, POPULAR_GO))
+        }
     }
 }
 
-fn known_slopsquat_set() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| KNOWN_SLOPSQUAT_NAMES.iter().copied().collect())
+fn known_slopsquat_set() -> &'static HashSet<&'static str, FxBuildHasher> {
+    static SET: OnceLock<HashSet<&'static str, FxBuildHasher>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut s =
+            HashSet::with_capacity_and_hasher(KNOWN_SLOPSQUAT_NAMES.len() * 2, FxBuildHasher);
+        s.extend(KNOWN_SLOPSQUAT_NAMES.iter().copied());
+        s
+    })
 }
 
-fn looks_like_structural_slopsquat(index: &PopularCorpusIndex, normalized: &str) -> bool {
-    let unscoped = normalized
-        .strip_prefix('@')
-        .and_then(|s| s.split_once('/').map(|(_, pkg)| pkg))
-        .unwrap_or(normalized);
+/// Extracts the repository leaf segment of a normalized Go module path, ignoring trailing
+/// semantic import version suffixes (`/v2`, `/v3`, ...).
+#[inline]
+fn go_module_leaf(normalized: &str) -> &str {
+    let mut path = normalized;
+    if let Some((prefix, last)) = path.rsplit_once('/') {
+        if let Some(digits) = last.strip_prefix('v') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                path = prefix;
+            }
+        }
+    }
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn looks_like_structural_slopsquat(
+    ecosystem: PackageEcosystem,
+    index: &PopularCorpusIndex,
+    normalized: &str,
+) -> bool {
+    let unscoped = match ecosystem {
+        PackageEcosystem::Go => go_module_leaf(normalized),
+        _ => normalized
+            .strip_prefix('@')
+            .and_then(|s| s.split_once('/').map(|(_, pkg)| pkg))
+            .unwrap_or(normalized),
+    };
 
     let mut count = 0usize;
     let mut first = "";
@@ -828,16 +979,13 @@ fn looks_like_structural_slopsquat(index: &PopularCorpusIndex, normalized: &str)
         return false;
     }
 
-    let has_slop_prefix = SLOP_PREFIXES.contains(&first) || index.exact_set.contains(first);
-    if !has_slop_prefix {
+    let ends_with_slop_suffix = is_slop_suffix(last);
+    let ends_with_slop_versioned = is_slop_version_tail(last) && is_slop_suffix(prev);
+    if !ends_with_slop_suffix && !ends_with_slop_versioned {
         return false;
     }
 
-    let ends_with_slop_suffix = SLOP_SUFFIXES.contains(&last);
-    let ends_with_slop_versioned =
-        SLOP_VERSION_TAILS.contains(&last) && SLOP_SUFFIXES.contains(&prev);
-
-    ends_with_slop_suffix || ends_with_slop_versioned
+    is_slop_prefix(first) || index.exact_set.contains(first)
 }
 
 /// Evaluates a single package name against curated popular-package corpora for typosquatting
@@ -857,8 +1005,13 @@ pub fn check_package_name(
         return findings;
     }
 
-    // 1. Known AI-hallucinated slopsquat names.
-    if known_slopsquat_set().contains(normalized) {
+    // 1. Known AI-hallucinated slopsquat names (all 13..=28 ASCII bytes, never `@`-scoped).
+    let check_known = |s: &str| -> bool {
+        (13..=28).contains(&s.len()) && !s.starts_with('@') && known_slopsquat_set().contains(s)
+    };
+    let known_slop = check_known(normalized)
+        || (ecosystem == PackageEcosystem::Go && check_known(go_module_leaf(normalized)));
+    if known_slop {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::SlopsquatSuspected,
             severity: Severity::Critical,
@@ -879,7 +1032,7 @@ pub fn check_package_name(
     }
 
     // 2. Structural AI-hallucinated slopsquatting signature (e.g., `react-auth-utils-v2`, `py-crypto-helper`).
-    if looks_like_structural_slopsquat(index, normalized) {
+    if looks_like_structural_slopsquat(ecosystem, index, normalized) {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::SlopsquatSuspected,
             severity: Severity::High,
@@ -899,39 +1052,43 @@ pub fn check_package_name(
     }
 
     // 3. Affix-wrapped typosquat (`python-requests`, `requests-python`, `py-requests`, `node-lodash`).
-    let affix_wrappers = [
-        ("python-", ""),
-        ("py-", ""),
-        ("node-", ""),
-        ("js-", ""),
-        ("", "-python"),
-        ("", "-js"),
-        ("", "-node"),
-        ("", "2"),
-    ];
-    for (pre, suf) in affix_wrappers {
-        if let Some(inner) = normalized
-            .strip_prefix(pre)
-            .and_then(|s| s.strip_suffix(suf))
-        {
-            if inner.len() >= 4 && inner != normalized && index.exact_set.contains(inner) {
-                findings.push(PkgGateFinding {
-                    kind: PkgGateFindingKind::TyposquatSuspected,
-                    severity: Severity::High,
-                    ecosystem,
-                    package: name.to_string(),
-                    version: String::new(),
-                    file: source_file.to_string(),
-                    line,
-                    message: format!(
-                        "Package `{name}` ({}) appears to be an affix-spoofed typosquat of popular package `{inner}`",
-                        ecosystem.as_str()
-                    ),
-                    remediation: format!("Verify whether you intended to depend on `{inner}`"),
-                });
-                return findings;
-            }
+    let norm_bytes = normalized.as_bytes();
+    let first_b = norm_bytes[0];
+    let last_b = norm_bytes[norm_bytes.len() - 1];
+    let affix_match = if matches!(first_b, b'p' | b'n' | b'j') {
+        ["python-", "py-", "node-", "js-"]
+            .iter()
+            .find_map(|pre| normalized.strip_prefix(pre))
+            .filter(|inner| inner.len() >= 4 && index.exact_set.contains(*inner))
+    } else {
+        None
+    }
+    .or_else(|| {
+        if matches!(last_b, b'n' | b's' | b'e' | b'2') {
+            ["-python", "-js", "-node", "2"]
+                .iter()
+                .find_map(|suf| normalized.strip_suffix(suf))
+                .filter(|inner| inner.len() >= 4 && index.exact_set.contains(*inner))
+        } else {
+            None
         }
+    });
+    if let Some(inner) = affix_match {
+        findings.push(PkgGateFinding {
+            kind: PkgGateFindingKind::TyposquatSuspected,
+            severity: Severity::High,
+            ecosystem,
+            package: name.to_string(),
+            version: String::new(),
+            file: source_file.to_string(),
+            line,
+            message: format!(
+                "Package `{name}` ({}) appears to be an affix-spoofed typosquat of popular package `{inner}`",
+                ecosystem.as_str()
+            ),
+            remediation: format!("Verify whether you intended to depend on `{inner}`"),
+        });
+        return findings;
     }
 
     // 4. Length-bucketed Damerau-Levenshtein typosquat distance against popular packages
@@ -942,12 +1099,12 @@ pub fn check_package_name(
     } else {
         normalized.chars().count()
     };
-    let norm_mask = pkg_ascii_char_mask(normalized);
     let lo = norm_char_len.saturating_sub(2).max(4);
     let hi = norm_char_len.saturating_add(2).min(index.max_len);
     let mut best_match: Option<(usize, &str, usize)> = None;
 
     if lo <= hi {
+        let mut norm_mask_cache: Option<Option<u64>> = None;
         for pop_char_len in lo..=hi {
             let max_dist = if pop_char_len >= 8 { 2 } else { 1 };
             if pop_char_len.abs_diff(norm_char_len) > max_dist {
@@ -956,6 +1113,10 @@ pub fn check_package_name(
             let Some(bucket) = index.by_len.get(pop_char_len) else {
                 continue;
             };
+            if bucket.is_empty() {
+                continue;
+            }
+            let norm_mask = *norm_mask_cache.get_or_insert_with(|| pkg_ascii_char_mask(normalized));
             for entry in bucket {
                 if let Some((best_idx, _, best_d)) = best_match {
                     if best_d == 1 && entry.corpus_idx >= best_idx {
@@ -1042,16 +1203,18 @@ fn build_rs_dangerous_regex() -> Option<&'static Regex> {
     .as_ref()
 }
 
-/// Single-pass O(L) JSON object-key line index built via `memchr::memchr_iter`.
+/// Single-pass O(L) JSON object-key line index built via `memchr::memchr_iter` and
+/// deterministic 64-bit `FxBuildHasher`, skipping repeated lockfile metadata keys.
 struct JsonLineIndex<'a> {
-    key_lines: HashMap<&'a str, usize>,
+    key_lines: HashMap<&'a str, usize, FxBuildHasher>,
 }
 
 impl<'a> JsonLineIndex<'a> {
     fn build(content: &'a str) -> Self {
         let bytes = content.as_bytes();
         let cap = (bytes.len() / 256).clamp(16, 4096);
-        let mut key_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut key_lines: HashMap<&'a str, usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(cap, FxBuildHasher);
         let mut line_start = 0usize;
         let mut line_no = 1usize;
 
@@ -1071,7 +1234,11 @@ impl<'a> JsonLineIndex<'a> {
         Self { key_lines }
     }
 
-    fn index_line(line: &'a str, line_no: usize, key_lines: &mut HashMap<&'a str, usize>) {
+    fn index_line(
+        line: &'a str,
+        line_no: usize,
+        key_lines: &mut HashMap<&'a str, usize, FxBuildHasher>,
+    ) {
         let bytes = line.as_bytes();
         let mut pos = 0usize;
         while pos < bytes.len() {
@@ -1086,6 +1253,10 @@ impl<'a> JsonLineIndex<'a> {
                     break;
                 };
                 let q = scan + rel_q;
+                if q == open + 1 || bytes[q - 1] != b'\\' {
+                    close = Some(q);
+                    break;
+                }
                 let mut bs = 0usize;
                 let mut k = q;
                 while k > open + 1 && bytes[k - 1] == b'\\' {
@@ -1107,7 +1278,12 @@ impl<'a> JsonLineIndex<'a> {
             }
             if bytes.get(after) == Some(&b':') {
                 if let Some(key) = line.get(open + 1..end) {
-                    key_lines.entry(key).or_insert(line_no);
+                    if !matches!(
+                        key,
+                        "version" | "resolved" | "integrity" | "dev" | "optional" | "license"
+                    ) {
+                        key_lines.entry(key).or_insert(line_no);
+                    }
                 }
                 pos = after + 1;
             } else {
@@ -1119,6 +1295,625 @@ impl<'a> JsonLineIndex<'a> {
     #[inline]
     fn line_of(&self, key: &str) -> usize {
         self.key_lines.get(key).copied().unwrap_or(1)
+    }
+}
+
+/// Validates and normalizes a `Cargo.lock` SHA-256 `checksum` string into `"sha256:<64-hex>"`.
+#[inline]
+fn normalize_cargo_checksum(raw: &str) -> Option<String> {
+    if raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        out.push_str(raw);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Decodes a W3C Subresource Integrity (SRI) string from `package-lock.json` into normalized
+/// `"sha512:<128-hex>"` or `"sha256:<64-hex>"` form. For space-separated multi-hash SRI
+/// strings, prefers `sha512` over `sha256` and skips unsupported or malformed tokens.
+fn parse_npm_sri_integrity(sri: &str) -> Option<String> {
+    let mut best_sha256: Option<Vec<u8>> = None;
+    for token in sri.split_ascii_whitespace() {
+        let core = token.split('?').next().unwrap_or(token);
+        if let Some(b64) = core.strip_prefix("sha512-") {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                if decoded.len() == 64 {
+                    let mut out = String::with_capacity(7 + 128);
+                    out.push_str("sha512:");
+                    out.push_str(&hex::encode(decoded));
+                    return Some(out);
+                }
+            }
+        } else if best_sha256.is_none() {
+            if let Some(b64) = core.strip_prefix("sha256-") {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    if decoded.len() == 32 {
+                        best_sha256 = Some(decoded);
+                    }
+                }
+            }
+        }
+    }
+    best_sha256.map(|bytes| {
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        out.push_str(&hex::encode(bytes));
+        out
+    })
+}
+
+/// Zero-copy borrowed string key/value wrapper that borrows `&'de str` directly from input
+/// slices without heap allocation whenever no JSON/TOML escape sequences are present.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct ZeroCopyStr<'a>(Cow<'a, str>);
+
+impl<'a> ZeroCopyStr<'a> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for ZeroCopyStr<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ZeroCopyStrVisitor;
+
+        impl<'de> Visitor<'de> for ZeroCopyStrVisitor {
+            type Value = ZeroCopyStr<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            #[inline]
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(ZeroCopyStr(Cow::Borrowed(v)))
+            }
+
+            #[inline]
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ZeroCopyStr(Cow::Owned(v.to_owned())))
+            }
+
+            #[inline]
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ZeroCopyStr(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(ZeroCopyStrVisitor)
+    }
+}
+
+/// Lenient zero-copy optional string that borrows `&'de str` and silently yields `None` for
+/// any non-string JSON/TOML value (matching untyped DOM `.as_str()` semantics).
+struct LenientOptStr<'a>(Option<Cow<'a, str>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for LenientOptStr<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LenientOptStrVisitor;
+
+        impl<'de> Visitor<'de> for LenientOptStrVisitor {
+            type Value = LenientOptStr<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON or TOML value")
+            }
+
+            #[inline]
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(Some(Cow::Borrowed(v))))
+            }
+
+            #[inline]
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+
+            #[inline]
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(Some(Cow::Owned(v))))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptStr(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptStr(None))
+            }
+        }
+
+        deserializer.deserialize_any(LenientOptStrVisitor)
+    }
+}
+
+/// Lenient boolean that yields `false` for any non-boolean JSON/TOML value (matching untyped
+/// DOM `.as_bool().unwrap_or(false)` semantics).
+#[derive(Default)]
+struct LenientBool(bool);
+
+impl<'de> Deserialize<'de> for LenientBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LenientBoolVisitor;
+
+        impl<'de> Visitor<'de> for LenientBoolVisitor {
+            type Value = LenientBool;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON or TOML value")
+            }
+
+            #[inline]
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(LenientBool(v))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientBool(false))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientBool(false))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientBool(false))
+            }
+        }
+
+        deserializer.deserialize_any(LenientBoolVisitor)
+    }
+}
+
+/// Zero-copy typed `package-lock.json` v2/v3 entry under `"packages"`.
+#[derive(Default)]
+struct RawLockV2Entry<'a> {
+    name: Option<Cow<'a, str>>,
+    version: Option<Cow<'a, str>>,
+    integrity: Option<Cow<'a, str>>,
+    dev: bool,
+    link: bool,
+    has_install_script: bool,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawLockV2Entry<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V2EntryVisitor;
+
+        impl<'de> Visitor<'de> for V2EntryVisitor {
+            type Value = RawLockV2Entry<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a package-lock v2/v3 entry object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = RawLockV2Entry::default();
+                while let Some(key) = map.next_key::<ZeroCopyStr<'de>>()? {
+                    match key.as_str() {
+                        "name" => out.name = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "version" => out.version = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "integrity" => out.integrity = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "dev" => out.dev = map.next_value::<LenientBool>()?.0,
+                        "link" => out.link = map.next_value::<LenientBool>()?.0,
+                        "hasInstallScript" => {
+                            out.has_install_script = map.next_value::<LenientBool>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawLockV2Entry::default())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawLockV2Entry::default())
+            }
+        }
+
+        deserializer.deserialize_any(V2EntryVisitor)
+    }
+}
+
+/// Lenient zero-copy map wrapper returning `None` if the JSON field is not an object.
+struct LenientMap<'a, V>(Option<BTreeMap<ZeroCopyStr<'a>, V>>);
+
+impl<'de: 'a, 'a, V> Deserialize<'de> for LenientMap<'a, V>
+where
+    V: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LenientMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V> Visitor<'de> for LenientMapVisitor<V>
+        where
+            V: Deserialize<'de>,
+        {
+            type Value = LenientMap<'de, V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object or ignored non-object value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<ZeroCopyStr<'de>, V>()? {
+                    out.insert(k, v);
+                }
+                Ok(LenientMap(Some(out)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientMap(None))
+            }
+        }
+
+        deserializer.deserialize_any(LenientMapVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Zero-copy typed `package-lock.json` v1 entry under `"dependencies"`.
+#[derive(Default)]
+struct RawLockV1Entry<'a> {
+    version: Option<Cow<'a, str>>,
+    integrity: Option<Cow<'a, str>>,
+    dev: bool,
+    dependencies: Option<BTreeMap<ZeroCopyStr<'a>, RawLockV1Entry<'a>>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawLockV1Entry<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V1EntryVisitor;
+
+        impl<'de> Visitor<'de> for V1EntryVisitor {
+            type Value = RawLockV1Entry<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a package-lock v1 dependency entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = RawLockV1Entry::default();
+                while let Some(key) = map.next_key::<ZeroCopyStr<'de>>()? {
+                    match key.as_str() {
+                        "version" => out.version = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "integrity" => out.integrity = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "dev" => out.dev = map.next_value::<LenientBool>()?.0,
+                        "dependencies" => {
+                            out.dependencies =
+                                map.next_value::<LenientMap<'de, RawLockV1Entry<'de>>>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawLockV1Entry::default())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawLockV1Entry::default())
+            }
+        }
+
+        deserializer.deserialize_any(V1EntryVisitor)
+    }
+}
+
+/// Lenient zero-copy `Vec` map wrapper returning `None` if the JSON field is not an object.
+/// Avoids per-node `BTreeMap` heap allocations while preserving exact order for monotonic
+/// line-number resolution before deterministic canonical sorting.
+struct LenientPkgVec<'a>(Option<Vec<(ZeroCopyStr<'a>, RawLockV2Entry<'a>, usize)>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for LenientPkgVec<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LenientPkgVecVisitor;
+
+        impl<'de> Visitor<'de> for LenientPkgVecVisitor {
+            type Value = LenientPkgVec<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON packages object or ignored non-object value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(256));
+                while let Some((k, e)) =
+                    map.next_entry::<ZeroCopyStr<'de>, RawLockV2Entry<'de>>()?
+                {
+                    out.push((k, e, 1usize));
+                }
+                Ok(LenientPkgVec(Some(out)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientPkgVec(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientPkgVec(None))
+            }
+        }
+
+        deserializer.deserialize_any(LenientPkgVecVisitor)
+    }
+}
+
+/// Zero-copy typed root struct for `package-lock.json` (v1, v2, v3).
+#[derive(Default)]
+struct RawPackageLock<'a> {
+    packages: Option<Vec<(ZeroCopyStr<'a>, RawLockV2Entry<'a>, usize)>>,
+    dependencies: Option<BTreeMap<ZeroCopyStr<'a>, RawLockV1Entry<'a>>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawPackageLock<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PackageLockVisitor;
+
+        impl<'de> Visitor<'de> for PackageLockVisitor {
+            type Value = RawPackageLock<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a package-lock.json root object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = RawPackageLock::default();
+                while let Some(key) = map.next_key::<ZeroCopyStr<'de>>()? {
+                    match key.as_str() {
+                        "packages" => {
+                            out.packages = map.next_value::<LenientPkgVec<'de>>()?.0;
+                            if out.packages.is_some() {
+                                out.dependencies = None;
+                            }
+                        }
+                        "dependencies" => {
+                            if out.packages.is_some() {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            } else {
+                                out.dependencies =
+                                    map.next_value::<LenientMap<'de, RawLockV1Entry<'de>>>()?.0;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawPackageLock::default())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawPackageLock::default())
+            }
+        }
+
+        deserializer.deserialize_any(PackageLockVisitor)
     }
 }
 
@@ -1154,6 +1949,7 @@ pub fn inspect_package_json(
                     source_file: file.to_string(),
                     line,
                     is_dev,
+                    integrity_hash: None,
                 });
             }
         }
@@ -1221,42 +2017,101 @@ pub fn inspect_package_json(
     Ok((deps, findings))
 }
 
-/// Parses an npm `package-lock.json` (lockfile v1, v2, v3) returning locked dependencies
-/// and any `hasInstallScript: true` lifecycle advisories.
+/// Parses an npm `package-lock.json` (lockfile v1, v2, v3) via zero-copy typed deserialization,
+/// returning locked dependencies (including decoded SRI `integrity_hash` when present) and any
+/// `hasInstallScript: true` lifecycle advisories.
 pub fn inspect_package_lock_json(
     file: &str,
     content: &str,
 ) -> Result<(Vec<ParsedDependency>, Vec<PkgGateFinding>), CleanroomError> {
-    let parsed: JsonValue =
+    let parsed: RawPackageLock<'_> =
         serde_json::from_str(content).map_err(|source| CleanroomError::Json {
             context: file.to_string(),
             source,
         })?;
-    let line_index = JsonLineIndex::build(content);
     let mut deps = Vec::new();
     let mut findings = Vec::new();
 
-    if let Some(packages) = parsed.get("packages").and_then(JsonValue::as_object) {
-        deps.reserve(packages.len());
-        for (pkg_path, entry) in packages {
-            if pkg_path.is_empty() {
+    if let Some(mut with_lines) = parsed.packages {
+        // Compute 1-indexed line numbers in place via SIMD `memchr_iter(b'\n')` + strict-provenance
+        // pointer-offset monotonic scan for zero-copy borrowed keys, falling back lazily to
+        // `JsonLineIndex` only for escaped (`Cow::Owned`) keys.
+        let bytes = content.as_bytes();
+        let mut line_starts = Vec::with_capacity((bytes.len() / 64).clamp(16, 4096));
+        line_starts.push(0usize);
+        for nl in memchr::memchr_iter(b'\n', bytes) {
+            line_starts.push(nl + 1);
+        }
+        let base_addr = content.as_ptr().addr();
+        let end_addr = base_addr.saturating_add(bytes.len());
+        let mut fallback_line_index: Option<JsonLineIndex<'_>> = None;
+        let mut line_cursor = 0usize;
+        let mut strictly_sorted = true;
+
+        for idx in 0..with_lines.len() {
+            if idx > 0 && with_lines[idx - 1].0 >= with_lines[idx].0 {
+                strictly_sorted = false;
+            }
+            let line = match &with_lines[idx].0 .0 {
+                Cow::Borrowed(s) => {
+                    let addr = s.as_ptr().addr();
+                    if addr >= base_addr && addr <= end_addr {
+                        let off = addr - base_addr;
+                        if line_cursor < line_starts.len() && line_starts[line_cursor] <= off {
+                            while line_cursor + 1 < line_starts.len()
+                                && line_starts[line_cursor + 1] <= off
+                            {
+                                line_cursor += 1;
+                            }
+                            line_cursor + 1
+                        } else {
+                            line_starts.partition_point(|&start| start <= off).max(1)
+                        }
+                    } else {
+                        fallback_line_index
+                            .get_or_insert_with(|| JsonLineIndex::build(content))
+                            .line_of(with_lines[idx].0.as_str())
+                    }
+                }
+                Cow::Owned(_) => fallback_line_index
+                    .get_or_insert_with(|| JsonLineIndex::build(content))
+                    .line_of(with_lines[idx].0.as_str()),
+            };
+            with_lines[idx].2 = line;
+        }
+
+        if !strictly_sorted {
+            // Stable sort preserves appearance order for duplicate keys: collapse duplicates
+            // in place keeping the last entry's value (matching `BTreeMap` overwrite semantics)
+            // and the first occurrence's line number (matching `JsonLineIndex::or_insert`).
+            with_lines.sort_by(|a, b| a.0.cmp(&b.0));
+            let has_dups = with_lines.windows(2).any(|w| w[0].0 == w[1].0);
+            if has_dups {
+                let mut deduped: Vec<(ZeroCopyStr<'_>, RawLockV2Entry<'_>, usize)> =
+                    Vec::with_capacity(with_lines.len());
+                for (k, e, line) in with_lines {
+                    if let Some(last) = deduped.last_mut() {
+                        if last.0 == k {
+                            last.1 = e;
+                            continue;
+                        }
+                    }
+                    deduped.push((k, e, line));
+                }
+                with_lines = deduped;
+            }
+        }
+
+        deps.reserve(with_lines.len());
+        for (pkg_path_cow, entry, line) in with_lines {
+            let pkg_path = pkg_path_cow.as_str();
+            if pkg_path.is_empty() || entry.link {
                 continue;
             }
-            if entry
-                .get("link")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let name = if pkg_path.contains("node_modules/") {
-                pkg_path
-                    .rsplit("node_modules/")
-                    .next()
-                    .unwrap_or(pkg_path)
-                    .to_string()
-            } else if let Some(explicit_name) = entry.get("name").and_then(JsonValue::as_str) {
-                explicit_name.to_string()
+            let name = if let Some((_, after)) = pkg_path.rsplit_once("node_modules/") {
+                after.to_string()
+            } else if let Some(explicit_name) = entry.name {
+                explicit_name.into_owned()
             } else if !pkg_path.contains('/') || pkg_path.starts_with('@') {
                 pkg_path.to_string()
             } else {
@@ -1264,21 +2119,12 @@ pub fn inspect_package_lock_json(
                 continue;
             };
             let version = entry
-                .get("version")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("*")
-                .to_string();
-            let is_dev = entry
-                .get("dev")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            let line = line_index.line_of(pkg_path);
+                .version
+                .map_or_else(|| "*".to_string(), Cow::into_owned);
+            let is_dev = entry.dev;
+            let integrity_hash = entry.integrity.as_deref().and_then(parse_npm_sri_integrity);
 
-            if entry
-                .get("hasInstallScript")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false)
-            {
+            if entry.has_install_script {
                 findings.push(PkgGateFinding {
                     kind: PkgGateFindingKind::LifecycleHookRequiresSandbox,
                     severity: Severity::Medium,
@@ -1303,34 +2149,33 @@ pub fn inspect_package_lock_json(
                 source_file: file.to_string(),
                 line,
                 is_dev,
+                integrity_hash,
             });
         }
-    } else if let Some(v1_deps) = parsed.get("dependencies").and_then(JsonValue::as_object) {
+    } else if let Some(ref v1_deps) = parsed.dependencies {
+        let line_index = JsonLineIndex::build(content);
         // Lockfile v1 supports nested `dependencies` objects; traverse iteratively with a depth cap.
         const MAX_LOCK_V1_DEPTH: usize = 64;
-        let mut stack: Vec<(&serde_json::Map<String, JsonValue>, usize)> = vec![(v1_deps, 0)];
+        let mut stack: Vec<(&BTreeMap<ZeroCopyStr<'_>, RawLockV1Entry<'_>>, usize)> =
+            vec![(v1_deps, 0)];
         while let Some((dep_map, depth)) = stack.pop() {
-            for (name, entry) in dep_map {
-                let version = entry
-                    .get("version")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("*")
-                    .to_string();
-                let is_dev = entry
-                    .get("dev")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+            for (name_cow, entry) in dep_map {
+                let name = name_cow.as_str();
+                let version = entry.version.as_deref().unwrap_or("*").to_string();
+                let is_dev = entry.dev;
+                let integrity_hash = entry.integrity.as_deref().and_then(parse_npm_sri_integrity);
                 let line = line_index.line_of(name);
                 deps.push(ParsedDependency {
                     ecosystem: PackageEcosystem::Npm,
-                    name: name.clone(),
+                    name: name.to_string(),
                     version,
                     source_file: file.to_string(),
                     line,
                     is_dev,
+                    integrity_hash,
                 });
                 if depth < MAX_LOCK_V1_DEPTH {
-                    if let Some(nested) = entry.get("dependencies").and_then(JsonValue::as_object) {
+                    if let Some(ref nested) = entry.dependencies {
                         stack.push((nested, depth + 1));
                     }
                 }
@@ -1516,6 +2361,7 @@ pub fn inspect_requirements_txt(file: &str, content: &str) -> Vec<ParsedDependen
                 source_file: file.to_string(),
                 line: logical_start_line,
                 is_dev: false,
+                integrity_hash: None,
             });
         }
         logical.clear();
@@ -1530,6 +2376,7 @@ pub fn inspect_requirements_txt(file: &str, content: &str) -> Vec<ParsedDependen
                 source_file: file.to_string(),
                 line: logical_start_line,
                 is_dev: false,
+                integrity_hash: None,
             });
         }
     }
@@ -1563,6 +2410,7 @@ pub fn inspect_pyproject_toml(
                             source_file: file.to_string(),
                             line,
                             is_dev: false,
+                            integrity_hash: None,
                         });
                     }
                 }
@@ -1585,6 +2433,7 @@ pub fn inspect_pyproject_toml(
                                     source_file: file.to_string(),
                                     line,
                                     is_dev: true,
+                                    integrity_hash: None,
                                 });
                             }
                         }
@@ -1611,6 +2460,7 @@ pub fn inspect_pyproject_toml(
                                 source_file: file.to_string(),
                                 line,
                                 is_dev: true,
+                                integrity_hash: None,
                             });
                         }
                     }
@@ -1652,6 +2502,7 @@ pub fn inspect_pyproject_toml(
                         source_file: file.to_string(),
                         line,
                         is_dev,
+                        integrity_hash: None,
                     });
                 }
             }
@@ -1676,6 +2527,7 @@ pub fn inspect_pyproject_toml(
                             source_file: file.to_string(),
                             line,
                             is_dev: true,
+                            integrity_hash: None,
                         });
                     }
                 }
@@ -1770,17 +2622,18 @@ fn unquote_toml_token(tok: &str) -> &str {
 }
 
 /// Single-pass O(L) TOML line index for `Cargo.toml` and `pyproject.toml`, built via
-/// `memchr::memchr_iter(b'\n', ...)` with an exact fallback on miss.
+/// `memchr::memchr_iter(b'\n', ...)` and deterministic `FxBuildHasher` with an exact fallback.
 struct TomlLineIndex<'a> {
     content: &'a str,
-    key_lines: HashMap<&'a str, usize>,
+    key_lines: HashMap<&'a str, usize, FxBuildHasher>,
 }
 
 impl<'a> TomlLineIndex<'a> {
     fn build(content: &'a str, index_quoted_specs: bool) -> Self {
         let bytes = content.as_bytes();
         let cap = (bytes.len() / 64).clamp(16, 2048);
-        let mut key_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut key_lines: HashMap<&'a str, usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(cap, FxBuildHasher);
         let mut line_start = 0usize;
         let mut line_no = 1usize;
 
@@ -1804,7 +2657,7 @@ impl<'a> TomlLineIndex<'a> {
         raw_line: &'a str,
         line_no: usize,
         index_quoted_specs: bool,
-        key_lines: &mut HashMap<&'a str, usize>,
+        key_lines: &mut HashMap<&'a str, usize, FxBuildHasher>,
     ) {
         let trimmed = raw_line.trim_end_matches('\r').trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1891,16 +2744,18 @@ impl<'a> TomlLineIndex<'a> {
     }
 }
 
-/// Single-pass O(L) line index for `Cargo.lock` mapping `name = "<pkg>"` to its 1-indexed line.
+/// Single-pass O(L) line index for `Cargo.lock` mapping `name = "<pkg>"` to its 1-indexed line
+/// using deterministic `FxBuildHasher`.
 struct CargoLockLineIndex<'a> {
-    name_lines: HashMap<&'a str, usize>,
+    name_lines: HashMap<&'a str, usize, FxBuildHasher>,
 }
 
 impl<'a> CargoLockLineIndex<'a> {
     fn build(content: &'a str) -> Self {
         let bytes = content.as_bytes();
         let cap = (bytes.len() / 256).clamp(16, 4096);
-        let mut name_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut name_lines: HashMap<&'a str, usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(cap, FxBuildHasher);
         let mut line_start = 0usize;
         let mut line_no = 1usize;
 
@@ -1921,7 +2776,11 @@ impl<'a> CargoLockLineIndex<'a> {
     }
 
     #[inline]
-    fn index_line(raw_line: &'a str, line_no: usize, name_lines: &mut HashMap<&'a str, usize>) {
+    fn index_line(
+        raw_line: &'a str,
+        line_no: usize,
+        name_lines: &mut HashMap<&'a str, usize, FxBuildHasher>,
+    ) {
         let trimmed = raw_line.trim_end_matches('\r').trim();
         let Some(after_name) = trimmed.strip_prefix("name") else {
             return;
@@ -1992,6 +2851,7 @@ pub fn inspect_cargo_toml(
                 source_file: file.to_string(),
                 line,
                 is_dev,
+                integrity_hash: None,
             });
         }
     };
@@ -2031,49 +2891,466 @@ pub fn inspect_cargo_toml(
     Ok(deps)
 }
 
-/// Parses a Rust `Cargo.lock` extracting every external `[[package]]` entry (with a `source`).
+/// Zero-copy typed `[[package]]` entry in `Cargo.lock`.
+#[derive(Default)]
+struct RawCargoLockPkg<'a> {
+    name: Option<Cow<'a, str>>,
+    version: Option<Cow<'a, str>>,
+    has_source: bool,
+    checksum: Option<Cow<'a, str>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawCargoLockPkg<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CargoPkgVisitor;
+
+        impl<'de> Visitor<'de> for CargoPkgVisitor {
+            type Value = RawCargoLockPkg<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cargo.lock [[package]] table")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = RawCargoLockPkg::default();
+                while let Some(key) = map.next_key::<ZeroCopyStr<'de>>()? {
+                    match key.as_str() {
+                        "name" => out.name = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "version" => out.version = map.next_value::<LenientOptStr<'de>>()?.0,
+                        "source" => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                            out.has_source = true;
+                        }
+                        "checksum" => out.checksum = map.next_value::<LenientOptStr<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawCargoLockPkg::default())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawCargoLockPkg::default())
+            }
+        }
+
+        deserializer.deserialize_any(CargoPkgVisitor)
+    }
+}
+
+struct LenientCargoPkgSeq<'a>(Vec<RawCargoLockPkg<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for LenientCargoPkgSeq<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SeqVis;
+
+        impl<'de> Visitor<'de> for SeqVis {
+            type Value = LenientCargoPkgSeq<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cargo.lock package array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(pkg) = seq.next_element::<RawCargoLockPkg<'de>>()? {
+                    out.push(pkg);
+                }
+                Ok(LenientCargoPkgSeq(out))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientCargoPkgSeq(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(SeqVis)
+    }
+}
+
+/// Zero-copy typed root struct for `Cargo.lock`.
+#[derive(Default)]
+struct RawCargoLock<'a> {
+    package: Vec<RawCargoLockPkg<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawCargoLock<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CargoLockVisitor;
+
+        impl<'de> Visitor<'de> for CargoLockVisitor {
+            type Value = RawCargoLock<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cargo.lock root table")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = RawCargoLock::default();
+                while let Some(key) = map.next_key::<ZeroCopyStr<'de>>()? {
+                    if key.as_str() == "package" {
+                        out.package = map.next_value::<LenientCargoPkgSeq<'de>>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(CargoLockVisitor)
+    }
+}
+
+/// Parses a Rust `Cargo.lock` via zero-copy typed deserialization, extracting every external
+/// `[[package]]` entry (with a `source`) and normalizing valid SHA-256 `checksum` digests into
+/// `integrity_hash` (`"sha256:<64-hex>"`).
 pub fn inspect_cargo_lock(
     file: &str,
     content: &str,
 ) -> Result<Vec<ParsedDependency>, CleanroomError> {
-    let parsed: toml::Value = toml::from_str(content).map_err(|source| CleanroomError::Toml {
-        context: file.to_string(),
-        source,
+    let parsed = RawCargoLock::deserialize(toml::Deserializer::new(content)).map_err(|source| {
+        CleanroomError::Toml {
+            context: file.to_string(),
+            source,
+        }
     })?;
     let line_index = CargoLockLineIndex::build(content);
-    let mut deps = Vec::new();
+    let mut deps = Vec::with_capacity(parsed.package.len());
 
-    if let Some(packages) = parsed.get("package").and_then(toml::Value::as_array) {
-        deps.reserve(packages.len());
-        for pkg in packages {
-            let Some(tbl) = pkg.as_table() else {
-                continue;
-            };
-            // Local workspace crates omit `source`; only lock external registry/git packages.
-            if !tbl.contains_key("source") {
-                continue;
-            }
-            let Some(name) = tbl.get("name").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let version = tbl
-                .get("version")
-                .and_then(toml::Value::as_str)
-                .unwrap_or("*")
-                .to_string();
-            let line = line_index.line_of(name);
-            deps.push(ParsedDependency {
-                ecosystem: PackageEcosystem::Cargo,
-                name: name.to_string(),
-                version,
-                source_file: file.to_string(),
-                line,
-                is_dev: false,
-            });
+    for pkg in parsed.package {
+        // Local workspace crates omit `source`; only lock external registry/git packages.
+        if !pkg.has_source {
+            continue;
         }
+        let Some(name_cow) = pkg.name else {
+            continue;
+        };
+        let line = line_index.line_of(name_cow.as_ref());
+        let version = pkg.version.map_or_else(|| "*".to_string(), Cow::into_owned);
+        let integrity_hash = pkg.checksum.as_deref().and_then(normalize_cargo_checksum);
+        deps.push(ParsedDependency {
+            ecosystem: PackageEcosystem::Cargo,
+            name: name_cow.into_owned(),
+            version,
+            source_file: file.to_string(),
+            line,
+            is_dev: false,
+            integrity_hash,
+        });
     }
 
     Ok(deps)
+}
+
+/// Tokenizes one `go.mod` line, stripping `//` comments outside quoted strings, unquoting
+/// `"..."` and `` `...` `` strings, and splitting standalone `(` and `)` tokens.
+fn tokenize_go_mod_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                // `//` comment outside quotes terminates the line.
+                break;
+            }
+            '"' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut quoted = String::new();
+                let mut closed = false;
+                while let Some(qc) = chars.next() {
+                    if qc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            quoted.push(esc);
+                        }
+                    } else if qc == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        quoted.push(qc);
+                    }
+                }
+                if closed && !quoted.is_empty() {
+                    tokens.push(quoted);
+                }
+            }
+            '`' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut quoted = String::new();
+                let mut closed = false;
+                for qc in chars.by_ref() {
+                    if qc == '`' {
+                        closed = true;
+                        break;
+                    }
+                    quoted.push(qc);
+                }
+                if closed && !quoted.is_empty() {
+                    tokens.push(quoted);
+                }
+            }
+            '(' | ')' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                tokens.push(ch.to_string());
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    tokens
+}
+
+#[inline]
+fn is_valid_go_module_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with("./")
+        && !path.starts_with("../")
+        && !path.starts_with('/')
+        && !path.starts_with('-')
+        && path != "("
+        && path != ")"
+        && path != "=>"
+        && path.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+#[inline]
+fn is_valid_go_version(ver: &str) -> bool {
+    !ver.is_empty() && ver != "(" && ver != ")" && ver != "=>"
+}
+
+fn push_go_replace_dep(
+    tokens: &[String],
+    file: &str,
+    line: usize,
+    out: &mut Vec<ParsedDependency>,
+) {
+    let Some(arrow) = tokens.iter().position(|t| t == "=>") else {
+        return;
+    };
+    let rhs = &tokens[arrow + 1..];
+    if rhs.len() >= 2 && is_valid_go_module_path(&rhs[0]) && is_valid_go_version(&rhs[1]) {
+        out.push(ParsedDependency {
+            ecosystem: PackageEcosystem::Go,
+            name: rhs[0].clone(),
+            version: rhs[1].clone(),
+            source_file: file.to_string(),
+            line,
+            is_dev: false,
+            integrity_hash: None,
+        });
+    }
+}
+
+/// Parses a Go `go.mod` manifest into [`ParsedDependency`] records, supporting single-line
+/// `require mod ver`, block `require ( ... )`, `// indirect` annotations (preserving
+/// `is_dev: false`), remote `replace` directives (single-line and block), `//` comments, and
+/// double-quoted / backtick-quoted module paths.
+#[must_use]
+pub fn inspect_go_mod(file: &str, content: &str) -> Vec<ParsedDependency> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        None,
+        Require,
+        Replace,
+        Other,
+    }
+
+    let mut deps = Vec::new();
+    let mut block = BlockKind::None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let tokens = tokenize_go_mod_line(line);
+        if tokens.is_empty() {
+            continue;
+        }
+
+        match block {
+            BlockKind::None => {
+                let first = tokens[0].as_str();
+                match first {
+                    "require" => {
+                        if tokens.get(1).map(String::as_str) == Some("(") {
+                            let inner = &tokens[2..];
+                            let close_pos = inner.iter().position(|t| t == ")");
+                            let body = close_pos.map_or(inner, |pos| &inner[..pos]);
+                            if body.len() >= 2
+                                && is_valid_go_module_path(&body[0])
+                                && is_valid_go_version(&body[1])
+                            {
+                                deps.push(ParsedDependency {
+                                    ecosystem: PackageEcosystem::Go,
+                                    name: body[0].clone(),
+                                    version: body[1].clone(),
+                                    source_file: file.to_string(),
+                                    line: line_no,
+                                    is_dev: false,
+                                    integrity_hash: None,
+                                });
+                            }
+                            if close_pos.is_none() {
+                                block = BlockKind::Require;
+                            }
+                        } else if tokens.len() >= 3
+                            && is_valid_go_module_path(&tokens[1])
+                            && is_valid_go_version(&tokens[2])
+                        {
+                            deps.push(ParsedDependency {
+                                ecosystem: PackageEcosystem::Go,
+                                name: tokens[1].clone(),
+                                version: tokens[2].clone(),
+                                source_file: file.to_string(),
+                                line: line_no,
+                                is_dev: false,
+                                integrity_hash: None,
+                            });
+                        }
+                    }
+                    "replace" => {
+                        if tokens.get(1).map(String::as_str) == Some("(") {
+                            let inner = &tokens[2..];
+                            let close_pos = inner.iter().position(|t| t == ")");
+                            let body = close_pos.map_or(inner, |pos| &inner[..pos]);
+                            push_go_replace_dep(body, file, line_no, &mut deps);
+                            if close_pos.is_none() {
+                                block = BlockKind::Replace;
+                            }
+                        } else {
+                            push_go_replace_dep(&tokens[1..], file, line_no, &mut deps);
+                        }
+                    }
+                    _ => {
+                        if tokens.iter().any(|t| t == "(") && !tokens.iter().any(|t| t == ")") {
+                            block = BlockKind::Other;
+                        }
+                    }
+                }
+            }
+            BlockKind::Require => {
+                let close_pos = tokens.iter().position(|t| t == ")");
+                let body = close_pos.map_or(tokens.as_slice(), |pos| &tokens[..pos]);
+                if body.len() >= 2
+                    && is_valid_go_module_path(&body[0])
+                    && is_valid_go_version(&body[1])
+                {
+                    deps.push(ParsedDependency {
+                        ecosystem: PackageEcosystem::Go,
+                        name: body[0].clone(),
+                        version: body[1].clone(),
+                        source_file: file.to_string(),
+                        line: line_no,
+                        is_dev: false,
+                        integrity_hash: None,
+                    });
+                }
+                if close_pos.is_some() {
+                    block = BlockKind::None;
+                }
+            }
+            BlockKind::Replace => {
+                let close_pos = tokens.iter().position(|t| t == ")");
+                let body = close_pos.map_or(tokens.as_slice(), |pos| &tokens[..pos]);
+                push_go_replace_dep(body, file, line_no, &mut deps);
+                if close_pos.is_some() {
+                    block = BlockKind::None;
+                }
+            }
+            BlockKind::Other => {
+                if tokens.iter().any(|t| t == ")") {
+                    block = BlockKind::None;
+                }
+            }
+        }
+    }
+
+    deps
 }
 
 /// Inspects a Rust `build.rs` build script for dangerous shell execution, outbound network calls,
@@ -2299,6 +3576,7 @@ pub(crate) fn is_package_manifest_file(rel_str: &str) -> bool {
             | "Cargo.toml"
             | "Cargo.lock"
             | "build.rs"
+            | "go.mod"
     ) || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
 }
 
@@ -2339,6 +3617,7 @@ fn inspect_indexed_package_file(
         "Cargo.toml" => Ok((inspect_cargo_toml(rel_str, &content)?, Vec::new())),
         "Cargo.lock" => Ok((inspect_cargo_lock(rel_str, &content)?, Vec::new())),
         "build.rs" => Ok((Vec::new(), inspect_build_rs(rel_str, &content))),
+        "go.mod" => Ok((inspect_go_mod(rel_str, &content), Vec::new())),
         other if other.starts_with("requirements") && other.ends_with(".txt") => {
             Ok((inspect_requirements_txt(rel_str, &content), Vec::new()))
         }
@@ -2392,8 +3671,10 @@ pub fn audit_repo_packages_with_index(
     }
 
     // Deduplicate name-level checks per (ecosystem, normalized_name, source_file).
+    const PARALLEL_NAME_CHECK_THRESHOLD: usize = 256;
     let mut checked_names: BTreeSet<(PackageEcosystem, String, String)> = BTreeSet::new();
     let mut checked_meta: BTreeSet<(PackageEcosystem, String, String)> = BTreeSet::new();
+    let mut name_check_targets: Vec<&ParsedDependency> = Vec::new();
 
     for dep in &dependencies {
         let norm = normalize_pkg_name(dep.ecosystem, &dep.name);
@@ -2403,10 +3684,7 @@ pub fn audit_repo_packages_with_index(
             && !options.allowlisted_packages.contains(&norm)
             && checked_names.insert((dep.ecosystem, norm.clone(), dep.source_file.clone()))
         {
-            for mut f in check_package_name(dep.ecosystem, &dep.name, &dep.source_file, dep.line) {
-                f.version = dep.version.clone();
-                findings.push(f);
-            }
+            name_check_targets.push(dep);
         }
 
         let matched_meta = meta_by_exact
@@ -2421,6 +3699,28 @@ pub fn audit_repo_packages_with_index(
                     &options.policy,
                     options.now,
                 ));
+            }
+        }
+    }
+
+    if name_check_targets.len() >= PARALLEL_NAME_CHECK_THRESHOLD {
+        let name_findings: Vec<PkgGateFinding> = name_check_targets
+            .par_iter()
+            .flat_map_iter(|dep| {
+                check_package_name(dep.ecosystem, &dep.name, &dep.source_file, dep.line)
+                    .into_iter()
+                    .map(|mut f| {
+                        f.version = dep.version.clone();
+                        f
+                    })
+            })
+            .collect();
+        findings.extend(name_findings);
+    } else {
+        for dep in name_check_targets {
+            for mut f in check_package_name(dep.ecosystem, &dep.name, &dep.source_file, dep.line) {
+                f.version = dep.version.clone();
+                findings.push(f);
             }
         }
     }

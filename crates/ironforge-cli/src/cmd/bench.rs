@@ -1,39 +1,43 @@
 //! `ironforge bench` — Built-in deterministic multi-core performance benchmark suite.
 //!
-//! Benchmarks all six critical IRONFORGE hot paths with deterministic synthetic corpora:
-//! 1. `repo_500_polyglot` — 500-file polyglot repo extraction, full Gate 2 scan, and Gate 1 doctor
-//! 2. `datalog_10k_facts` — 10,000-fact interned `u32` CSR stratified Datalog fixed-point solve
-//! 3. `clones_1k_functions` — 1,000-function 1×-BLAKE3 MinHash + adaptive LSH clone family detection
-//! 4. `tr39_throughput` — 4 MiB clean ASCII + 1 MiB hostile mixed-Unicode TR39 scanner throughput
-//! 5. `pkggate_1k_lockfile` — 1,000-package npm `package-lock.json` parse + typosquat/slopsquat audit
-//! 6. `mutants_200_subprocess` — 200-variant parallel subprocess Mutant-PoC differential oracle
+//! Benchmarks all nine critical IRONFORGE hot paths with deterministic synthetic corpora:
+//! 1. `repo_500_polyglot` — 500-file polyglot repo cold extraction, full Gate 2 scan, and Gate 1 doctor
+//! 2. `repo_500_warm_cache` — 500-file BLAKE3-cached warm rescan (0-edit snapshot & 1-file edit)
+//! 3. `datalog_10000_facts` — 10,000-fact Flat-CSR bit-parallel stratified Datalog fixed-point solve
+//! 4. `clones_1000_functions` — 1,000-function borrowed-token MinHash + adaptive LSH clone detection
+//! 5. `tr39_4mib_throughput` — 4 MiB clean ASCII SIMD-BLAKE3 + fused SWAR TR39 scanner throughput
+//! 6. `tr39_1mib_hostile` — 1 MiB hostile mixed-Unicode (141,155 findings) L1-table TR39 throughput
+//! 7. `pkggate_1000_lockfile` — 1,000-package zero-copy npm `package-lock.json` parse + name audit
+//! 8. `mutants_200_subprocess` — 200-variant parallel subprocess & persistent-worker Mutant-PoC oracle
+//! 9. `sbom_1000_cyclonedx` — 1,000-package deterministic CycloneDX 1.6 SBOM + validation + JCS ref
 //!
 //! Emits `ironforge.bench.report/v1` JSON (`--json`) with `v0.1.0` speedup comparisons and
 //! supports CI regression gating via `--baseline <file.json> --fail-on-regression <pct>`.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Args, ValueEnum};
 use ironforge_cleanroom::{
     check_package_name, inspect_package_lock_json, run_doctor, scan_text, DoctorOptions,
-    PackageEcosystem,
+    PackageEcosystem, ParsedDependency,
 };
 use ironforge_ledger::{
-    detect_clone_families, extract_repository, scan_repository, CloneConfig, DatalogEngine,
-    ExtractOptions, FunctionCloneInput, LedgerScanOptions,
+    detect_clone_families, extract_repository, scan_repository, scan_repository_cached,
+    CloneConfig, DatalogEngine, ExtractOptions, FunctionCloneInput, LedgerScanOptions,
 };
 use ironforge_prooflock::{
-    FnPatchTarget, MutantOracle, MutantOracleConfig, PropertyClass, SubprocessPatchTarget,
-    TargetOutcome,
+    FnPatchTarget, MutantOracle, MutantOracleConfig, PersistentSubprocessPatchTarget,
+    PropertyClass, SubprocessPatchTarget, TargetOutcome,
 };
 use ironforge_protocol::{SbmBarrier, SbmEntry, SbmSink, SinkTier};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
+use crate::cmd::sbom::build_cyclonedx_from_dependencies;
 use crate::keys;
 use crate::theme;
 
@@ -43,20 +47,26 @@ pub const BENCH_REPORT_SCHEMA_V1: &str = "ironforge.bench.report/v1";
 /// Selectable benchmark suite filter for `ironforge bench --suite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BenchSuite {
-    /// Run all 6 benchmark suites.
+    /// Run all 9 benchmark suites.
     All,
-    /// 500-file polyglot repo extraction, full Gate 2 scan, and Gate 1 doctor.
+    /// 500-file polyglot repo cold extraction, full Gate 2 scan, and Gate 1 doctor.
     Repo,
+    /// 500-file warm BLAKE3-cached rescan (0-edit snapshot & 1-file edit).
+    WarmCache,
     /// 10,000-fact Datalog fixed-point solve.
     Datalog,
     /// 1,000-function clone family detection.
     Clones,
-    /// TR39 Unicode scanner throughput (clean ASCII + hostile Unicode).
+    /// TR39 Unicode scanner clean ASCII throughput (4 MiB).
     Tr39,
+    /// TR39 Unicode scanner hostile mixed-Unicode throughput (1 MiB, 141,155 findings).
+    Tr39Hostile,
     /// 1,000-package `PkgGate` lockfile parse + name checks.
     Pkggate,
-    /// 200-variant parallel Mutant-PoC oracle (subprocess + in-process).
+    /// 200-variant parallel Mutant-PoC oracle (subprocess + persistent worker + in-process).
     Mutants,
+    /// 1,000-package deterministic CycloneDX 1.6 SBOM generation + validation + JCS digest.
+    Sbom,
 }
 
 /// CLI arguments for `ironforge bench`.
@@ -245,6 +255,9 @@ fn execute_suites(args: &BenchArgs) -> Result<Vec<BenchSuiteResult>> {
     if run_all || args.suite == BenchSuite::Repo {
         results.push(bench_repo_polyglot(args.files, args.iterations)?);
     }
+    if run_all || args.suite == BenchSuite::WarmCache {
+        results.push(bench_repo_warm_cache(args.files, args.iterations)?);
+    }
     if run_all || args.suite == BenchSuite::Datalog {
         results.push(bench_datalog(args.facts, args.iterations)?);
     }
@@ -253,6 +266,9 @@ fn execute_suites(args: &BenchArgs) -> Result<Vec<BenchSuiteResult>> {
     }
     if run_all || args.suite == BenchSuite::Tr39 {
         results.push(bench_tr39(args.tr39_mib, args.iterations));
+    }
+    if run_all || args.suite == BenchSuite::Tr39Hostile {
+        results.push(bench_tr39_hostile(args.iterations));
     }
     if run_all || args.suite == BenchSuite::Pkggate {
         results.push(bench_pkggate(args.lockfile_pkgs, args.iterations)?);
@@ -263,6 +279,9 @@ fn execute_suites(args: &BenchArgs) -> Result<Vec<BenchSuiteResult>> {
             args.iterations,
             args.include_subprocess,
         )?);
+    }
+    if run_all || args.suite == BenchSuite::Sbom {
+        results.push(bench_sbom_cyclonedx(args.lockfile_pkgs, args.iterations)?);
     }
 
     Ok(results)
@@ -288,9 +307,7 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn bench_repo_polyglot(num_files: usize, iterations: usize) -> Result<BenchSuiteResult> {
-    let tmp = tempfile::tempdir().context("failed to create temp bench repo")?;
-    let root = tmp.path();
+fn populate_bench_polyglot_repo(root: &Path, num_files: usize) -> Result<()> {
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir)?;
     fs::create_dir_all(root.join(".github/workflows"))?;
@@ -309,7 +326,6 @@ fn bench_repo_polyglot(num_files: usize, iterations: usize) -> Result<BenchSuite
         "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo test\n",
     )?;
 
-    let commit_sha = "0123456789abcdef0123456789abcdef01234567";
     for i in 0..num_files {
         let sub = src_dir.join(format!("mod_{:02}", i % 10));
         if i < 10 {
@@ -346,6 +362,14 @@ fn bench_repo_polyglot(num_files: usize, iterations: usize) -> Result<BenchSuite
             }
         }
     }
+    Ok(())
+}
+
+fn bench_repo_polyglot(num_files: usize, iterations: usize) -> Result<BenchSuiteResult> {
+    let tmp = tempfile::tempdir().context("failed to create temp bench repo")?;
+    let root = tmp.path();
+    populate_bench_polyglot_repo(root, num_files)?;
+    let commit_sha = "0123456789abcdef0123456789abcdef01234567";
 
     let extract_opts = ExtractOptions::default();
     let scan_opts = LedgerScanOptions::default();
@@ -416,6 +440,106 @@ fn bench_repo_polyglot(num_files: usize, iterations: usize) -> Result<BenchSuite
             "barriers": warm_scan.manifest.barriers.len(),
             "sinks": warm_scan.manifest.sinks.len(),
             "manifest_digest": manifest_digest,
+        }),
+    })
+}
+
+fn bench_repo_warm_cache(num_files: usize, iterations: usize) -> Result<BenchSuiteResult> {
+    let tmp = tempfile::tempdir().context("failed to create temp warm-cache bench repo")?;
+    let root = tmp.path();
+    populate_bench_polyglot_repo(root, num_files)?;
+    let commit_sha = "0123456789abcdef0123456789abcdef01234567";
+    let cache_dir = root.join(".ironforge/cache");
+
+    let cold_opts = LedgerScanOptions::default();
+    let cold_rep = scan_repository(root, commit_sha, &cold_opts)?;
+    let cold_digest = cold_rep.manifest_digest.clone();
+
+    let mut cached_opts = LedgerScanOptions::default();
+    cached_opts.extract.cache_dir = Some(cache_dir);
+
+    // Cold populate pass
+    let t_cold = Instant::now();
+    let (populated, pop_stats) = scan_repository_cached(root, commit_sha, &cached_opts)?;
+    let cold_populate_ms = round2(t_cold.elapsed().as_secs_f64() * 1000.0);
+    if populated.manifest_digest != cold_digest {
+        bail!(
+            "cached scan digest mismatch vs cold scan: {} vs {}",
+            populated.manifest_digest,
+            cold_digest
+        );
+    }
+
+    // Warmup 0-edit hit
+    let (warm0, warm0_stats) = scan_repository_cached(root, commit_sha, &cached_opts)?;
+    if !warm0_stats.full_snapshot_hit || warm0.manifest_digest != cold_digest {
+        bail!("warm 0-edit rescan did not achieve a bit-identical full snapshot hit");
+    }
+
+    let mut warm_0_ms = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = Instant::now();
+        let (rep, st) = scan_repository_cached(root, commit_sha, &cached_opts)?;
+        warm_0_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if !st.full_snapshot_hit || rep.manifest_digest != cold_digest {
+            bail!("warm 0-edit cache parity failed during bench iteration");
+        }
+    }
+
+    // Measure 1-file incremental edit rescan (editing service_0000.py each iteration).
+    let edit_target = root.join("src/mod_00/service_0000.py");
+    let mut warm_1_ms = Vec::with_capacity(iterations);
+    let mut last_edit_hits = 0usize;
+    if edit_target.is_file() {
+        for iter_idx in 0..iterations {
+            let edited = format!(
+                "# incremental edit iteration {iter_idx}\ndef require_auth_0(user, tenant):\n    return user.authenticated and user.role == 'admin' and user.tenant_id == tenant\n\n@app.post('/v2/orders/0')\ndef handle_order_0(req, user):\n    if not require_auth_0(user, req.tenant):\n        return 403\n    total = req.amount + {iter_idx}\n    db.execute('UPDATE ledger SET amt = %s WHERE id = %s', (total, req.id))\n    return {{'ok': True, 'total': total}}\n"
+            );
+            fs::write(&edit_target, edited)?;
+            let t1 = Instant::now();
+            let (_rep, st) = scan_repository_cached(root, commit_sha, &cached_opts)?;
+            warm_1_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            last_edit_hits = st.cache_hits;
+        }
+    }
+
+    let (p50, p95, min) = summarize_ms(warm_0_ms);
+    let (edit1_p50, _, _) = if warm_1_ms.is_empty() {
+        (0.0, 0.0, 0.0)
+    } else {
+        summarize_ms(warm_1_ms)
+    };
+
+    let v01_ref = 312.53;
+    let throughput = if p50 > 0.0 {
+        round2(num_files as f64 / (p50 / 1000.0))
+    } else {
+        0.0
+    };
+    let speedup = if p50 > 0.0 {
+        round2(v01_ref / p50)
+    } else {
+        0.0
+    };
+
+    Ok(BenchSuiteResult {
+        id: format!("repo_{num_files}_warm_cache"),
+        unit: "ms".to_string(),
+        p50,
+        p95,
+        min,
+        throughput,
+        throughput_unit: "files/sec".to_string(),
+        v01_reference_p50: v01_ref,
+        speedup_vs_v01: speedup,
+        details: json!({
+            "files": num_files,
+            "cold_populate_ms": cold_populate_ms,
+            "cold_cache_misses": pop_stats.cache_misses,
+            "warm_0_full_snapshot_hit": warm0_stats.full_snapshot_hit,
+            "warm_1_edit_p50_ms": edit1_p50,
+            "warm_1_edit_cache_hits": last_edit_hits,
+            "manifest_digest": cold_digest,
         }),
     })
 }
@@ -746,6 +870,145 @@ fn bench_tr39(clean_mib: usize, iterations: usize) -> BenchSuiteResult {
     }
 }
 
+fn bench_tr39_hostile(iterations: usize) -> BenchSuiteResult {
+    let target_hostile_bytes = 1024 * 1024; // 1 MiB hostile mixed Unicode
+    let hostile_line =
+        "Policy \u{202E}override\u{202C} \u{E0069}\u{E0067}\u{E006E} \u{200B}ignore \u{0430}dmin\n";
+    let mut hostile_buf = String::with_capacity(target_hostile_bytes + hostile_line.len());
+    while hostile_buf.len() < target_hostile_bytes {
+        hostile_buf.push_str(hostile_line);
+    }
+
+    let hostile_mb = hostile_buf.len() as f64 / (1024.0 * 1024.0);
+    let warm = scan_text("bench_hostile.md", &hostile_buf);
+
+    let mut samples_mbps = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = Instant::now();
+        let r = scan_text("bench_hostile.md", &hostile_buf);
+        let secs = t0.elapsed().as_secs_f64().max(1e-9);
+        samples_mbps.push(hostile_mb / secs);
+        debug_assert_eq!(r.findings.len(), warm.findings.len());
+        debug_assert_eq!(r.sanitized_digest, warm.sanitized_digest);
+    }
+
+    samples_mbps.sort_by(f64::total_cmp);
+    let p50 = round2(percentile(&samples_mbps, 0.50));
+    let p95 = round2(percentile(&samples_mbps, 0.05));
+    let peak = round2(samples_mbps.last().copied().unwrap_or(0.0));
+    let v01_ref = 2.99;
+    let speedup = round2(p50 / v01_ref);
+
+    BenchSuiteResult {
+        id: "tr39_1mib_hostile".to_string(),
+        unit: "MB/s".to_string(),
+        p50,
+        p95,
+        min: peak,
+        throughput: p50,
+        throughput_unit: "MB/s".to_string(),
+        v01_reference_p50: v01_ref,
+        speedup_vs_v01: speedup,
+        details: json!({
+            "hostile_bytes": hostile_buf.len(),
+            "findings": warm.findings.len(),
+            "sanitized_digest": warm.sanitized_digest,
+        }),
+    }
+}
+
+fn bench_sbom_cyclonedx(num_pkgs: usize, iterations: usize) -> Result<BenchSuiteResult> {
+    let mut deps = Vec::with_capacity(num_pkgs);
+    for i in 0..num_pkgs {
+        let (eco, src, hash) = match i % 4 {
+            0 => (
+                PackageEcosystem::Cargo,
+                "Cargo.lock",
+                Some(format!("sha256:{:064x}", i + 1)),
+            ),
+            1 => (
+                PackageEcosystem::Npm,
+                "package-lock.json",
+                Some(format!("sha512:{:064x}{:064x}", i + 1, i + 10_000)),
+            ),
+            2 => (PackageEcosystem::PyPi, "requirements.txt", None),
+            _ => (PackageEcosystem::Go, "go.mod", None),
+        };
+        let name = match eco {
+            PackageEcosystem::Go => format!("github.com/acme/mod-{i:04}"),
+            PackageEcosystem::Npm if i % 8 == 1 => format!("@acme/pkg-{i:04}"),
+            _ => format!("dep-{i:04}"),
+        };
+        deps.push(ParsedDependency {
+            ecosystem: eco,
+            name,
+            version: format!("1.{}.{}", i % 20, i % 10),
+            source_file: src.to_string(),
+            line: i + 1,
+            is_dev: i % 10 == 9,
+            integrity_hash: hash,
+        });
+    }
+
+    let lock_digest = ironforge_protocol::blake3_digest(b"bench-pkggate-lock");
+    let warm = build_cyclonedx_from_dependencies(
+        "bench-enterprise-app",
+        "0.3.0",
+        "2026-12-26T00:00:00Z",
+        true,
+        true,
+        &deps,
+        &lock_digest,
+    )?;
+
+    let mut samples_ms = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = Instant::now();
+        let built = build_cyclonedx_from_dependencies(
+            "bench-enterprise-app",
+            "0.3.0",
+            "2026-12-26T00:00:00Z",
+            true,
+            true,
+            &deps,
+            &lock_digest,
+        )?;
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if built.sbom_ref != warm.sbom_ref {
+            bail!(
+                "non-deterministic CycloneDX 1.6 sbom_ref detected across iterations: {} vs {}",
+                warm.sbom_ref,
+                built.sbom_ref
+            );
+        }
+    }
+
+    let (p50, p95, min) = summarize_ms(samples_ms);
+    let throughput = if p50 > 0.0 {
+        round2(num_pkgs as f64 / (p50 / 1000.0))
+    } else {
+        0.0
+    };
+
+    Ok(BenchSuiteResult {
+        id: format!("sbom_{num_pkgs}_cyclonedx"),
+        unit: "ms".to_string(),
+        p50,
+        p95,
+        min,
+        throughput,
+        throughput_unit: "components/sec".to_string(),
+        v01_reference_p50: p50,
+        speedup_vs_v01: 1.0,
+        details: json!({
+            "components": warm.sbom.components.len(),
+            "hashed_components": warm.hashed_components,
+            "serial_number": warm.sbom.serial_number,
+            "sbom_ref": warm.sbom_ref,
+        }),
+    })
+}
+
 fn bench_pkggate(num_pkgs: usize, iterations: usize) -> Result<BenchSuiteResult> {
     let mut lock_json = String::with_capacity(num_pkgs * 96);
     lock_json.push_str("{\"name\":\"bench\",\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"bench\",\"version\":\"1.0.0\"}");
@@ -912,6 +1175,52 @@ fn bench_mutants(
         }
 
         let (p50, p95, min) = summarize_ms(sub_ms);
+
+        // Also benchmark opt-in PersistentSubprocessPatchTarget (NDJSON long-lived worker pool)
+        // verifying 100% bit-identical oracle_receipt_digest vs SubprocessPatchTarget!
+        let persistent_target = PersistentSubprocessPatchTarget::new(
+            "/bin/sh",
+            vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do rest=${line#*:}; id=${rest%%,*}; printf '{"id":%s,"outcome":"rejected","detail":"exit=1: no output"}\n' "$id"; done"#.to_string(),
+            ],
+        )
+        .with_timeout(Duration::from_secs(2));
+        let warm_persist = oracle.verify_patch_parallel(
+            "bench::subprocess",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &persistent_target,
+        )?;
+        let mut persist_ms = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let t0 = Instant::now();
+            let rep = oracle.verify_patch_parallel(
+                "bench::subprocess",
+                PropertyClass::PathConfinement,
+                "../../etc/passwd",
+                &[],
+                &baseline,
+                &persistent_target,
+            )?;
+            persist_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            if rep.oracle_receipt_digest != warm_sub.oracle_receipt_digest {
+                bail!(
+                    "PersistentSubprocessPatchTarget receipt digest diverged from SubprocessPatchTarget: {} vs {}",
+                    rep.oracle_receipt_digest,
+                    warm_sub.oracle_receipt_digest
+                );
+            }
+        }
+        let (persist_p50, _, _) = summarize_ms(persist_ms);
+        let persist_throughput = if persist_p50 > 0.0 {
+            round2(mutation_count as f64 / (persist_p50 / 1000.0))
+        } else {
+            0.0
+        };
+
         let v01_ref = 1_111.46;
         let throughput = if p50 > 0.0 {
             round2(mutation_count as f64 / (p50 / 1000.0))
@@ -938,6 +1247,9 @@ fn bench_mutants(
                 "mutations": mutation_count,
                 "ms_per_mutant": round2(p50 / mutation_count as f64),
                 "inproc_p50_ms": inproc_p50,
+                "persistent_worker_p50_ms": persist_p50,
+                "persistent_worker_mutants_per_sec": persist_throughput,
+                "persistent_worker_receipt_matches": warm_persist.oracle_receipt_digest == warm_sub.oracle_receipt_digest,
                 "oracle_receipt_digest": warm_sub.oracle_receipt_digest,
             }),
         });
@@ -1023,9 +1335,13 @@ fn evaluate_regressions(
 }
 
 fn render_human(report: &BenchReportV1) {
+    let title = format!(
+        "IRONFORGE v{} · DETERMINISTIC MULTI-CORE BENCHMARK SUITE",
+        report.ironforge_version
+    );
     theme::print_banner(
-        "IRONFORGE v0.2.0 · DETERMINISTIC MULTI-CORE BENCHMARK SUITE",
-        "Zero-LLM TCB Hot-Path Telemetry · Interned CSR Datalog · LSH Clones · SIMD TR39 · Parallel Oracle",
+        &title,
+        "Zero-LLM TCB · Flat-CSR Bit-Parallel Datalog · SIMD BLAKE3 TR39 · Warm Cache · SBOM",
     );
     theme::print_kv(
         "Environment",
@@ -1056,11 +1372,13 @@ fn render_human(report: &BenchReportV1) {
         })
         .collect();
 
+    let p50_hdr = format!("v{} p50", report.ironforge_version);
+    let p95_hdr = format!("v{} p95", report.ironforge_version);
     theme::print_table(
         &[
             "SUITE",
-            "v0.2.0 p50",
-            "v0.2.0 p95",
+            &p50_hdr,
+            &p95_hdr,
             "v0.1.0 REF",
             "SPEEDUP",
             "THROUGHPUT",

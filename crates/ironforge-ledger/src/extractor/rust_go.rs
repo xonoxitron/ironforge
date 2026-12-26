@@ -1,15 +1,17 @@
 //! Rust (Axum / Actix-web / MCP) and Go (`net/http` / Gin / Echo / Chi) extractors.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use ironforge_protocol::{SbmBarrier, SbmEntry};
 use regex::Regex;
 
+use super::imports::{extract_go_imports, extract_rust_imports};
 use super::sanitizer::{
-    extract_brace_block, has_inline_brace_in_call, has_opening_brace_before_semicolon,
-    sanitize_all_lines, skip_rust_cfg_test_item, SanitizedLine,
+    extract_brace_block_slice, has_inline_brace_in_call, has_opening_brace_before_semicolon,
+    sanitize_all_lines, skip_rust_cfg_test_item, split_lines_with_spans, LineView, SanitizedLine,
 };
-use super::ts_js::parse_express_route_args;
+use super::ts_js::parse_express_route_args_with_imports;
 use super::{
     compute_barrier_ast_digest, compute_barrier_policy_digest, is_barrier_function_name,
     make_entry_id, static_regex, ExtractedBarrierDetail, FileExtractor, PendingRoute,
@@ -70,13 +72,14 @@ fn has_go_gin_route_call(trimmed_no_str: &str) -> bool {
 }
 
 pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
-    let lines: Vec<&str> = content.lines().collect();
-    let sanitized = sanitize_all_lines(&lines, SourceLanguage::Rust);
+    let view = split_lines_with_spans(content);
+    let sanitized = sanitize_all_lines(&view.lines, SourceLanguage::Rust);
+    extract_rust_imports(&sanitized, &mut state.imports);
 
     // Pass 1: Capture all Axum `.route(...)` registrations anywhere in non-test code
     // (including inside `fn router()` / `fn main()`).
     let mut r_idx = 0;
-    while r_idx < lines.len() {
+    while r_idx < view.lines.len() {
         let trimmed_code = sanitized[r_idx].no_comments.trim();
         let trimmed_no_str = sanitized[r_idx].no_strings.trim();
 
@@ -85,7 +88,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
             continue;
         }
         if trimmed_code.starts_with("#[cfg(test)]") {
-            r_idx = skip_rust_cfg_test_item(&lines, &sanitized, r_idx);
+            r_idx = skip_rust_cfg_test_item(&view.lines, &sanitized, r_idx);
             continue;
         }
         if trimmed_no_str.contains(".route(") {
@@ -105,7 +108,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
                             if let Some(m) = lcaps.get(1) {
                                 barriers.push(m.as_str().to_string());
                             }
-                        } else if let Some(next_line) = lines.get(r_idx + 1) {
+                        } else if let Some(next_line) = view.lines.get(r_idx + 1) {
                             let next_trim = next_line.trim();
                             if next_trim.starts_with(".layer(")
                                 || next_trim.starts_with(".route_layer(")
@@ -125,9 +128,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
                             route,
                             file: rel.to_string(),
                         },
-                        handler_name: Some(
-                            handler.rsplit("::").next().unwrap_or(handler).to_string(),
-                        ),
+                        handler_name: Some(handler.to_string()),
                         handler_node_id: None,
                         barrier_names: barriers,
                         file: rel.to_string(),
@@ -140,7 +141,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
 
     // Pass 2: Extract Rust function definitions, Actix/MCP route attributes, and barriers.
     let mut i = 0;
-    while i < lines.len() {
+    while i < view.lines.len() {
         let trimmed_code = sanitized[i].no_comments.trim();
         let trimmed_no_str = sanitized[i].no_strings.trim();
 
@@ -150,7 +151,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
         }
 
         if trimmed_code.starts_with("#[cfg(test)]") {
-            i = skip_rust_cfg_test_item(&lines, &sanitized, i);
+            i = skip_rust_cfg_test_item(&view.lines, &sanitized, i);
             continue;
         }
 
@@ -159,7 +160,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
         let attr_start = i;
         let mut j = i;
         if trimmed_code.starts_with("#[") {
-            while j < lines.len() {
+            while j < view.lines.len() {
                 let tc = sanitized[j].no_comments.trim();
                 let ns = sanitized[j].no_strings.trim();
                 if tc.starts_with("#[") {
@@ -173,11 +174,12 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
             }
         }
 
-        if j < lines.len() {
+        if j < view.lines.len() {
             let fn_trimmed = sanitized[j].no_comments.trim();
-            if let Some((fn_name, fn_line, body, next_idx)) =
-                extract_rust_fn(&lines, &sanitized, j, fn_trimmed)
+            if let Some((fn_name, fn_line, body_cow, next_idx)) =
+                extract_rust_fn(content, &view, &sanitized, j, fn_trimmed)
             {
+                let body = body_cow.as_ref();
                 let fn_id = format!("fn::{rel}::{fn_name}");
                 let mut route_spec: Option<String> = None;
                 let mut barriers = Vec::new();
@@ -193,7 +195,7 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
 
                 // Check Rust extractor-based auth parameters across the FULL function signature
                 // (before the opening `{`), supporting multi-line parameter lists.
-                let sig_header = body.split('{').next().unwrap_or(&body);
+                let sig_header = body.split('{').next().unwrap_or(body);
                 for extractor_guard in [
                     "AdminUser",
                     "AuthUser",
@@ -213,13 +215,13 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
                         barrier: SbmBarrier {
                             id: barrier_id,
                             kind: "AUTHZ_GUARD".to_string(),
-                            ast_digest: compute_barrier_ast_digest(&body),
+                            ast_digest: compute_barrier_ast_digest(body),
                             policy_digest: compute_barrier_policy_digest(None),
                         },
                         name: fn_name.clone(),
                         file: rel.to_string(),
                         line: fn_line,
-                        raw_body: body.clone(),
+                        raw_body: body.to_string(),
                     });
                 }
 
@@ -229,8 +231,8 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
                     rel,
                     fn_line,
                     SourceLanguage::Rust,
-                    &body,
-                    &lines[j..next_idx],
+                    body,
+                    &view.lines[j..next_idx],
                     &sanitized[j..next_idx],
                     is_barrier_def,
                     route_spec.is_some(),
@@ -264,8 +266,9 @@ pub(crate) fn scan_rust(state: &mut FileExtractor, rel: &str, content: &str) {
 }
 
 pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
-    let lines: Vec<&str> = content.lines().collect();
-    let sanitized = sanitize_all_lines(&lines, SourceLanguage::Go);
+    let view = split_lines_with_spans(content);
+    let sanitized = sanitize_all_lines(&view.lines, SourceLanguage::Go);
+    extract_go_imports(&sanitized, &mut state.imports);
 
     // Pass 1: Capture all `HandleFunc` and Gin/Echo route registrations anywhere in the file
     // (typically inside `func main()` / `func setup(r *gin.Engine)`).
@@ -290,7 +293,8 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                         handler == "func" && has_inline_brace_in_call(&sanitized, idx);
                     if is_inline_anon {
                         let line_no = (idx + 1) as u32;
-                        let (body, end_idx) = extract_brace_block(&lines, idx, false);
+                        let (body_cow, end_idx) =
+                            extract_brace_block_slice(content, &view, idx, false);
                         let end = end_idx.max(idx + 1);
                         let synth_name = format!("go_handler_L{line_no}");
                         let synth_id = format!("fn::{rel}::{synth_name}");
@@ -300,8 +304,8 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                             rel,
                             line_no,
                             SourceLanguage::Go,
-                            &body,
-                            &lines[idx..end],
+                            body_cow.as_ref(),
+                            &view.lines[idx..end],
                             &sanitized[idx..end],
                             false,
                             true,
@@ -327,9 +331,7 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                                 route,
                                 file: rel.to_string(),
                             },
-                            handler_name: Some(
-                                handler.rsplit('.').next().unwrap_or(handler).to_string(),
-                            ),
+                            handler_name: Some(handler.to_string()),
                             handler_node_id: None,
                             barrier_names: Vec::new(),
                             file: rel.to_string(),
@@ -350,10 +352,12 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                     let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                     let route = format!("{method} {path}");
                     let entry_id = make_entry_id(rel, &route);
-                    let (barriers, named_handler, has_inline) = parse_express_route_args(rest);
+                    let (barriers, named_handler, has_inline) =
+                        parse_express_route_args_with_imports(rest, &state.imports);
                     if has_inline && has_inline_brace_in_call(&sanitized, idx) {
                         let line_no = (idx + 1) as u32;
-                        let (body, end_idx) = extract_brace_block(&lines, idx, false);
+                        let (body_cow, end_idx) =
+                            extract_brace_block_slice(content, &view, idx, false);
                         let end = end_idx.max(idx + 1);
                         let synth_name = format!("gin_handler_L{line_no}");
                         let synth_id = format!("fn::{rel}::{synth_name}");
@@ -363,8 +367,8 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                             rel,
                             line_no,
                             SourceLanguage::Go,
-                            &body,
-                            &lines[idx..end],
+                            body_cow.as_ref(),
+                            &view.lines[idx..end],
                             &sanitized[idx..end],
                             false,
                             true,
@@ -404,14 +408,19 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
 
     // Pass 2: Extract Go function definitions & middleware barriers.
     let mut i = 0;
-    while i < lines.len() {
+    while i < view.lines.len() {
         if sanitized[i].no_strings.trim().is_empty() {
             i += 1;
             continue;
         }
-        if let Some((fn_name, fn_line, body, next_idx)) =
-            extract_go_func(&lines, &sanitized, i, sanitized[i].no_comments.trim())
-        {
+        if let Some((fn_name, fn_line, body_cow, next_idx)) = extract_go_func(
+            content,
+            &view,
+            &sanitized,
+            i,
+            sanitized[i].no_comments.trim(),
+        ) {
+            let body = body_cow.as_ref();
             let fn_id = format!("fn::{rel}::{fn_name}");
             let is_barrier_def = is_barrier_function_name(&fn_name);
             if is_barrier_def {
@@ -420,13 +429,13 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                     barrier: SbmBarrier {
                         id: barrier_id,
                         kind: "AUTHZ_MIDDLEWARE".to_string(),
-                        ast_digest: compute_barrier_ast_digest(&body),
+                        ast_digest: compute_barrier_ast_digest(body),
                         policy_digest: compute_barrier_policy_digest(None),
                     },
                     name: fn_name.clone(),
                     file: rel.to_string(),
                     line: fn_line,
-                    raw_body: body.clone(),
+                    raw_body: body.to_string(),
                 });
             }
             let func = state.analyze_function_body(
@@ -435,8 +444,8 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
                 rel,
                 fn_line,
                 SourceLanguage::Go,
-                &body,
-                &lines[i..next_idx],
+                body,
+                &view.lines[i..next_idx],
                 &sanitized[i..next_idx],
                 is_barrier_def,
                 false,
@@ -449,12 +458,13 @@ pub(crate) fn scan_go(state: &mut FileExtractor, rel: &str, content: &str) {
     }
 }
 
-fn extract_rust_fn(
-    lines: &[&str],
-    sanitized: &[SanitizedLine<'_>],
+fn extract_rust_fn<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    sanitized: &[SanitizedLine<'a>],
     start: usize,
     trimmed: &str,
-) -> Option<(String, u32, String, usize)> {
+) -> Option<(String, u32, Cow<'a, str>, usize)> {
     let pos = trimmed.find("fn ")?;
     let before = &trimmed[..pos];
     let valid_prefix = before.split_whitespace().all(|w| {
@@ -474,16 +484,17 @@ fn extract_rust_fn(
     if !has_opening_brace_before_semicolon(sanitized, start) {
         return None;
     }
-    let (body, end) = extract_brace_block(lines, start, true);
+    let (body, end) = extract_brace_block_slice(content, view, start, true);
     Some((name, (start + 1) as u32, body, end))
 }
 
-fn extract_go_func(
-    lines: &[&str],
-    sanitized: &[SanitizedLine<'_>],
+fn extract_go_func<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    sanitized: &[SanitizedLine<'a>],
     start: usize,
     trimmed: &str,
-) -> Option<(String, u32, String, usize)> {
+) -> Option<(String, u32, Cow<'a, str>, usize)> {
     let rest = trimmed.strip_prefix("func ")?;
     let after_recv = if rest.starts_with('(') {
         let (_, after) = rest.split_once(')')?;
@@ -501,7 +512,7 @@ fn extract_go_func(
     if !has_opening_brace_before_semicolon(sanitized, start) {
         return None;
     }
-    let (body, end) = extract_brace_block(lines, start, false);
+    let (body, end) = extract_brace_block_slice(content, view, start, false);
     Some((name, (start + 1) as u32, body, end))
 }
 

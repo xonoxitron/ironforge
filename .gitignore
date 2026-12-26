@@ -15,7 +15,8 @@
 *.pem
 *.key
 
-# Generated local IRONFORGE reports, keys & bundles
+# Generated local IRONFORGE reports, keys, caches & bundles
+**/.ironforge/cache/
 /ironforge-out/
 build-trust-bundle*.json
 *.dsse.json

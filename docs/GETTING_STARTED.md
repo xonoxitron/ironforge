@@ -96,20 +96,36 @@ Run unified Gate 1 + Gate 2 checks, verify a patch with Gate 3 (`verify-patch`),
 
 ---
 
-## 4. Enterprise `v0.2.0` Workflows: SARIF 2.1.0, `--git-window`, `ironforge.toml`, & `bench`
+## 4. Enterprise `v0.3.0` Workflows: Diff-Aware CI, Deterministic CycloneDX 1.6 SBOM, PR Markdown, SARIF 2.1.0 & Warm Cache
 
-### GitHub Code Scanning (OASIS SARIF 2.1.0) Drop-In
-`doctor`, `scan`, `verify`, and `verify-patch` emit schema-valid SARIF 2.1.0 JSON (`--format sarif` on stdout or `--sarif <PATH>` to disk) with GitHub Code Scanning `security-severity`, `%SRCROOT%` POSIX URIs, and stable BLAKE3 deduplication fingerprints:
+### Diff-Aware Incremental PR CI + Sticky Markdown Summary + SARIF 2.1.0
+Run `ironforge verify --diff-base <REF>` in PR CI so legacy debt in untouched files never blocks a clean PR, while any new cumulative Tier-0 flow, barrier weakening, clone AuthZ drift, or unsealed build-control file mutation blocks merge—emitting SARIF 2.1.0, a sticky GitHub-Flavored Markdown PR summary (`$GITHUB_STEP_SUMMARY`), and a deterministic CycloneDX 1.6 SBOM in a single pass:
 
 ```yaml
-- name: IRONFORGE Gates 1 + 2 Security Verification
-  run: ironforge verify . --sarif ironforge.sarif
+- name: IRONFORGE Diff-Aware Gates 1 + 2 Verification
+  run: |
+    ironforge verify . \
+      --diff-base origin/main \
+      --sarif ironforge.sarif \
+      --markdown-out "$GITHUB_STEP_SUMMARY" \
+      --sbom-out sbom.cyclonedx-1.6.json
 - name: Upload SARIF to GitHub Code Scanning
   if: always()
   uses: github/codeql-action/upload-sarif@v3
   with:
     sarif_file: ironforge.sarif
 ```
+
+### Deterministic CycloneDX 1.6 SBOM Generation & Verification (`ironforge sbom`)
+Generate reproducible CycloneDX 1.6 SBOMs across `Cargo.lock`/`Cargo.toml`, `package-lock.json`/`package.json`, `requirements*.txt`/`pyproject.toml`, and `go.mod` with cryptographic `SHA-256`/`SHA-512` lockfile hashes and strict schema/PURL/dependency verification:
+
+```bash
+./target/release/ironforge sbom . --deterministic --out sbom.cyclonedx-1.6.json
+./target/release/ironforge sbom --verify sbom.cyclonedx-1.6.json --json
+```
+
+### Incremental BLAKE3 Extraction Cache (`--cache-dir` / `--no-cache`)
+`ironforge scan` and `ironforge verify` automatically use a two-level BLAKE3 content-addressed binary cache (`.ironforge/cache`, symlink- and tamper-hardened, falling back cleanly on read-only workspaces) for sub-4 ms warm rescans. Pass `--cache-dir <PATH>` to share a CI cache directory or `--no-cache` to force a cold scan.
 
 ### Live Git-History Multi-Commit Window Scanning (`--git-window`)
 Catch 5-PR split backdoors and zero-new-edge auth weakening directly on any live Git repository without temporary checkouts (`git ls-tree` + single-pipe `cat-file --batch` in memory):

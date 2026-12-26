@@ -11,9 +11,11 @@
 mod encoding;
 mod transforms;
 
-use std::io::Write as _;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::io::{BufRead, BufReader, Write as _};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,21 @@ const INLINE_STDIN_THRESHOLD_BYTES: usize = 4096;
 /// never fork-bomb CI containers.
 const MAX_ORACLE_PARALLELISM: usize = 16;
 
+/// Maximum number of long-lived worker child processes pooled by [`PersistentSubprocessPatchTarget`].
+pub const MAX_PERSISTENT_WORKERS: usize = 8;
+
+/// Default per-request wall-clock deadline for [`PersistentSubprocessPatchTarget`].
+const DEFAULT_PERSISTENT_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Brief bounded grace window after killing a timed-out subprocess to reclaim healthy pipe
+/// drainers into the thread-local pool while immediately detaching any drainer stuck on a
+/// leaked grandchild file descriptor.
+const DRAINER_POST_KILL_GRACE: Duration = Duration::from_millis(10);
+
+/// Minimum drain grace window after a child process exits cleanly so thread scheduling jitter
+/// never drops buffered stdout/stderr output on a tight timeout budget.
+const DRAINER_POST_EXIT_MIN_GRACE: Duration = Duration::from_millis(50);
+
 fn oracle_thread_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -66,14 +83,28 @@ fn oracle_thread_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Progressive adaptive poll sleep schedule:
-/// `50 µs` × 4 -> `200 µs` × 5 -> `1 ms` × 10 -> `5 ms` thereafter.
+fn default_persistent_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, MAX_PERSISTENT_WORKERS)
+}
+
+/// Yield-first progressive adaptive poll backoff schedule:
+/// - `0..=1` => `Duration::ZERO` (yields via `thread::yield_now()`)
+/// - `2..=5` => `25 µs`
+/// - `6..=10` => `100 µs`
+/// - `11..=18` => `500 µs`
+/// - `19..=25` => `2 ms`
+/// - `26+` => `5 ms`
 #[inline]
 fn adaptive_poll_sleep(poll_iter: u32) -> Duration {
     match poll_iter {
-        0..=3 => Duration::from_micros(50),
-        4..=8 => Duration::from_micros(200),
-        9..=18 => Duration::from_millis(1),
+        0..=1 => Duration::ZERO,
+        2..=5 => Duration::from_micros(25),
+        6..=10 => Duration::from_micros(100),
+        11..=18 => Duration::from_micros(500),
+        19..=25 => Duration::from_millis(2),
         _ => Duration::from_millis(5),
     }
 }
@@ -307,7 +338,8 @@ pub trait PatchTarget {
 /// [`MutantOracle::verify_patch_parallel`] and [`MutantOracle::verify_spec_non_vacuous_parallel`].
 ///
 /// Automatically implemented for every [`PatchTarget`] that is [`Sync`], including
-/// [`SubprocessPatchTarget`] and [`FnPatchTarget<F>`] whenever `F: Sync`.
+/// [`SubprocessPatchTarget`], [`PersistentSubprocessPatchTarget`], and [`FnPatchTarget<F>`]
+/// whenever `F: Sync`.
 pub trait SyncPatchTarget: PatchTarget + Sync {}
 
 impl<T: PatchTarget + Sync> SyncPatchTarget for T {}
@@ -374,12 +406,109 @@ impl SubprocessPatchTarget {
     }
 }
 
-fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> String {
-    let mut captured = Vec::new();
-    let mut chunk = [0u8; 4096];
+struct DrainRequest<R> {
+    reader: R,
+    cap: usize,
+}
+
+/// Reusable thread-local pipe-drainer worker eliminating per-mutant `pthread_create`/`pthread_join`.
+///
+/// Ownership is temporarily moved out of its thread-local `Cell` while a child pipe is in flight
+/// and returned to the slot ONLY after the reply arrives before the deadline. If a grandchild
+/// leaks the pipe fd open past the deadline, the drainer is dropped (detached) and the slot stays
+/// `None` so the next evaluation lazily spawns a fresh replacement without ever deadlocking.
+struct PipeDrainer<R: std::io::Read + Send + 'static> {
+    req_tx: mpsc::SyncSender<DrainRequest<R>>,
+    resp_rx: mpsc::Receiver<String>,
+}
+
+impl<R: std::io::Read + Send + 'static> PipeDrainer<R> {
+    fn spawn(name: &'static str) -> Result<Self, ProofLockError> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<DrainRequest<R>>(1);
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<String>(1);
+        thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(req) = req_rx.recv() {
+                    captured.clear();
+                    drain_pipe_bounded_into(req.reader, req.cap, &mut captured, &mut chunk);
+                    let text = if captured.is_empty() {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(&captured).trim().to_string()
+                    };
+                    if resp_tx.send(text).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| ProofLockError::SubprocessError {
+                detail: format!("failed to spawn pipe drainer thread `{name}`: {e}"),
+            })?;
+        Ok(Self { req_tx, resp_rx })
+    }
+
+    fn dispatch(
+        slot: &'static std::thread::LocalKey<Cell<Option<Self>>>,
+        name: &'static str,
+        reader: R,
+        cap: usize,
+    ) -> Result<Self, ProofLockError> {
+        let mut req = DrainRequest { reader, cap };
+        if let Some(drainer) = slot.with(Cell::take) {
+            match drainer.req_tx.send(req) {
+                Ok(()) => return Ok(drainer),
+                Err(mpsc::SendError(returned)) => {
+                    req = returned;
+                }
+            }
+        }
+        let fresh = Self::spawn(name)?;
+        fresh
+            .req_tx
+            .send(req)
+            .map_err(|_| ProofLockError::SubprocessError {
+                detail: format!("pipe drainer thread `{name}` disconnected before accepting work"),
+            })?;
+        Ok(fresh)
+    }
+
+    fn collect_or_detach(
+        self,
+        slot: &'static std::thread::LocalKey<Cell<Option<Self>>>,
+        deadline: Instant,
+    ) -> Option<String> {
+        if let Ok(text) = self.resp_rx.try_recv() {
+            slot.with(|cell| cell.set(Some(self)));
+            return Some(text);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match self.resp_rx.recv_timeout(remaining) {
+            Ok(text) => {
+                slot.with(|cell| cell.set(Some(self)));
+                Some(text)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+thread_local! {
+    static STDOUT_DRAINER: Cell<Option<PipeDrainer<ChildStdout>>> = const { Cell::new(None) };
+    static STDERR_DRAINER: Cell<Option<PipeDrainer<ChildStderr>>> = const { Cell::new(None) };
+}
+
+fn drain_pipe_bounded_into<R: std::io::Read>(
+    mut reader: R,
+    cap: usize,
+    captured: &mut Vec<u8>,
+    chunk: &mut [u8; 4096],
+) {
     loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+        match reader.read(chunk) {
+            Ok(0) => break,
             Ok(n) => {
                 let remaining = cap.saturating_sub(captured.len());
                 if remaining > 0 {
@@ -389,9 +518,10 @@ fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> String {
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&captured).trim().to_string()
 }
 
 impl PatchTarget for SubprocessPatchTarget {
@@ -414,16 +544,41 @@ impl PatchTarget for SubprocessPatchTarget {
 
         let start = Instant::now();
 
-        // Drain stdout and stderr concurrently with bounded capture (discarding excess bytes
-        // without closing the pipe early, preventing both pipe deadlock and spurious SIGPIPE).
-        let stdout_handle = child
-            .stdout
-            .take()
-            .map(|out| thread::spawn(move || drain_pipe_bounded(out, MAX_SUBPROCESS_OUTPUT_BYTES)));
-        let stderr_handle = child
-            .stderr
-            .take()
-            .map(|err| thread::spawn(move || drain_pipe_bounded(err, MAX_SUBPROCESS_OUTPUT_BYTES)));
+        // Drain stdout and stderr concurrently via reusable per-worker drainer threads with
+        // bounded capture (discarding excess bytes without closing the pipe early, preventing
+        // both pipe deadlock and spurious SIGPIPE, with zero per-mutant thread spawns in steady state).
+        let stdout_drainer = match child.stdout.take() {
+            Some(out) => match PipeDrainer::dispatch(
+                &STDOUT_DRAINER,
+                "ironforge-drain-out",
+                out,
+                MAX_SUBPROCESS_OUTPUT_BYTES,
+            ) {
+                Ok(drainer) => Some(drainer),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        let stderr_drainer = match child.stderr.take() {
+            Some(err) => match PipeDrainer::dispatch(
+                &STDERR_DRAINER,
+                "ironforge-drain-err",
+                err,
+                MAX_SUBPROCESS_OUTPUT_BYTES,
+            ) {
+                Ok(drainer) => Some(drainer),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
 
         // Fast path for small inputs (<= 4096 bytes, well below OS pipe buffer capacity):
         // write directly to stdin and drop to signal EOF without spawning an extra OS thread.
@@ -431,20 +586,35 @@ impl PatchTarget for SubprocessPatchTarget {
         // that never reads stdin cannot deadlock the wall-clock timeout even above 64 KiB.
         let stdin_handle = if input.len() <= INLINE_STDIN_THRESHOLD_BYTES {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(input.as_bytes());
-                let _ = stdin.flush();
+                if !input.is_empty() {
+                    let _ = stdin.write_all(input.as_bytes());
+                    let _ = stdin.flush();
+                }
                 // Drop stdin immediately so child receives EOF.
             }
             None
         } else {
             let input_bytes = input.as_bytes().to_vec();
-            child.stdin.take().map(|mut stdin| {
-                thread::spawn(move || {
-                    let _ = stdin.write_all(&input_bytes);
-                    let _ = stdin.flush();
-                    // Drop stdin immediately so child receives EOF.
-                })
-            })
+            match child.stdin.take() {
+                Some(mut stdin) => {
+                    let handle = thread::Builder::new()
+                        .name("ironforge-stdin-write".to_string())
+                        .spawn(move || {
+                            let _ = stdin.write_all(&input_bytes);
+                            let _ = stdin.flush();
+                            // Drop stdin immediately so child receives EOF.
+                        })
+                        .map_err(|e| {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            ProofLockError::SubprocessError {
+                                detail: format!("failed to spawn stdin writer thread: {e}"),
+                            }
+                        })?;
+                    Some(handle)
+                }
+                None => None,
+            }
         };
 
         let mut poll_iter = 0u32;
@@ -461,7 +631,9 @@ impl PatchTarget for SubprocessPatchTarget {
                     let remaining = self.timeout.saturating_sub(elapsed);
                     let sleep_dur = adaptive_poll_sleep(poll_iter).min(remaining);
                     poll_iter = poll_iter.saturating_add(1);
-                    if !sleep_dur.is_zero() {
+                    if sleep_dur.is_zero() {
+                        thread::yield_now();
+                    } else {
                         thread::sleep(sleep_dur);
                     }
                 }
@@ -476,22 +648,50 @@ impl PatchTarget for SubprocessPatchTarget {
         };
 
         let Some(status) = exit_status else {
-            // Return immediately on timeout without blocking on reader threads in case a killed
-            // shell left grandchild processes holding inherited stdout/stderr file descriptors.
+            // Reclaim drainers within a tiny grace window when pipes closed cleanly, or detach
+            // any drainer stuck on a leaked grandchild fd so timeout never blocks or deadlocks.
+            let reclaim_deadline = Instant::now() + DRAINER_POST_KILL_GRACE;
+            if let Some(d) = stdout_drainer {
+                let _ = d.collect_or_detach(&STDOUT_DRAINER, reclaim_deadline);
+            }
+            if let Some(d) = stderr_drainer {
+                let _ = d.collect_or_detach(&STDERR_DRAINER, reclaim_deadline);
+            }
             return Ok(TargetOutcome::Fault {
                 detail: format!("subprocess timed out after {} ms", self.timeout.as_millis()),
             });
         };
 
-        if let Some(h) = stdin_handle {
-            let _ = h.join();
+        let remaining = self.timeout.saturating_sub(start.elapsed());
+        let drain_deadline = Instant::now() + remaining.max(DRAINER_POST_EXIT_MIN_GRACE);
+
+        let mut pipes_drained_cleanly = true;
+        let stdout_text = match stdout_drainer {
+            Some(d) => match d.collect_or_detach(&STDOUT_DRAINER, drain_deadline) {
+                Some(text) => text,
+                None => {
+                    pipes_drained_cleanly = false;
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        let stderr_text = match stderr_drainer {
+            Some(d) => match d.collect_or_detach(&STDERR_DRAINER, drain_deadline) {
+                Some(text) => text,
+                None => {
+                    pipes_drained_cleanly = false;
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+
+        if pipes_drained_cleanly {
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
         }
-        let stdout_text = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
 
         let detail = if !stderr_text.is_empty() {
             stderr_text
@@ -513,6 +713,601 @@ impl PatchTarget for SubprocessPatchTarget {
                 detail: format!("terminated by signal: {detail}"),
             }),
         }
+    }
+}
+
+#[derive(Serialize)]
+struct PersistentWorkerRequest<'a> {
+    id: u64,
+    input: &'a str,
+}
+
+#[derive(Deserialize)]
+struct PersistentWorkerResponse {
+    id: u64,
+    outcome: String,
+    #[serde(default)]
+    detail: String,
+}
+
+enum BoundedLine {
+    Line(Vec<u8>),
+    Oversized,
+    Eof,
+    IoError(String),
+}
+
+enum WriteResult {
+    Ok,
+    TimedOut,
+    Failed(String),
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLine {
+    let mut line = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return BoundedLine::IoError(e.to_string()),
+        };
+
+        if available.is_empty() {
+            return BoundedLine::Eof;
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let result = if line.len().saturating_add(nl_pos) > max_bytes {
+                BoundedLine::Oversized
+            } else {
+                if let Some(slice) = available.get(..nl_pos) {
+                    line.extend_from_slice(slice);
+                }
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                BoundedLine::Line(line)
+            };
+            reader.consume(nl_pos + 1);
+            return result;
+        }
+
+        let avail_len = available.len();
+        if line.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return BoundedLine::Oversized;
+        }
+        line.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+struct PersistentWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    resp_rx: mpsc::Receiver<BoundedLine>,
+    write_buf: Vec<u8>,
+    reaped: bool,
+}
+
+impl PersistentWorker {
+    fn spawn(
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<Self, ProofLockError> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| ProofLockError::SubprocessError {
+            detail: format!("failed to spawn persistent worker `{program}`: {e}"),
+        })?;
+
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProofLockError::SubprocessError {
+                detail: format!("persistent worker `{program}` missing stdin/stdout pipe"),
+            });
+        };
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel::<BoundedLine>(1);
+        if let Err(e) = thread::Builder::new()
+            .name("ironforge-worker-read".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let item = read_line_bounded(&mut reader, MAX_SUBPROCESS_OUTPUT_BYTES);
+                    let terminal = !matches!(item, BoundedLine::Line(_));
+                    if resp_tx.send(item).is_err() || terminal {
+                        break;
+                    }
+                }
+            })
+        {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProofLockError::SubprocessError {
+                detail: format!("failed to spawn persistent worker stdout reader: {e}"),
+            });
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            resp_rx,
+            write_buf: Vec::with_capacity(512),
+            reaped: false,
+        })
+    }
+
+    fn is_healthy_idle(&mut self) -> bool {
+        if self.reaped || self.stdin.is_none() {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                self.reaped = true;
+                return false;
+            }
+            Err(_) => return false,
+        }
+        matches!(self.resp_rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+
+    fn write_request_bounded(&mut self, deadline: Instant) -> WriteResult {
+        if self.write_buf.len() <= INLINE_STDIN_THRESHOLD_BYTES {
+            let Some(stdin) = self.stdin.as_mut() else {
+                return WriteResult::Failed("worker stdin unavailable".to_string());
+            };
+            if let Err(e) = stdin.write_all(&self.write_buf) {
+                return WriteResult::Failed(e.to_string());
+            }
+            if let Err(e) = stdin.flush() {
+                return WriteResult::Failed(e.to_string());
+            }
+            return WriteResult::Ok;
+        }
+
+        let Some(mut stdin) = self.stdin.take() else {
+            return WriteResult::Failed("worker stdin unavailable".to_string());
+        };
+        let payload = self.write_buf.clone();
+        let (done_tx, done_rx) = mpsc::sync_channel::<(ChildStdin, std::io::Result<()>)>(1);
+        if let Err(e) = thread::Builder::new()
+            .name("ironforge-worker-write".to_string())
+            .spawn(move || {
+                let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+                let _ = done_tx.send((stdin, res));
+            })
+        {
+            return WriteResult::Failed(format!("failed to spawn worker stdin writer: {e}"));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done_rx.recv_timeout(remaining) {
+            Ok((stdin, Ok(()))) => {
+                self.stdin = Some(stdin);
+                WriteResult::Ok
+            }
+            Ok((stdin, Err(e))) => {
+                self.stdin = Some(stdin);
+                WriteResult::Failed(e.to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => WriteResult::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                WriteResult::Failed("worker stdin writer disconnected".to_string())
+            }
+        }
+    }
+
+    fn execute_request(
+        &mut self,
+        req_id: u64,
+        input: &str,
+        timeout: Duration,
+    ) -> Result<(TargetOutcome, bool), ProofLockError> {
+        let deadline = Instant::now() + timeout;
+
+        self.write_buf.clear();
+        let req = PersistentWorkerRequest { id: req_id, input };
+        serde_json::to_writer(&mut self.write_buf, &req)?;
+        self.write_buf.push(b'\n');
+
+        match self.write_request_bounded(deadline) {
+            WriteResult::Ok => {}
+            WriteResult::TimedOut => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!(
+                            "persistent worker timed out after {} ms",
+                            timeout.as_millis()
+                        ),
+                    },
+                    false,
+                ));
+            }
+            WriteResult::Failed(msg) => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!("persistent worker stdin write failed: {msg}"),
+                    },
+                    false,
+                ));
+            }
+        }
+
+        if self.write_buf.capacity() > MAX_SUBPROCESS_OUTPUT_BYTES {
+            self.write_buf.clear();
+            self.write_buf.shrink_to(4096);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = match self.resp_rx.recv_timeout(remaining) {
+            Ok(item) => item,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!(
+                            "persistent worker timed out after {} ms",
+                            timeout.as_millis()
+                        ),
+                    },
+                    false,
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: "persistent worker exited unexpectedly (stdout closed)".to_string(),
+                    },
+                    false,
+                ));
+            }
+        };
+
+        let bytes = match line {
+            BoundedLine::Line(bytes) => bytes,
+            BoundedLine::Oversized => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!(
+                            "persistent worker response exceeded {MAX_SUBPROCESS_OUTPUT_BYTES}-byte cap"
+                        ),
+                    },
+                    false,
+                ));
+            }
+            BoundedLine::Eof => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: "persistent worker exited unexpectedly (EOF)".to_string(),
+                    },
+                    false,
+                ));
+            }
+            BoundedLine::IoError(msg) => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!("persistent worker stdout read error: {msg}"),
+                    },
+                    false,
+                ));
+            }
+        };
+
+        let parsed: PersistentWorkerResponse = match serde_json::from_slice(&bytes) {
+            Ok(resp) => resp,
+            Err(e) => {
+                return Ok((
+                    TargetOutcome::Fault {
+                        detail: format!("persistent worker returned malformed JSON: {e}"),
+                    },
+                    false,
+                ));
+            }
+        };
+
+        if parsed.id != req_id {
+            return Ok((
+                TargetOutcome::Fault {
+                    detail: format!(
+                        "persistent worker response id mismatch: expected {req_id}, got {}",
+                        parsed.id
+                    ),
+                },
+                false,
+            ));
+        }
+
+        match parsed.outcome.as_str() {
+            "rejected" => Ok((
+                TargetOutcome::Rejected {
+                    detail: parsed.detail,
+                },
+                true,
+            )),
+            "accepted" => Ok((
+                TargetOutcome::Accepted {
+                    detail: parsed.detail,
+                },
+                true,
+            )),
+            "fault" => Ok((
+                TargetOutcome::Fault {
+                    detail: parsed.detail,
+                },
+                true,
+            )),
+            other => Ok((
+                TargetOutcome::Fault {
+                    detail: format!("persistent worker returned unknown outcome `{other}`"),
+                },
+                false,
+            )),
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        drop(self.stdin.take());
+        if self.reaped {
+            return;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        self.reaped = true;
+    }
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+struct PersistentWorkerPoolState {
+    idle: Vec<PersistentWorker>,
+    in_use: usize,
+}
+
+struct PersistentWorkerPool {
+    state: Mutex<PersistentWorkerPoolState>,
+    available: Condvar,
+}
+
+impl PersistentWorkerPool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PersistentWorkerPoolState {
+                idle: Vec::new(),
+                in_use: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, max_workers: usize) -> WorkerLease<'_> {
+        let limit = max_workers.clamp(1, MAX_PERSISTENT_WORKERS);
+        let mut guard = lock_unpoisoned(&self.state);
+        loop {
+            if let Some(worker) = guard.idle.pop() {
+                guard.in_use = guard.in_use.saturating_add(1);
+                return WorkerLease {
+                    pool: self,
+                    worker: Some(worker),
+                };
+            }
+            if guard.in_use < limit {
+                guard.in_use = guard.in_use.saturating_add(1);
+                return WorkerLease {
+                    pool: self,
+                    worker: None,
+                };
+            }
+            guard = wait_unpoisoned(&self.available, guard);
+        }
+    }
+}
+
+struct WorkerLease<'a> {
+    pool: &'a PersistentWorkerPool,
+    worker: Option<PersistentWorker>,
+}
+
+impl Drop for WorkerLease<'_> {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.pool.state);
+        guard.in_use = guard.in_use.saturating_sub(1);
+        if let Some(worker) = self.worker.take() {
+            guard.idle.push(worker);
+        }
+        drop(guard);
+        self.pool.available.notify_one();
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_unpoisoned<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    match condvar.wait(guard) {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// High-throughput opt-in [`PatchTarget`] backed by a bounded pool of long-lived external worker
+/// processes speaking strict NDJSON over `stdin`/`stdout`.
+///
+/// Eliminates per-mutant `fork`+`exec` overhead by multiplexing evaluations across at most
+/// `min(available_parallelism, 8)` (configurable within `1..=8`) persistent child processes while
+/// preserving bit-identical [`MutantOracleReport`] receipts vs [`SubprocessPatchTarget`].
+///
+/// ## Wire Protocol (Strict NDJSON, One Line per Request/Response)
+/// - **Request (`stdin`):** `{"id":<u64>,"input":"<json-escaped>"}\n`
+/// - **Response (`stdout`):** `{"id":<u64>,"outcome":"rejected"|"accepted"|"fault","detail":"..."}\n`
+///
+/// ## Fail-Closed Guarantees
+/// - Strict per-request wall-clock deadline (`timeout`): hung workers are killed, reaped, and
+///   replaced cleanly, returning [`TargetOutcome::Fault`].
+/// - Response line cap (`65_536` bytes): runaway or non-terminated output immediately kills and
+///   replaces the worker, returning [`TargetOutcome::Fault`].
+/// - Strict `id` correlation & JSON validation: malformed lines, unknown outcomes, or mismatched
+///   request IDs kill and replace the worker, returning [`TargetOutcome::Fault`].
+/// - Crash / EOF auto-respawn: unexpected worker exit returns [`TargetOutcome::Fault`] for that
+///   request and transparently spawns a clean replacement for subsequent requests.
+/// - Clean `Drop`: kills and reaps all pooled worker child processes with zero zombie processes.
+pub struct PersistentSubprocessPatchTarget {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    timeout: Duration,
+    max_workers: usize,
+    next_request_id: AtomicU64,
+    pool: PersistentWorkerPool,
+}
+
+impl std::fmt::Debug for PersistentSubprocessPatchTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentSubprocessPatchTarget")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("timeout", &self.timeout)
+            .field("max_workers", &self.max_workers)
+            .field("env_count", &self.env.len())
+            .finish()
+    }
+}
+
+impl PersistentSubprocessPatchTarget {
+    /// Creates a new [`PersistentSubprocessPatchTarget`] with a default 5-second per-request
+    /// timeout and `min(available_parallelism, 8)` max worker processes.
+    #[must_use]
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            env: Vec::new(),
+            timeout: DEFAULT_PERSISTENT_WORKER_TIMEOUT,
+            max_workers: default_persistent_worker_count(),
+            next_request_id: AtomicU64::new(1),
+            pool: PersistentWorkerPool::new(),
+        }
+    }
+
+    /// Sets the strict per-request wall-clock deadline enforced on every NDJSON exchange.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Configures the maximum pooled worker child count (clamped to `1..=8`).
+    #[must_use]
+    pub fn with_max_workers(mut self, max_workers: usize) -> Self {
+        self.max_workers = max_workers.clamp(1, MAX_PERSISTENT_WORKERS);
+        self
+    }
+
+    /// Appends an environment variable passed to every spawned persistent worker process.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Appends multiple environment variables passed to every spawned persistent worker process.
+    #[must_use]
+    pub fn with_envs<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (k, v) in vars {
+            self.env.push((k.into(), v.into()));
+        }
+        self
+    }
+
+    /// Returns the configured per-request wall-clock timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns the configured maximum pooled worker count (`1..=8`).
+    #[must_use]
+    pub const fn max_workers(&self) -> usize {
+        self.max_workers
+    }
+}
+
+impl Drop for PersistentSubprocessPatchTarget {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.pool.state);
+        let workers = std::mem::take(&mut guard.idle);
+        drop(guard);
+        for mut worker in workers {
+            worker.kill_and_reap();
+        }
+    }
+}
+
+impl PatchTarget for PersistentSubprocessPatchTarget {
+    fn evaluate(&self, input: &str) -> Result<TargetOutcome, ProofLockError> {
+        if self.program.trim().is_empty() {
+            return Err(ProofLockError::SubprocessError {
+                detail: "persistent worker program must not be empty".to_string(),
+            });
+        }
+
+        let mut lease = self.pool.acquire(self.max_workers);
+
+        if let Some(ref mut idle_worker) = lease.worker {
+            if !idle_worker.is_healthy_idle() {
+                if let Some(mut dead) = lease.worker.take() {
+                    dead.kill_and_reap();
+                }
+            }
+        }
+
+        if lease.worker.is_none() {
+            let fresh = PersistentWorker::spawn(&self.program, &self.args, &self.env)?;
+            lease.worker = Some(fresh);
+        }
+
+        let Some(mut worker) = lease.worker.take() else {
+            return Err(ProofLockError::SubprocessError {
+                detail: "persistent worker lease unexpectedly empty".to_string(),
+            });
+        };
+
+        let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (outcome, keep_worker) = worker.execute_request(req_id, input, self.timeout)?;
+        if keep_worker {
+            lease.worker = Some(worker);
+        } else {
+            worker.kill_and_reap();
+        }
+        Ok(outcome)
     }
 }
 

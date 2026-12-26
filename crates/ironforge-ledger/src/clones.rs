@@ -20,10 +20,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 
-use ironforge_protocol::{blake3_digest, SbmCloneFamily};
+use ironforge_protocol::SbmCloneFamily;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::datalog::FxBuildHasher;
 use crate::{CLONE_AUTHZ_DRIFT_MIN_GUARDED, CLONE_AUTHZ_DRIFT_THRESHOLD_PCT};
 
 /// Number of deterministic BLAKE3 hash permutations in each MinHash signature.
@@ -450,7 +451,7 @@ pub fn strip_comments(source: &str) -> String {
     out
 }
 
-fn strip_comments_cow(source: &str) -> Cow<'_, str> {
+pub(crate) fn strip_comments_cow(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let has_comment_marker = memchr::memchr(b'#', bytes).is_some()
         || memchr::memchr_iter(b'/', bytes)
@@ -461,11 +462,10 @@ fn strip_comments_cow(source: &str) -> Cow<'_, str> {
     Cow::Owned(strip_comments(source))
 }
 
-/// Tokenizes source code into canonical tokens (preserving multi-char operators, literals, and identifiers).
+/// Tokenizes already-comment-stripped source code into borrowed canonical token slices without
+/// allocating per-token `String`s (preserving multi-char operators, literals, and identifiers).
 #[must_use]
-pub fn tokenize_canonical(source: &str) -> Vec<String> {
-    let stripped_cow = strip_comments_cow(source);
-    let stripped: &str = stripped_cow.as_ref();
+pub fn tokenize_borrowed(stripped: &str) -> Vec<&str> {
     let bytes = stripped.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::with_capacity(len / 4);
@@ -505,13 +505,13 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                         break;
                     }
                 }
-                tokens.push(stripped[start..i].to_string());
+                tokens.push(&stripped[start..i]);
                 continue;
             }
 
             // Rust lifetime quote (`'a`, `'static`) emitted as standalone punctuation token
             if b == b'\'' && is_rust_lifetime_quote(stripped, i) {
-                tokens.push("'".to_string());
+                tokens.push("'");
                 i += 1;
                 continue;
             }
@@ -542,7 +542,7 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                         break;
                     }
                 }
-                tokens.push(stripped[start..i].to_string());
+                tokens.push(&stripped[start..i]);
                 continue;
             }
 
@@ -555,7 +555,7 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                 {
                     i += 1;
                 }
-                tokens.push(stripped[start..i].to_string());
+                tokens.push(&stripped[start..i]);
                 continue;
             }
 
@@ -581,7 +581,7 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                         break;
                     }
                 }
-                tokens.push(stripped[start..i].to_string());
+                tokens.push(&stripped[start..i]);
                 continue;
             }
 
@@ -589,7 +589,7 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
             if i + 3 <= len {
                 if let Some(three) = stripped.get(i..i + 3) {
                     if matches!(three, "===" | "!==" | "..." | "..=") {
-                        tokens.push(three.to_string());
+                        tokens.push(three);
                         i += 3;
                         continue;
                     }
@@ -617,14 +617,14 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                             | "??"
                             | "?."
                     ) {
-                        tokens.push(two.to_string());
+                        tokens.push(two);
                         i += 2;
                         continue;
                     }
                 }
             }
 
-            tokens.push(stripped[i..i + 1].to_string());
+            tokens.push(&stripped[i..i + 1]);
             i += 1;
             continue;
         }
@@ -650,33 +650,37 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
                     break;
                 }
             }
-            tokens.push(stripped[start..i].to_string());
+            tokens.push(&stripped[start..i]);
             continue;
         }
         let next_i = i + ch.len_utf8();
-        tokens.push(stripped[i..next_i].to_string());
+        tokens.push(&stripped[i..next_i]);
         i = next_i;
     }
 
     tokens
 }
 
-/// Normalizes a function body into Type-2 clone tokens:
-/// - Strips barrier guard statements/calls listed in `barrier_names` or built-in barrier hints.
-/// - Replaces string literals with `$STR` and numeric literals with `$NUM`.
-/// - Preserves structural keywords, operators, call targets (`foo(`), and member selectors (`.bar`, `::bar`).
-/// - Normalizes bare local variable identifiers to `$VAR` so variable renames preserve clone identity.
+/// Tokenizes source code into canonical tokens (preserving multi-char operators, literals, and identifiers).
 #[must_use]
-pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<String> {
-    let raw = tokenize_canonical(body);
-    let mut normalized = Vec::with_capacity(raw.len());
+pub fn tokenize_canonical(source: &str) -> Vec<String> {
+    let stripped_cow = strip_comments_cow(source);
+    tokenize_borrowed(stripped_cow.as_ref())
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalize_borrowed_tokens<'a>(stripped: &'a str, barrier_names: &[String]) -> Vec<&'a str> {
+    let raw = tokenize_borrowed(stripped);
+    let mut normalized: Vec<&'a str> = Vec::with_capacity(raw.len());
     let mut i = 0;
 
     while i < raw.len() {
-        let tok = &raw[i];
+        let tok = raw[i];
 
         // Skip decorator/attribute guards like `@require_admin` or `@login_required(...)`
-        if tok == "@" && i + 1 < raw.len() && is_barrier_token(&raw[i + 1], barrier_names) {
+        if tok == "@" && i + 1 < raw.len() && is_barrier_token(raw[i + 1], barrier_names) {
             i += 2;
             if i < raw.len() && raw[i] == "(" {
                 i = skip_balanced_parens(&raw, i);
@@ -687,7 +691,7 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
         // Skip explicit auth-barrier call invocations (`verify_admin(...)` / `await check_auth(...)`)
         if is_barrier_token(tok, barrier_names) {
             // Also drop preceding `await` if it only awaited this barrier call.
-            if normalized.last().is_some_and(|prev| prev == "await") {
+            if normalized.last().copied() == Some("await") {
                 normalized.pop();
             }
             i += 1;
@@ -705,12 +709,12 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
             || tok.starts_with('`')
             || (tok.starts_with('\'') && tok.len() >= 2 && tok.ends_with('\''));
         if is_quoted_literal {
-            normalized.push("$STR".to_string());
+            normalized.push("$STR");
             i += 1;
             continue;
         }
         if tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-            normalized.push("$NUM".to_string());
+            normalized.push("$NUM");
             i += 1;
             continue;
         }
@@ -721,21 +725,20 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
         if is_ident {
-            let prev_is_fn_decl =
-                i > 0 && matches!(raw[i - 1].as_str(), "def" | "fn" | "func" | "function");
-            let prev_is_accessor = i > 0 && matches!(raw[i - 1].as_str(), "." | "::" | "?.");
+            let prev_is_fn_decl = i > 0 && matches!(raw[i - 1], "def" | "fn" | "func" | "function");
+            let prev_is_accessor = i > 0 && matches!(raw[i - 1], "." | "::" | "?.");
             let next_is_call = i + 1 < raw.len() && raw[i + 1] == "(";
             if prev_is_fn_decl {
-                normalized.push("$FN".to_string());
-            } else if is_structural_keyword(tok.as_str()) || next_is_call {
-                normalized.push(tok.clone());
+                normalized.push("$FN");
+            } else if is_structural_keyword(tok) || next_is_call {
+                normalized.push(tok);
             } else if prev_is_accessor {
-                normalized.push("$FIELD".to_string());
+                normalized.push("$FIELD");
             } else {
-                normalized.push("$VAR".to_string());
+                normalized.push("$VAR");
             }
-        } else if !matches!(tok.as_str(), ";" | ",") {
-            normalized.push(tok.clone());
+        } else if !matches!(tok, ";" | ",") {
+            normalized.push(tok);
         }
 
         i += 1;
@@ -744,16 +747,30 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
     normalized
 }
 
+/// Normalizes a function body into Type-2 clone tokens:
+/// - Strips barrier guard statements/calls listed in `barrier_names` or built-in barrier hints.
+/// - Replaces string literals with `$STR` and numeric literals with `$NUM`.
+/// - Preserves structural keywords, operators, call targets (`foo(`), and member selectors (`.bar`, `::bar`).
+/// - Normalizes bare local variable identifiers to `$VAR` so variable renames preserve clone identity.
+#[must_use]
+pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<String> {
+    let stripped_cow = strip_comments_cow(body);
+    normalize_borrowed_tokens(stripped_cow.as_ref(), barrier_names)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 #[inline]
 fn is_barrier_token(tok: &str, extra_barriers: &[String]) -> bool {
     is_builtin_barrier_hint(tok) || extra_barriers.iter().any(|b| b == tok)
 }
 
-fn skip_balanced_parens(tokens: &[String], open_idx: usize) -> usize {
+fn skip_balanced_parens(tokens: &[&str], open_idx: usize) -> usize {
     let mut depth: usize = 0;
     let mut idx = open_idx;
     while idx < tokens.len() {
-        match tokens[idx].as_str() {
+        match tokens[idx] {
             "(" => depth = depth.saturating_add(1),
             ")" => {
                 depth = depth.saturating_sub(1);
@@ -903,6 +920,19 @@ impl Hasher for BandHasher {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BandKey([u64; 4]);
+
+impl std::hash::Hash for BandKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0[0]);
+        state.write_u64(self.0[1]);
+        state.write_u64(self.0[2]);
+        state.write_u64(self.0[3]);
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct BandBuildHasher;
 
@@ -917,6 +947,7 @@ impl BuildHasher for BandBuildHasher {
 
 struct EligibleFunction<'a> {
     input: &'a FunctionCloneInput,
+    fp_idx: usize,
     shingle_hashes: Vec<u64>,
     minhash: [u64; MINHASH_SIGNATURE_LEN],
     exact_shingle_count: usize,
@@ -940,8 +971,8 @@ pub fn detect_clone_families(
     config: &CloneConfig,
 ) -> CloneAnalysisResult {
     // Sort deterministically and deduplicate by `fn_id` so clone counts match Datalog's set semantics.
-    let mut sorted_inputs: Vec<&FunctionCloneInput> = inputs.iter().collect();
-    sorted_inputs.sort_by(|a, b| {
+    let mut deduped_inputs: Vec<&FunctionCloneInput> = inputs.iter().collect();
+    deduped_inputs.sort_by(|a, b| {
         a.fn_id
             .cmp(&b.fn_id)
             .then_with(|| a.file.cmp(&b.file))
@@ -949,78 +980,101 @@ pub fn detect_clone_families(
             .then_with(|| b.has_barrier.cmp(&a.has_barrier))
             .then_with(|| a.body.cmp(&b.body))
     });
+    deduped_inputs.dedup_by(|a, b| a.fn_id == b.fn_id);
 
-    let mut deduped_inputs: Vec<&FunctionCloneInput> = Vec::with_capacity(sorted_inputs.len());
-    let mut seen_fn_ids: BTreeSet<&str> = BTreeSet::new();
-    for inp in sorted_inputs {
-        if seen_fn_ids.insert(inp.fn_id.as_str()) {
-            deduped_inputs.push(inp);
-        }
-    }
+    let shingle_size = config.shingle_size.max(1);
 
-    let shingle_size = config.shingle_size;
-
-    // Parallelize normalization, shingling, and single-BLAKE3 MinHash across CPU cores while
-    // preserving exact deterministic input ordering via indexed `rayon::collect()`.
+    // Parallelize borrowed normalization, scratch-buffer shingling, and single-BLAKE3 MinHash
+    // across CPU cores while preserving exact deterministic input ordering via indexed `collect()`.
     let computed: Vec<(FunctionFingerprint, Vec<u64>, [u64; MINHASH_SIGNATURE_LEN])> =
         deduped_inputs
             .par_iter()
-            .map(|inp| {
-                let normalized = normalize_function_tokens(&inp.body, &inp.barrier_names);
-                let shingles = build_shingles(&normalized, shingle_size);
-                let mut shingle_hashes = Vec::with_capacity(shingles.len());
-                let mut minhash_arr = [u64::MAX; MINHASH_SIGNATURE_LEN];
+            .map_init(
+                || String::with_capacity(256),
+                |scratch, inp| {
+                    let stripped_cow = strip_comments_cow(&inp.body);
+                    let norm_slices =
+                        normalize_borrowed_tokens(stripped_cow.as_ref(), &inp.barrier_names);
+                    let mut shingles = BTreeSet::new();
+                    let mut shingle_hashes = Vec::with_capacity(norm_slices.len());
+                    let mut minhash_arr = [u64::MAX; MINHASH_SIGNATURE_LEN];
 
-                for shingle in &shingles {
-                    let (h1, h2) = hash_shingle_pair(shingle);
-                    shingle_hashes.push(h1);
-                    let mut acc = h1;
-                    for slot in &mut minhash_arr {
-                        let val = mix64(acc);
-                        if val < *slot {
-                            *slot = val;
+                    let mut process_window = |window: &[&str]| {
+                        scratch.clear();
+                        for (idx, &tok) in window.iter().enumerate() {
+                            if idx > 0 {
+                                scratch.push(' ');
+                            }
+                            scratch.push_str(tok);
                         }
-                        acc = acc.wrapping_add(h2);
-                    }
-                }
-                shingle_hashes.sort_unstable();
-                shingle_hashes.dedup();
+                        if !shingles.contains(scratch.as_str()) {
+                            shingles.insert(scratch.clone());
+                            let (h1, h2) = hash_shingle_pair(scratch.as_str());
+                            shingle_hashes.push(h1);
+                            let mut acc = h1;
+                            for slot in &mut minhash_arr {
+                                let val = mix64(acc);
+                                if val < *slot {
+                                    *slot = val;
+                                }
+                                acc = acc.wrapping_add(h2);
+                            }
+                        }
+                    };
 
-                let fp = FunctionFingerprint {
-                    fn_id: inp.fn_id.clone(),
-                    normalized_tokens: normalized,
-                    shingles,
-                    minhash: minhash_arr.to_vec(),
-                    has_barrier: inp.has_barrier,
-                };
-                (fp, shingle_hashes, minhash_arr)
-            })
+                    if !norm_slices.is_empty() {
+                        if norm_slices.len() < shingle_size {
+                            process_window(&norm_slices);
+                        } else {
+                            for window in norm_slices.windows(shingle_size) {
+                                process_window(window);
+                            }
+                        }
+                    }
+
+                    shingle_hashes.sort_unstable();
+                    shingle_hashes.dedup();
+
+                    let normalized_tokens: Vec<String> =
+                        norm_slices.into_iter().map(str::to_string).collect();
+                    let fp = FunctionFingerprint {
+                        fn_id: inp.fn_id.clone(),
+                        normalized_tokens,
+                        shingles,
+                        minhash: minhash_arr.to_vec(),
+                        has_barrier: inp.has_barrier,
+                    };
+                    (fp, shingle_hashes, minhash_arr)
+                },
+            )
             .collect();
 
-    let mut fingerprints = BTreeMap::new();
+    let mut computed_fps: Vec<FunctionFingerprint> = Vec::with_capacity(computed.len());
     let mut eligible: Vec<EligibleFunction<'_>> = Vec::with_capacity(deduped_inputs.len());
 
     for (inp, (fp, shingle_hashes, minhash_arr)) in deduped_inputs.into_iter().zip(computed) {
         let is_eligible =
             fp.normalized_tokens.len() >= config.min_tokens && !fp.shingles.is_empty();
         let exact_shingle_count = fp.shingles.len();
+        let fp_idx = computed_fps.len();
+        computed_fps.push(fp);
         if is_eligible {
             eligible.push(EligibleFunction {
                 input: inp,
+                fp_idx,
                 shingle_hashes,
                 minhash: minhash_arr,
                 exact_shingle_count,
             });
         }
-        fingerprints.insert(inp.fn_id.clone(), fp);
     }
 
     let n = eligible.len();
     let mut parent: Vec<usize> = (0..n).collect();
     let tau = config.jaccard_threshold;
 
-    let mut pair_jaccard: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    let mut pair_minhash: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut pair_sims: HashMap<(usize, usize), (f64, f64), FxBuildHasher> =
+        HashMap::with_hasher(FxBuildHasher);
 
     let eval_exact_jaccard = |i: usize, j: usize| -> f64 {
         let ei = &eligible[i];
@@ -1030,13 +1084,10 @@ pub fn detect_clone_families(
         {
             jaccard_sorted_u64(&ei.shingle_hashes, &ej.shingle_hashes)
         } else {
-            match (
-                fingerprints.get(&ei.input.fn_id),
-                fingerprints.get(&ej.input.fn_id),
-            ) {
-                (Some(a), Some(b)) => jaccard_similarity(&a.shingles, &b.shingles),
-                _ => 0.0,
-            }
+            jaccard_similarity(
+                &computed_fps[ei.fp_idx].shingles,
+                &computed_fps[ej.fp_idx].shingles,
+            )
         }
     };
 
@@ -1053,44 +1104,24 @@ pub fn detect_clone_families(
             (32, 2)
         };
 
-        struct BandTable {
-            buckets: Vec<Vec<u32>>,
-            membership: Vec<(u32, u32)>,
-        }
-
-        // Build per-band inverted buckets in parallel. Because each band scans `0..n` in order,
-        // every bucket's member list is strictly ascending, so `membership[i] = (bucket_id, pos)`
-        // lets row `i` scan ONLY `j > i` directly.
-        let band_tables: Vec<BandTable> = (0..bands)
+        // Flat intrusive singly-linked bucket chains (`next[i]` points directly to the next `j > i`
+        // in the same band bucket, eliminating all per-bucket `Vec<u32>` allocations!).
+        let band_next: Vec<Vec<u32>> = (0..bands)
             .into_par_iter()
             .map(|band| {
                 let offset = band * rows;
-                let mut sig_to_bucket: HashMap<[u64; 4], u32, BandBuildHasher> =
+                let mut sig_to_head: HashMap<BandKey, u32, BandBuildHasher> =
                     HashMap::with_capacity_and_hasher(n, BandBuildHasher);
-                let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(n);
-                let mut membership: Vec<(u32, u32)> = Vec::with_capacity(n);
+                let mut next = vec![u32::MAX; n];
 
-                for (idx, item) in eligible.iter().enumerate() {
+                for idx in (0..n).rev() {
                     let mut key = [0u64; 4];
-                    key[..rows].copy_from_slice(&item.minhash[offset..(offset + rows)]);
-                    let bucket_id = match sig_to_bucket.get(&key) {
-                        Some(&bid) => bid,
-                        None => {
-                            let bid = buckets.len() as u32;
-                            sig_to_bucket.insert(key, bid);
-                            buckets.push(Vec::new());
-                            bid
-                        }
-                    };
-                    let bucket = &mut buckets[bucket_id as usize];
-                    let pos = bucket.len() as u32;
-                    bucket.push(idx as u32);
-                    membership.push((bucket_id, pos));
+                    key[..rows].copy_from_slice(&eligible[idx].minhash[offset..(offset + rows)]);
+                    if let Some(prev_head) = sig_to_head.insert(BandKey(key), idx as u32) {
+                        next[idx] = prev_head;
+                    }
                 }
-                BandTable {
-                    buckets,
-                    membership,
-                }
+                next
             })
             .collect();
 
@@ -1106,15 +1137,12 @@ pub fn detect_clone_families(
                     let len_i = eligible[i].exact_shingle_count;
                     let mut row_matches: Vec<(usize, f64, f64)> = Vec::new();
 
-                    for table in &band_tables {
-                        let (bucket_id, pos) = table.membership[i];
-                        let bucket = &table.buckets[bucket_id as usize];
-                        let start = (pos as usize) + 1;
-                        if start >= bucket.len() {
-                            continue;
-                        }
-                        for &j_u32 in &bucket[start..] {
+                    for next_chain in &band_next {
+                        let mut j_u32 = next_chain[i];
+                        while j_u32 != u32::MAX {
                             let j = j_u32 as usize;
+                            j_u32 = next_chain[j];
+
                             let word = j >> 6;
                             let mask = 1u64 << (j & 63);
                             if (seen_bits[word] & mask) != 0 {
@@ -1170,24 +1198,29 @@ pub fn detect_clone_families(
     // Apply union-find strictly in deterministic ascending `(i, j)` order.
     for (i, row) in matched_rows.into_iter().enumerate() {
         for (j, jac, mh) in row {
-            pair_jaccard.insert((i, j), jac);
-            pair_minhash.insert((i, j), mh);
+            pair_sims.insert((i, j), (jac, mh));
             uf_union(&mut parent, i, j);
         }
     }
 
-    // Group indices by root cluster.
-    let mut clusters_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Group indices by root cluster without BTreeMap overhead (preserving deterministic root order).
+    let mut root_to_cluster = vec![u32::MAX; n];
+    let mut cluster_list: Vec<Vec<usize>> = Vec::new();
     for i in 0..n {
         let root = uf_find(&mut parent, i);
-        clusters_map.entry(root).or_default().push(i);
+        let c_idx = root_to_cluster[root];
+        if c_idx == u32::MAX {
+            root_to_cluster[root] = cluster_list.len() as u32;
+            cluster_list.push(vec![i]);
+        } else {
+            cluster_list[c_idx as usize].push(i);
+        }
     }
-    let cluster_list: Vec<Vec<usize>> = clusters_map.into_values().collect();
 
-    // Compute canonical `family_hash` for all clusters in parallel while preserving exact order.
+    // Compute canonical `family_hash` for all clusters in parallel using O(1) `computed_fps` indexing.
     let family_hashes: Vec<String> = cluster_list
         .par_iter()
-        .map(|members| compute_family_hash(members, &eligible, &fingerprints))
+        .map(|members| compute_family_hash(members, &eligible, &computed_fps))
         .collect();
 
     let mut sbm_clone_families = Vec::with_capacity(n);
@@ -1235,18 +1268,19 @@ pub fn detect_clone_families(
                     } else {
                         (other_idx, unguarded_idx)
                     };
-                    let jac = pair_jaccard
-                        .get(&key)
-                        .copied()
-                        .unwrap_or_else(|| eval_exact_jaccard(unguarded_idx, other_idx));
-                    if jac > best_jac {
-                        best_jac = jac;
-                        best_mh = pair_minhash.get(&key).copied().unwrap_or_else(|| {
+                    let (jac, mh) = match pair_sims.get(&key) {
+                        Some(&(j, m)) => (j, m),
+                        None => (
+                            eval_exact_jaccard(unguarded_idx, other_idx),
                             minhash_similarity(
                                 &eligible[unguarded_idx].minhash,
                                 &eligible[other_idx].minhash,
-                            )
-                        });
+                            ),
+                        ),
+                    };
+                    if jac > best_jac {
+                        best_jac = jac;
+                        best_mh = mh;
                     }
                 }
 
@@ -1272,6 +1306,12 @@ pub fn detect_clone_families(
     });
     drift_findings.sort_by(|a, b| a.fn_missing_barrier.cmp(&b.fn_missing_barrier));
 
+    // `computed_fps` is already sorted in strictly ascending `fn_id` order.
+    let fingerprints: BTreeMap<String, FunctionFingerprint> = computed_fps
+        .into_iter()
+        .map(|fp| (fp.fn_id.clone(), fp))
+        .collect();
+
     CloneAnalysisResult {
         sbm_clone_families,
         drift_findings,
@@ -1282,16 +1322,29 @@ pub fn detect_clone_families(
 fn compute_family_hash(
     members: &[usize],
     eligible: &[EligibleFunction<'_>],
-    fingerprints: &BTreeMap<String, FunctionFingerprint>,
+    computed_fps: &[FunctionFingerprint],
 ) -> String {
-    // Count shingle frequencies across cluster members and hash consensus shingles (appearing in
-    // >= 50% of members, or all shingles if singleton) for commit-stable family identity.
-    let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
-    for &idx in members {
-        if let Some(fp) = fingerprints.get(&eligible[idx].input.fn_id) {
-            for s in &fp.shingles {
-                *freq.entry(s.as_str()).or_insert(0) += 1;
+    // Fast path for singleton clusters: `fp.shingles` is already deduplicated & sorted!
+    if members.len() == 1 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ironforge.clone_family.v1\0");
+        let fp = &computed_fps[eligible[members[0]].fp_idx];
+        for (idx, s) in fp.shingles.iter().enumerate() {
+            if idx > 0 {
+                hasher.update(b"\n");
             }
+            hasher.update(s.as_bytes());
+        }
+        return format!("blake3:{}", hex::encode(hasher.finalize().as_bytes()));
+    }
+
+    // Count shingle frequencies across cluster members and hash consensus shingles (appearing in
+    // >= 50% of members, or all shingles if none reach 50%) for commit-stable family identity.
+    let mut freq: HashMap<&str, usize, BandBuildHasher> = HashMap::with_hasher(BandBuildHasher);
+    for &idx in members {
+        let fp = &computed_fps[eligible[idx].fp_idx];
+        for s in &fp.shingles {
+            *freq.entry(s.as_str()).or_insert(0) += 1;
         }
     }
     let min_support = members.len().div_ceil(2).max(1);
@@ -1304,8 +1357,15 @@ fn compute_family_hash(
         consensus = freq.keys().copied().collect();
     }
     consensus.sort_unstable();
-    let payload = format!("ironforge.clone_family.v1\0{}", consensus.join("\n"));
-    blake3_digest(payload.as_bytes())
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ironforge.clone_family.v1\0");
+    for (idx, s) in consensus.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(s.as_bytes());
+    }
+    format!("blake3:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {

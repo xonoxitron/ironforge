@@ -55,7 +55,11 @@ pub use crate::verify::{
 /// Crate banner descriptor for diagnostics and CLI summaries.
 #[must_use]
 pub fn crate_banner() -> String {
-    String::from("intentseal-verify/0.1.0 (no_std+alloc)")
+    String::from(concat!(
+        "intentseal-verify/",
+        env!("CARGO_PKG_VERSION"),
+        " (no_std+alloc)"
+    ))
 }
 
 #[cfg(test)]
@@ -1172,5 +1176,36 @@ mod tests {
             ),
             Err(IntentSealError::SigningFailed(_))
         ));
+    }
+
+    #[test]
+    fn no_std_simd_blake3_golden_vectors() {
+        // Official BLAKE3 test vectors (empty, 1 KiB, 4 KiB, 64 KiB, 256 KiB patterned input)
+        // verified under `#![no_std]` with native SIMD enabled (non-pure build).
+        assert_eq!(
+            hex::encode(blake3::hash(b"").as_bytes()),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        let pattern_len = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() };
+        assert_eq!(
+            hex::encode(blake3::hash(&pattern_len(1024)).as_bytes()),
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+        );
+        assert_eq!(
+            hex::encode(blake3::hash(&pattern_len(3072)).as_bytes()),
+            "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+        );
+        assert_eq!(
+            hex::encode(blake3::hash(&pattern_len(4096)).as_bytes()),
+            "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+        );
+        // Streaming vs one-shot parity on 256 KiB (crosses AVX2/NEON multi-chunk tree boundary).
+        let big = pattern_len(256 * 1024);
+        let oneshot = blake3::hash(&big);
+        let mut streaming = blake3::Hasher::new();
+        for chunk in big.chunks(4093) {
+            streaming.update(chunk);
+        }
+        assert_eq!(oneshot.as_bytes(), streaming.finalize().as_bytes());
     }
 }

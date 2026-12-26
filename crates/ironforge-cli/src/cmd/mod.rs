@@ -6,6 +6,7 @@ pub mod cra_report;
 pub mod demo;
 pub mod doctor;
 pub mod lock;
+pub mod sbom;
 pub mod scan;
 pub mod seal;
 pub mod verify;

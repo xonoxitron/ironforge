@@ -1,32 +1,38 @@
 //! Brownfield Polyglot Security-Boundary Manifest (`SBM/v1`) Extractor (`extractor/`).
 //!
-//! Deterministic, zero-LLM static scanner extracting security-boundary entities and call graphs
-//! from polyglot repositories across CPU cores via `rayon` with bit-for-bit identical ordering:
+//! Deterministic, zero-LLM static scanner extracting security-boundary entities, cross-file
+//! import/alias bindings, and call graphs from polyglot repositories across CPU cores via
+//! `rayon` with bit-for-bit identical ordering:
 //! - **HTTP / API / MCP Routes & Auth Barriers:** Python (FastAPI/Flask/Django/MCP),
 //!   TypeScript/JavaScript (Express/Fastify/Next.js/MCP), Rust (Axum/Actix/MCP),
-//!   Go (`net/http`/Gin/Echo/Chi), and OpenAPI/Swagger YAML & JSON specs.
+//!   Go (`net/http`/Gin/Echo/Chi), Java/Kotlin (Spring Boot/JAX-RS), C/C++, OpenAPI/Swagger
+//!   YAML & JSON specs, Terraform HCL, and Kubernetes YAML.
 //! - **Tier-0 / Tier-1 / Tier-2 Sinks:** IAM/cloud policy mutations (`aws:iam:*`, `AssumeRole`,
 //!   Terraform `aws_iam_policy*`, K8s `ClusterRoleBinding`, `privileged: true`), SQL raw queries
 //!   & financial ledger writes, shell/command execution (`subprocess`, `child_process`,
-//!   `Command::new`, `os.system`, `exec.Command`), secrets/env reads, external network egress
-//!   (`fetch`, `requests`, `reqwest`, `curl`), and dynamic/opaque escapes (`eval`, `exec`,
-//!   `Function(`, `getattr`, `reflect`).
+//!   `Command::new`, `os.system`, `exec.Command`, `ProcessBuilder`, `Runtime.getRuntime().exec`,
+//!   `InitialContext.lookup`, `system`, `popen`, `execve`/`execvp`/`execl`), secrets/env reads,
+//!   external network egress (`fetch`, `requests`, `reqwest`, `curl`, `HttpClient.newHttpClient`),
+//!   and dynamic/opaque escapes (`eval`, `exec`, `Function(`, `getattr`, `reflect`, `dlopen`,
+//!   `dlsym`).
 //! - **Canonical Auth-Barrier Digest Calculation:** Computes whitespace- and comment-insensitive
 //!   BLAKE3 digests over barrier bodies so semantic weakening (`is_admin && mfa_ok` ->
 //!   `is_admin || true`) deterministically flips the barrier digest while benign reformatting does
 //!   not.
 
 mod iac_openapi;
+pub mod imports;
+mod jvm_cpp;
 mod python;
 mod rust_go;
 mod sanitizer;
 mod sinks;
 mod ts_js;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ironforge_protocol::{blake3_digest, SbmBarrier, SbmEntry, SbmOpaqueEscape, SbmSink};
@@ -39,6 +45,9 @@ use self::iac_openapi::{
     looks_like_k8s, looks_like_openapi, scan_k8s_yaml, scan_openapi_json, scan_openapi_yaml,
     scan_terraform,
 };
+pub use self::imports::FileImport;
+use self::imports::{qualified_module_spec, RepoFileIndex};
+use self::jvm_cpp::{scan_c_cpp, scan_jvm};
 use self::python::scan_python;
 use self::rust_go::{scan_go, scan_rust};
 use self::sanitizer::SanitizedLine;
@@ -48,7 +57,8 @@ use self::sinks::{
     has_async_produce_verb,
 };
 use self::ts_js::scan_ts_js;
-use crate::clones::{tokenize_canonical, FunctionCloneInput};
+use crate::clones::{strip_comments_cow, tokenize_borrowed, FunctionCloneInput};
+use crate::datalog::FxBuildHasher;
 use crate::error::LedgerError;
 
 /// Canonical trust-zone tag for externally reachable HTTP, API, Ingress, and MCP entrypoints.
@@ -74,6 +84,10 @@ pub enum SourceLanguage {
     Terraform,
     /// Kubernetes manifest YAML (`.yaml`, `.yml`).
     KubernetesYaml,
+    /// Java or Kotlin (`.java`, `.kt`).
+    JavaKotlin,
+    /// C or C++ (`.c`, `.cc`, `.cpp`, `.h`, `.hpp`).
+    CCpp,
 }
 
 /// Granular sink category complementing [`ironforge_protocol::SinkTier`].
@@ -119,6 +133,9 @@ pub struct ExtractOptions {
     pub max_files: usize,
     /// Whether to include test files (`*_test.go`, `*.test.ts`, `test_*.py`, `tests/`).
     pub include_test_files: bool,
+    /// Optional directory for incremental content-addressed BLAKE3 caching (`None` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
 }
 
 const fn default_max_extract_files() -> usize {
@@ -143,6 +160,7 @@ impl Default for ExtractOptions {
             max_file_bytes: 2 * 1024 * 1024,
             max_files: DEFAULT_MAX_EXTRACT_FILES,
             include_test_files: false,
+            cache_dir: None,
         }
     }
 }
@@ -268,21 +286,22 @@ impl ExtractedGraph {
     /// functions when `include_all_functions` is `true`).
     #[must_use]
     pub fn clone_inputs(&self, include_all_functions: bool) -> Vec<FunctionCloneInput> {
-        let mut entry_guarded_nodes: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut entry_guarded_nodes: HashMap<&str, Vec<&str>, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.entry_bindings.len(), FxBuildHasher);
         for binding in &self.entry_bindings {
             if !binding.barrier_ids.is_empty() {
                 let list = entry_guarded_nodes
                     .entry(binding.handler_node_id.as_str())
                     .or_default();
                 for bid in &binding.barrier_ids {
-                    if !list.contains(bid) {
-                        list.push(bid.clone());
+                    if !list.contains(&bid.as_str()) {
+                        list.push(bid.as_str());
                     }
                 }
             }
         }
 
-        let barrier_id_to_name: BTreeMap<&str, &str> = self
+        let barrier_id_to_name: HashMap<&str, &str, FxBuildHasher> = self
             .barriers
             .iter()
             .map(|b| (b.barrier.id.as_str(), b.name.as_str()))
@@ -294,12 +313,12 @@ impl ExtractedGraph {
             .map(|f| {
                 let route_barriers = entry_guarded_nodes
                     .get(f.id.as_str())
-                    .cloned()
-                    .unwrap_or_default();
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let has_barrier = !f.attached_barriers.is_empty() || !route_barriers.is_empty();
                 let mut barrier_names = f.barrier_names.clone();
-                for bid in &route_barriers {
-                    if let Some(&name) = barrier_id_to_name.get(bid.as_str()) {
+                for &bid in route_barriers {
+                    if let Some(&name) = barrier_id_to_name.get(bid) {
                         barrier_names.push(name.to_string());
                     }
                 }
@@ -323,9 +342,17 @@ impl ExtractedGraph {
 /// change (e.g., `is_admin && mfa_ok` -> `is_admin || true`) immediately alters the digest.
 #[must_use]
 pub fn compute_barrier_ast_digest(source: &str) -> String {
-    let tokens = tokenize_canonical(source);
-    let normalized = format!("ironforge.barrier_ast.v1\0{}", tokens.join(" "));
-    blake3_digest(normalized.as_bytes())
+    let stripped = strip_comments_cow(source);
+    let tokens = tokenize_borrowed(stripped.as_ref());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ironforge.barrier_ast.v1\0");
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b" ");
+        }
+        hasher.update(tok.as_bytes());
+    }
+    format!("blake3:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
 /// Computes the canonical BLAKE3 digest for an optional barrier policy artifact (`"blake3:<64-hex>"`).
@@ -333,9 +360,17 @@ pub fn compute_barrier_ast_digest(source: &str) -> String {
 pub fn compute_barrier_policy_digest(policy_source: Option<&str>) -> String {
     match policy_source {
         Some(src) if !src.trim().is_empty() => {
-            let tokens = tokenize_canonical(src);
-            let normalized = format!("ironforge.barrier_policy.v1\0{}", tokens.join(" "));
-            blake3_digest(normalized.as_bytes())
+            let stripped = strip_comments_cow(src);
+            let tokens = tokenize_borrowed(stripped.as_ref());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"ironforge.barrier_policy.v1\0");
+            for (idx, tok) in tokens.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b" ");
+                }
+                hasher.update(tok.as_bytes());
+            }
+            format!("blake3:{}", hex::encode(hasher.finalize().as_bytes()))
         }
         _ => blake3_digest(b"ironforge.barrier_policy.v1\0none"),
     }
@@ -358,25 +393,31 @@ pub(crate) fn is_supported_ext(ext_lower: &str) -> bool {
             | "yaml"
             | "yml"
             | "json"
+            | "java"
+            | "kt"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
     )
 }
 
-/// Scans a repository directory deterministically in parallel across CPU cores and returns an
-/// [`ExtractedGraph`] whose output is 100% bit-for-bit identical regardless of thread count.
-pub fn extract_repository(
+/// Walks `repo_root` deterministically without redundant serial `stat` syscalls, enforcing
+/// `ignore_dirs`, `max_files`, supported extension pre-filtering, and `include_test_files`.
+pub(crate) fn collect_repo_file_paths(
     repo_root: &Path,
-    commit_sha: impl Into<String>,
     options: &ExtractOptions,
-) -> Result<ExtractedGraph, LedgerError> {
+) -> Result<Vec<(String, PathBuf, String)>, LedgerError> {
     if !repo_root.exists() || !repo_root.is_dir() {
         return Err(LedgerError::InvalidRepoPath(
             repo_root.display().to_string(),
         ));
     }
 
-    let ignore_set: BTreeSet<&str> = options.ignore_dirs.iter().map(String::as_str).collect();
+    let ignore_set: HashSet<&str, FxBuildHasher> =
+        options.ignore_dirs.iter().map(String::as_str).collect();
     let mut paths = Vec::new();
-    let max_bytes_u64 = options.max_file_bytes as u64;
     let mut visited_files: usize = 0;
 
     for entry in WalkDir::new(repo_root)
@@ -411,18 +452,13 @@ pub fn extract_repository(
             )));
         }
         let path = entry.path();
-        // Pre-filter unsupported extensions BEFORE calling stat or opening files!
+        // Pre-filter unsupported extensions BEFORE opening or statting files!
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
         let ext_lower = ext.to_ascii_lowercase();
         if !is_supported_ext(&ext_lower) {
             continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if meta.file_type().is_symlink() || meta.len() > max_bytes_u64 {
-                continue;
-            }
         }
         let rel = path
             .strip_prefix(repo_root)
@@ -437,6 +473,35 @@ pub fn extract_repository(
 
     // Sort paths deterministically for bit-for-bit reproducible manifests.
     paths.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(paths)
+}
+
+/// Scans a repository directory deterministically in parallel across CPU cores and returns an
+/// [`ExtractedGraph`] whose output is 100% bit-for-bit identical regardless of thread count.
+///
+/// When `options.cache_dir` is `Some(...)`, transparently routes through the content-addressed
+/// BLAKE3 incremental cache ([`crate::cache::extract_repository_cached`]).
+pub fn extract_repository(
+    repo_root: &Path,
+    commit_sha: impl Into<String>,
+    options: &ExtractOptions,
+) -> Result<ExtractedGraph, LedgerError> {
+    let commit_sha = commit_sha.into();
+    if options.cache_dir.is_some() {
+        let (graph, _stats) =
+            crate::cache::extract_repository_cached(repo_root, commit_sha, options)?;
+        return Ok(graph);
+    }
+    extract_repository_cold(repo_root, commit_sha, options)
+}
+
+pub(crate) fn extract_repository_cold(
+    repo_root: &Path,
+    commit_sha: String,
+    options: &ExtractOptions,
+) -> Result<ExtractedGraph, LedgerError> {
+    let paths = collect_repo_file_paths(repo_root, options)?;
+    let max_bytes_u64 = options.max_file_bytes as u64;
 
     // Extract files in parallel; `rayon::IndexedParallelIterator::collect()` preserves exact input order.
     let outputs: Vec<Option<FileExtractOutput>> = paths
@@ -447,7 +512,7 @@ pub fn extract_repository(
         })
         .collect();
 
-    let mut ctx = ExtractorState::new(commit_sha.into());
+    let mut ctx = ExtractorState::new(commit_sha);
     for out in outputs.into_iter().flatten() {
         ctx.merge_file_output(out);
     }
@@ -455,7 +520,7 @@ pub fn extract_repository(
     Ok(ctx.finalize())
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_regular_file_bytes_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > max_bytes {
         return None;
@@ -473,6 +538,11 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     if (bytes.len() as u64) > max_bytes {
         return None;
     }
+    Some(bytes)
+}
+
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_file_bytes_bounded(path, max_bytes)?;
     String::from_utf8(bytes).ok()
 }
 
@@ -521,6 +591,7 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
             .is_some_and(|name| name.starts_with("test_") && name.ends_with(".py"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingRoute {
     pub(crate) entry: SbmEntry,
     pub(crate) handler_name: Option<String>,
@@ -529,53 +600,62 @@ pub(crate) struct PendingRoute {
     pub(crate) file: String,
 }
 
-struct FileExtractOutput {
-    pending_routes: Vec<PendingRoute>,
-    barriers: Vec<ExtractedBarrierDetail>,
-    sinks: Vec<ExtractedSinkDetail>,
-    functions: Vec<ExtractedFunction>,
-    opaque_escapes: Vec<SbmOpaqueEscape>,
-    node_escapes: Vec<(String, String)>,
-    files_scanned: usize,
-}
-
-pub(crate) struct FileExtractor {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileExtractOutput {
+    pub(crate) rel_path: String,
     pub(crate) pending_routes: Vec<PendingRoute>,
     pub(crate) barriers: Vec<ExtractedBarrierDetail>,
     pub(crate) sinks: Vec<ExtractedSinkDetail>,
     pub(crate) functions: Vec<ExtractedFunction>,
     pub(crate) opaque_escapes: Vec<SbmOpaqueEscape>,
     pub(crate) node_escapes: Vec<(String, String)>,
+    pub(crate) imports: Vec<FileImport>,
     pub(crate) files_scanned: usize,
-    seen_sink_ids: BTreeSet<String>,
-    seen_barrier_ids: BTreeSet<String>,
-    seen_escape_ids: BTreeSet<String>,
+}
+
+pub(crate) struct FileExtractor {
+    pub(crate) rel_path: String,
+    pub(crate) pending_routes: Vec<PendingRoute>,
+    pub(crate) barriers: Vec<ExtractedBarrierDetail>,
+    pub(crate) sinks: Vec<ExtractedSinkDetail>,
+    pub(crate) functions: Vec<ExtractedFunction>,
+    pub(crate) opaque_escapes: Vec<SbmOpaqueEscape>,
+    pub(crate) node_escapes: Vec<(String, String)>,
+    pub(crate) imports: Vec<FileImport>,
+    pub(crate) files_scanned: usize,
+    seen_sink_ids: HashSet<String, FxBuildHasher>,
+    seen_barrier_ids: HashSet<String, FxBuildHasher>,
+    seen_escape_ids: HashSet<String, FxBuildHasher>,
 }
 
 impl FileExtractor {
-    fn new() -> Self {
+    fn new(rel: &str) -> Self {
         Self {
+            rel_path: rel.to_string(),
             pending_routes: Vec::new(),
             barriers: Vec::new(),
             sinks: Vec::new(),
             functions: Vec::new(),
             opaque_escapes: Vec::new(),
             node_escapes: Vec::new(),
+            imports: Vec::new(),
             files_scanned: 0,
-            seen_sink_ids: BTreeSet::new(),
-            seen_barrier_ids: BTreeSet::new(),
-            seen_escape_ids: BTreeSet::new(),
+            seen_sink_ids: HashSet::with_hasher(FxBuildHasher),
+            seen_barrier_ids: HashSet::with_hasher(FxBuildHasher),
+            seen_escape_ids: HashSet::with_hasher(FxBuildHasher),
         }
     }
 
     fn into_output(self) -> FileExtractOutput {
         FileExtractOutput {
+            rel_path: self.rel_path,
             pending_routes: self.pending_routes,
             barriers: self.barriers,
             sinks: self.sinks,
             functions: self.functions,
             opaque_escapes: self.opaque_escapes,
             node_escapes: self.node_escapes,
+            imports: self.imports,
             files_scanned: self.files_scanned,
         }
     }
@@ -655,7 +735,7 @@ impl FileExtractor {
                     }
                 }
 
-                // Detect opaque / dynamic escapes (`eval`, `exec`, `Function(`, `getattr`, `reflect`)
+                // Detect opaque / dynamic escapes (`eval`, `exec`, `Function(`, `getattr`, `reflect`, `dlopen`, `dlsym`)
                 for esc in detect_line_opaque_escapes(trimmed_no_str, raw_line, rel, line_no) {
                     let eid = self.add_escape(esc, Some(&fn_id));
                     if !direct_escapes.contains(&eid) {
@@ -700,8 +780,8 @@ impl FileExtractor {
     }
 }
 
-fn extract_single_file(rel: &str, ext: &str, content: &str) -> FileExtractOutput {
-    let mut state = FileExtractor::new();
+pub(crate) fn extract_single_file(rel: &str, ext: &str, content: &str) -> FileExtractOutput {
+    let mut state = FileExtractor::new(rel);
     match ext {
         "py" => {
             state.files_scanned += 1;
@@ -718,6 +798,14 @@ fn extract_single_file(rel: &str, ext: &str, content: &str) -> FileExtractOutput
         "go" => {
             state.files_scanned += 1;
             scan_go(&mut state, rel, content);
+        }
+        "java" | "kt" => {
+            state.files_scanned += 1;
+            scan_jvm(&mut state, rel, content);
+        }
+        "c" | "cc" | "cpp" | "h" | "hpp" => {
+            state.files_scanned += 1;
+            scan_c_cpp(&mut state, rel, content);
         }
         "tf" => {
             state.files_scanned += 1;
@@ -741,7 +829,7 @@ fn extract_single_file(rel: &str, ext: &str, content: &str) -> FileExtractOutput
     state.into_output()
 }
 
-struct ExtractorState {
+pub(crate) struct ExtractorState {
     commit_sha: String,
     entries: Vec<SbmEntry>,
     pending_routes: Vec<PendingRoute>,
@@ -750,14 +838,16 @@ struct ExtractorState {
     functions: Vec<ExtractedFunction>,
     opaque_escapes: Vec<SbmOpaqueEscape>,
     node_escapes: Vec<(String, String)>,
+    file_imports: Vec<(String, Vec<FileImport>)>,
+    scanned_files: Vec<String>,
     files_scanned: usize,
-    seen_sink_ids: BTreeSet<String>,
-    seen_barrier_ids: BTreeSet<String>,
-    seen_escape_ids: BTreeSet<String>,
+    seen_sink_ids: HashSet<String, FxBuildHasher>,
+    seen_barrier_ids: HashSet<String, FxBuildHasher>,
+    seen_escape_ids: HashSet<String, FxBuildHasher>,
 }
 
 impl ExtractorState {
-    fn new(commit_sha: String) -> Self {
+    pub(crate) fn new(commit_sha: String) -> Self {
         Self {
             commit_sha,
             entries: Vec::new(),
@@ -767,15 +857,23 @@ impl ExtractorState {
             functions: Vec::new(),
             opaque_escapes: Vec::new(),
             node_escapes: Vec::new(),
+            file_imports: Vec::new(),
+            scanned_files: Vec::new(),
             files_scanned: 0,
-            seen_sink_ids: BTreeSet::new(),
-            seen_barrier_ids: BTreeSet::new(),
-            seen_escape_ids: BTreeSet::new(),
+            seen_sink_ids: HashSet::with_hasher(FxBuildHasher),
+            seen_barrier_ids: HashSet::with_hasher(FxBuildHasher),
+            seen_escape_ids: HashSet::with_hasher(FxBuildHasher),
         }
     }
 
-    fn merge_file_output(&mut self, out: FileExtractOutput) {
+    pub(crate) fn merge_file_output(&mut self, out: FileExtractOutput) {
         self.files_scanned += out.files_scanned;
+        if out.files_scanned > 0 && !out.rel_path.is_empty() {
+            self.scanned_files.push(out.rel_path.clone());
+        }
+        if !out.imports.is_empty() {
+            self.file_imports.push((out.rel_path, out.imports));
+        }
         self.pending_routes.extend(out.pending_routes);
         for detail in out.barriers {
             if self.seen_barrier_ids.insert(detail.barrier.id.clone()) {
@@ -796,127 +894,341 @@ impl ExtractorState {
         self.node_escapes.extend(out.node_escapes);
     }
 
-    fn finalize(mut self) -> ExtractedGraph {
-        // Index functions by short name and by (file, name)
-        let mut fn_by_file_name: BTreeMap<(String, String), String> = BTreeMap::new();
-        let mut fn_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in &self.functions {
-            fn_by_file_name.insert((f.file.clone(), f.name.clone()), f.id.clone());
-            fn_by_name
-                .entry(f.name.clone())
-                .or_default()
-                .push(f.id.clone());
+    pub(crate) fn finalize(mut self) -> ExtractedGraph {
+        // Borrowed FxHashMap lookup tables (zero String key clones during finalize!).
+        let mut fn_by_file_name: HashMap<(&str, &str), usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.functions.len(), FxBuildHasher);
+        let mut fn_by_name: HashMap<&str, Vec<usize>, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.functions.len(), FxBuildHasher);
+        for (idx, f) in self.functions.iter().enumerate() {
+            fn_by_file_name.insert((f.file.as_str(), f.name.as_str()), idx);
+            fn_by_name.entry(f.name.as_str()).or_default().push(idx);
         }
 
-        // Index extracted barrier definitions by short name
-        let mut barrier_by_name: BTreeMap<String, String> = BTreeMap::new();
-        for b in &self.barriers {
-            barrier_by_name
-                .entry(b.name.clone())
-                .or_insert_with(|| b.barrier.id.clone());
+        // Index extracted barrier definitions by `(file, name)` and by short `name`.
+        let mut barrier_by_file_name: HashMap<(&str, &str), usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.barriers.len(), FxBuildHasher);
+        let mut barrier_by_name: HashMap<&str, usize, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.barriers.len(), FxBuildHasher);
+        for (idx, b) in self.barriers.iter().enumerate() {
+            barrier_by_file_name.insert((b.file.as_str(), b.name.as_str()), idx);
+            barrier_by_name.entry(b.name.as_str()).or_insert(idx);
         }
 
-        // Helper to resolve or synthesize an external framework barrier ID
-        let resolve_or_synth_barrier = |name: &str,
-                                        file: &str,
-                                        barriers: &mut Vec<ExtractedBarrierDetail>,
-                                        seen: &mut BTreeSet<String>,
-                                        bmap: &mut BTreeMap<String, String>|
-         -> String {
-            if let Some(existing) = bmap.get(name) {
+        // Index file-level imports and build O(1) RepoFileIndex only when imports exist.
+        let has_any_imports = !self.file_imports.is_empty();
+        let mut imports_by_file: HashMap<&str, &[FileImport], FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.file_imports.len(), FxBuildHasher);
+        for (file, imps) in &self.file_imports {
+            imports_by_file.insert(file.as_str(), imps.as_slice());
+        }
+        let file_index = if has_any_imports {
+            Some(RepoFileIndex::build(
+                self.scanned_files
+                    .iter()
+                    .map(String::as_str)
+                    .chain(self.functions.iter().map(|f| f.file.as_str()))
+                    .chain(self.barriers.iter().map(|b| b.file.as_str())),
+            ))
+        } else {
+            None
+        };
+
+        // Helper: resolve a symbol reference (bare or qualified `alias.fn` / `mod::fn`) from
+        // `caller_file` into target function indices using strict 3-tier priority:
+        //   (1) Same-file match
+        //   (2) Explicit import match (no fallback when an import binds the callee!)
+        //   (3) Repo-wide `fn_by_name` fallback ONLY when no conflicting import exists.
+        let resolve_fn_targets = |caller_file: &str, symbol: &str| -> Vec<usize> {
+            let file_imps = imports_by_file.get(caller_file).copied().unwrap_or(&[]);
+
+            if let Some((qual, leaf)) = split_qualified_callee(symbol) {
+                // Qualified call (`alias.func` / `pkg.mod.func` / `mod::func`):
+                // Check explicit import binding for `qual` (or direct Rust `crate::`/`super::`/`self::`).
+                if let Some(ref idx) = file_index {
+                    if qual == "crate"
+                        || qual == "super"
+                        || qual == "self"
+                        || qual.starts_with("crate::")
+                        || qual.starts_with("super::")
+                        || qual.starts_with("self::")
+                    {
+                        let mut matched = Vec::new();
+                        for cand_file in idx.resolve_module_files(caller_file, qual) {
+                            if let Some(&fn_idx) = fn_by_file_name.get(&(cand_file, leaf)) {
+                                matched.push(fn_idx);
+                            }
+                        }
+                        return matched;
+                    }
+
+                    let matching_imps: Vec<&FileImport> = file_imps
+                        .iter()
+                        .filter(|imp| imp.local_name == qual)
+                        .collect();
+                    if !matching_imps.is_empty() {
+                        let mut matched = Vec::new();
+                        for imp in matching_imps {
+                            let eff_spec = qualified_module_spec(imp, caller_file);
+                            for cand_file in idx.resolve_module_files(caller_file, &eff_spec) {
+                                if let Some(&fn_idx) = fn_by_file_name.get(&(cand_file, leaf)) {
+                                    if !matched.contains(&fn_idx) {
+                                        matched.push(fn_idx);
+                                    }
+                                }
+                            }
+                        }
+                        // Explicit import matched `qual` -> NEVER leak to unrelated repo files!
+                        return matched;
+                    }
+                }
+
+                // No import binds `qual` (e.g. `self.helper()`, `obj.method()`, or synthetic fixture):
+                if let Some(&same_idx) = fn_by_file_name.get(&(caller_file, leaf)) {
+                    return vec![same_idx];
+                }
+                if file_imps.iter().any(|imp| imp.local_name == leaf) {
+                    return Vec::new();
+                }
+                return fn_by_name.get(leaf).cloned().unwrap_or_default();
+            }
+
+            // Unqualified bare call (`func`):
+            // Priority 1: Same-file exact match.
+            if let Some(&same_idx) = fn_by_file_name.get(&(caller_file, symbol)) {
+                return vec![same_idx];
+            }
+
+            // Priority 2: Explicit import binding for `symbol`.
+            if let Some(ref idx) = file_index {
+                let matching_imps: Vec<&FileImport> = file_imps
+                    .iter()
+                    .filter(|imp| imp.local_name == symbol)
+                    .collect();
+                if !matching_imps.is_empty() {
+                    let mut matched = Vec::new();
+                    for imp in matching_imps {
+                        let target_name = imp.original_name.as_deref().unwrap_or(symbol);
+                        for cand_file in idx.resolve_module_files(caller_file, &imp.module_spec) {
+                            if let Some(&fn_idx) = fn_by_file_name.get(&(cand_file, target_name)) {
+                                if !matched.contains(&fn_idx) {
+                                    matched.push(fn_idx);
+                                }
+                            }
+                        }
+                    }
+                    // Conflicting/explicit import binding exists -> NEVER fall back to repo-wide!
+                    return matched;
+                }
+
+                // Go dot-import (`import . "mod/pkg"`) check.
+                let dot_imps: Vec<&FileImport> = file_imps
+                    .iter()
+                    .filter(|imp| imp.local_name == ".")
+                    .collect();
+                if !dot_imps.is_empty() {
+                    let mut matched = Vec::new();
+                    for imp in dot_imps {
+                        for cand_file in idx.resolve_module_files(caller_file, &imp.module_spec) {
+                            if let Some(&fn_idx) = fn_by_file_name.get(&(cand_file, symbol)) {
+                                if !matched.contains(&fn_idx) {
+                                    matched.push(fn_idx);
+                                }
+                            }
+                        }
+                    }
+                    if !matched.is_empty() {
+                        return matched;
+                    }
+                }
+            }
+
+            // Priority 3: Repo-wide fallback (only when file has no conflicting import binding).
+            fn_by_name.get(symbol).cloned().unwrap_or_default()
+        };
+
+        // Helper: resolve an existing barrier definition (handling aliased & qualified imports!)
+        let resolve_existing_barrier_idx = |caller_file: &str, symbol: &str| -> Option<usize> {
+            let file_imps = imports_by_file.get(caller_file).copied().unwrap_or(&[]);
+
+            if let Some((qual, leaf)) = split_qualified_callee(symbol) {
+                if let Some(ref idx) = file_index {
+                    if qual == "crate"
+                        || qual == "super"
+                        || qual == "self"
+                        || qual.starts_with("crate::")
+                        || qual.starts_with("super::")
+                        || qual.starts_with("self::")
+                    {
+                        for cand_file in idx.resolve_module_files(caller_file, qual) {
+                            if let Some(&b_idx) = barrier_by_file_name.get(&(cand_file, leaf)) {
+                                return Some(b_idx);
+                            }
+                        }
+                        return None;
+                    }
+                    let matching_imps: Vec<&FileImport> = file_imps
+                        .iter()
+                        .filter(|imp| imp.local_name == qual)
+                        .collect();
+                    if !matching_imps.is_empty() {
+                        for imp in matching_imps {
+                            let eff_spec = qualified_module_spec(imp, caller_file);
+                            for cand_file in idx.resolve_module_files(caller_file, &eff_spec) {
+                                if let Some(&b_idx) = barrier_by_file_name.get(&(cand_file, leaf)) {
+                                    return Some(b_idx);
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                }
+                if let Some(&b_idx) = barrier_by_file_name.get(&(caller_file, leaf)) {
+                    return Some(b_idx);
+                }
+                if file_imps.iter().any(|imp| imp.local_name == leaf) {
+                    return None;
+                }
+                return barrier_by_name.get(leaf).copied();
+            }
+
+            // Priority 1: Same-file barrier match.
+            if let Some(&b_idx) = barrier_by_file_name.get(&(caller_file, symbol)) {
+                return Some(b_idx);
+            }
+
+            // Priority 2: Explicit import / alias barrier match (`from auth import require_admin as guard`).
+            if let Some(ref idx) = file_index {
+                let matching_imps: Vec<&FileImport> = file_imps
+                    .iter()
+                    .filter(|imp| imp.local_name == symbol)
+                    .collect();
+                if !matching_imps.is_empty() {
+                    for imp in matching_imps {
+                        let target_name = imp.original_name.as_deref().unwrap_or(symbol);
+                        for cand_file in idx.resolve_module_files(caller_file, &imp.module_spec) {
+                            if let Some(&b_idx) =
+                                barrier_by_file_name.get(&(cand_file, target_name))
+                            {
+                                return Some(b_idx);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+
+            // Priority 3: Repo-wide barrier fallback.
+            barrier_by_name.get(symbol).copied()
+        };
+
+        // Helper for synthesized external framework barriers (keyed by symbol name).
+        let mut synth_barrier_ids: HashMap<String, String, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        let mut new_synth_barriers: Vec<ExtractedBarrierDetail> = Vec::new();
+        let mut seen_barrier_ids = std::mem::take(&mut self.seen_barrier_ids);
+
+        let mut resolve_or_synth_barrier_id = |caller_file: &str, name: &str| -> String {
+            if let Some(b_idx) = resolve_existing_barrier_idx(caller_file, name) {
+                return self.barriers[b_idx].barrier.id.clone();
+            }
+            let leaf = split_qualified_callee(name).map(|(_, l)| l).unwrap_or(name);
+            if let Some(existing) = synth_barrier_ids.get(leaf) {
                 return existing.clone();
             }
-            let id = format!("barrier::framework::{name}");
-            if seen.insert(id.clone()) {
-                barriers.push(ExtractedBarrierDetail {
+            let id = format!("barrier::framework::{leaf}");
+            if seen_barrier_ids.insert(id.clone()) {
+                new_synth_barriers.push(ExtractedBarrierDetail {
                     barrier: SbmBarrier {
                         id: id.clone(),
                         kind: "FRAMEWORK_AUTH_GUARD".to_string(),
-                        ast_digest: compute_barrier_ast_digest(name),
+                        ast_digest: compute_barrier_ast_digest(leaf),
                         policy_digest: compute_barrier_policy_digest(None),
                     },
-                    name: name.to_string(),
-                    file: file.to_string(),
+                    name: leaf.to_string(),
+                    file: caller_file.to_string(),
                     line: 1,
-                    raw_body: name.to_string(),
+                    raw_body: leaf.to_string(),
                 });
             }
-            bmap.insert(name.to_string(), id.clone());
+            synth_barrier_ids.insert(leaf.to_string(), id.clone());
             id
         };
 
-        // 1. Link call edges and inline barrier calls for every extracted function
-        let mut call_edges_set: BTreeSet<CallEdge> = BTreeSet::new();
-        for f in &mut self.functions {
-            let names_copy = f.barrier_names.clone();
-            for bname in &names_copy {
-                let bid = resolve_or_synth_barrier(
-                    bname,
-                    &f.file,
-                    &mut self.barriers,
-                    &mut self.seen_barrier_ids,
-                    &mut barrier_by_name,
-                );
-                if !f.attached_barriers.contains(&bid) {
-                    f.attached_barriers.push(bid);
+        // 1. Read-only pass over `&self.functions` collecting call edges & barrier attachments
+        //    (keeps borrowed `&str` maps alive with zero String clones!).
+        let mut call_edges_vec: Vec<CallEdge> = Vec::new();
+        let mut fn_barrier_updates: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
+
+        for (fn_idx, f) in self.functions.iter().enumerate() {
+            let mut add_attached: Vec<String> = Vec::new();
+            let mut add_bnames: Vec<String> = Vec::new();
+
+            for bname in &f.barrier_names {
+                let bid = resolve_or_synth_barrier_id(f.file.as_str(), bname.as_str());
+                if !f.attached_barriers.contains(&bid) && !add_attached.contains(&bid) {
+                    add_attached.push(bid);
                 }
             }
 
-            for (callee_name, line_no) in &f.raw_callees {
-                if let Some(bid) = barrier_by_name.get(callee_name) {
-                    if !f.is_barrier_def && !f.attached_barriers.contains(bid) {
-                        f.attached_barriers.push(bid.clone());
+            for (callee_raw, line_no) in &f.raw_callees {
+                let callee_leaf = split_qualified_callee(callee_raw)
+                    .map(|(_, l)| l)
+                    .unwrap_or(callee_raw.as_str());
+
+                if let Some(b_idx) =
+                    resolve_existing_barrier_idx(f.file.as_str(), callee_raw.as_str())
+                {
+                    let bid = self.barriers[b_idx].barrier.id.clone();
+                    if !f.is_barrier_def
+                        && !f.attached_barriers.contains(&bid)
+                        && !add_attached.contains(&bid)
+                    {
+                        add_attached.push(bid);
                     }
-                    if !f.barrier_names.contains(callee_name) {
-                        f.barrier_names.push(callee_name.clone());
+                    if !f.barrier_names.iter().any(|b| b == callee_leaf)
+                        && !add_bnames.iter().any(|b| b == callee_leaf)
+                    {
+                        add_bnames.push(callee_leaf.to_string());
                     }
-                } else if is_barrier_function_name(callee_name) && !f.is_barrier_def {
-                    let bid = resolve_or_synth_barrier(
-                        callee_name,
-                        &f.file,
-                        &mut self.barriers,
-                        &mut self.seen_barrier_ids,
-                        &mut barrier_by_name,
-                    );
-                    if !f.attached_barriers.contains(&bid) {
-                        f.attached_barriers.push(bid);
+                } else if is_barrier_function_name(callee_leaf) && !f.is_barrier_def {
+                    let bid = resolve_or_synth_barrier_id(f.file.as_str(), callee_raw.as_str());
+                    if !f.attached_barriers.contains(&bid) && !add_attached.contains(&bid) {
+                        add_attached.push(bid);
                     }
-                    if !f.barrier_names.contains(callee_name) {
-                        f.barrier_names.push(callee_name.clone());
+                    if !f.barrier_names.iter().any(|b| b == callee_leaf)
+                        && !add_bnames.iter().any(|b| b == callee_leaf)
+                    {
+                        add_bnames.push(callee_leaf.to_string());
                     }
                 }
 
-                if let Some(target_id) = fn_by_file_name.get(&(f.file.clone(), callee_name.clone()))
-                {
-                    if target_id != &f.id {
-                        call_edges_set.insert(CallEdge {
+                for target_idx in resolve_fn_targets(f.file.as_str(), callee_raw.as_str()) {
+                    if target_idx != fn_idx {
+                        call_edges_vec.push(CallEdge {
                             caller: f.id.clone(),
-                            callee: target_id.clone(),
+                            callee: self.functions[target_idx].id.clone(),
                             file: f.file.clone(),
                             line: *line_no,
                         });
                     }
-                } else if let Some(targets) = fn_by_name.get(callee_name) {
-                    for target_id in targets {
-                        if target_id != &f.id {
-                            call_edges_set.insert(CallEdge {
-                                caller: f.id.clone(),
-                                callee: target_id.clone(),
-                                file: f.file.clone(),
-                                line: *line_no,
-                            });
-                        }
-                    }
                 }
+            }
+
+            if !add_attached.is_empty() || !add_bnames.is_empty() {
+                fn_barrier_updates.push((fn_idx, add_attached, add_bnames));
             }
         }
 
-        // 2. Resolve pending routes -> entries & entry_bindings
-        let mut entry_bindings = Vec::new();
-        let mut seen_entry_ids: BTreeSet<String> = BTreeSet::new();
-        let mut handler_ids_marked_route: BTreeSet<String> = BTreeSet::new();
+        // 2. Resolve pending routes -> entries & entry_bindings (while borrowed maps are still alive!)
+        let mut entry_bindings = Vec::with_capacity(self.pending_routes.len());
+        let mut seen_entry_ids: HashSet<String, FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(self.pending_routes.len(), FxBuildHasher);
+        let mut handler_ids_marked_route: HashSet<String, FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(self.pending_routes.len(), FxBuildHasher);
+        let pending_routes = std::mem::take(&mut self.pending_routes);
 
-        for pr in self.pending_routes {
+        for pr in pending_routes {
             let entry_id = pr.entry.id.clone();
             if seen_entry_ids.insert(entry_id.clone()) {
                 self.entries.push(pr.entry);
@@ -925,11 +1237,11 @@ impl ExtractorState {
             let handler_node_id = pr
                 .handler_node_id
                 .or_else(|| {
-                    pr.handler_name.as_ref().and_then(|name| {
-                        fn_by_file_name
-                            .get(&(pr.file.clone(), name.clone()))
-                            .cloned()
-                            .or_else(|| fn_by_name.get(name).and_then(|v| v.first().cloned()))
+                    pr.handler_name.as_deref().and_then(|name| {
+                        resolve_fn_targets(pr.file.as_str(), name)
+                            .into_iter()
+                            .next()
+                            .map(|idx| self.functions[idx].id.clone())
                     })
                 })
                 .unwrap_or_else(|| format!("node::{entry_id}"));
@@ -938,13 +1250,7 @@ impl ExtractorState {
 
             let mut resolved_barriers = Vec::new();
             for bname in &pr.barrier_names {
-                let bid = resolve_or_synth_barrier(
-                    bname,
-                    &pr.file,
-                    &mut self.barriers,
-                    &mut self.seen_barrier_ids,
-                    &mut barrier_by_name,
-                );
+                let bid = resolve_or_synth_barrier_id(pr.file.as_str(), bname.as_str());
                 if !resolved_barriers.contains(&bid) {
                     resolved_barriers.push(bid);
                 }
@@ -956,6 +1262,22 @@ impl ExtractorState {
                 handler_node_id,
                 barrier_ids: resolved_barriers,
             });
+        }
+
+        // Drop borrowed maps before mutating `self.functions` / `self.barriers`.
+        drop(file_index);
+        drop(imports_by_file);
+        drop(barrier_by_name);
+        drop(barrier_by_file_name);
+        drop(fn_by_name);
+        drop(fn_by_file_name);
+
+        self.barriers.extend(new_synth_barriers);
+        for (fn_idx, add_attached, add_bnames) in fn_barrier_updates {
+            self.functions[fn_idx]
+                .attached_barriers
+                .extend(add_attached);
+            self.functions[fn_idx].barrier_names.extend(add_bnames);
         }
 
         // Mark any resolved route handlers as `is_route_handler = true` for clone clustering
@@ -990,6 +1312,9 @@ impl ExtractorState {
         self.node_escapes.sort();
         self.node_escapes.dedup();
 
+        call_edges_vec.sort_unstable();
+        call_edges_vec.dedup();
+
         ExtractedGraph {
             commit_sha: self.commit_sha,
             entries: self.entries,
@@ -997,12 +1322,28 @@ impl ExtractorState {
             barriers: self.barriers,
             sinks: self.sinks,
             functions: self.functions,
-            call_edges: call_edges_set.into_iter().collect(),
+            call_edges: call_edges_vec,
             opaque_escapes: self.opaque_escapes,
             node_escapes: self.node_escapes,
             files_scanned: self.files_scanned,
         }
     }
+}
+
+/// Splits a qualified callee (`"alias.func"` -> `Some(("alias", "func"))`,
+/// `"crate::iam::run"` -> `Some(("crate::iam", "run"))`) or returns `None` for bare names.
+fn split_qualified_callee(callee: &str) -> Option<(&str, &str)> {
+    if let Some((qual, leaf)) = callee.rsplit_once("::") {
+        if !qual.is_empty() && !leaf.is_empty() {
+            return Some((qual, leaf));
+        }
+    }
+    if let Some((qual, leaf)) = callee.rsplit_once('.') {
+        if !qual.is_empty() && !leaf.is_empty() {
+            return Some((qual, leaf));
+        }
+    }
+    None
 }
 
 pub(crate) fn static_regex(

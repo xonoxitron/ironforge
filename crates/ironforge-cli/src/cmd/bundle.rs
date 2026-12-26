@@ -21,16 +21,16 @@ use ironforge_protocol::{
     blake3_digest, blake3_merkle_root, build_eu_cra_dossier, compute_agent_checksum,
     compute_bundle_digest, compute_keyid, compute_mcp_root, evaluate_eu_cra_compliance,
     is_valid_lowercase_hex, sign_bundle_dsse, verify_bundle_dsse, BuildTrustBundlePredicate,
-    BuildTrustBundleStatement, BulkheadHandoff, CaplockHandoff, CognitiveSlsa, CycloneDx16Builder,
-    CycloneDx16Sbom, CycloneDxComponent, CycloneDxProperty, DsseEnvelope, EuCraComplianceReport,
-    ExpectedServiceEdge, KevSymbolEntry, ProofLockRef, ProofLockV1, SbmManifestV1,
-    SharedDaemonProfile, Spdx30AiBom, Spdx30AiBomBuilder, StaticDsseKeyResolver, Subject,
-    BUILD_TRUST_BUNDLE_PREDICATE_V1, CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, IN_TOTO_STATEMENT_V1,
+    BuildTrustBundleStatement, BulkheadHandoff, CaplockHandoff, CognitiveSlsa, CycloneDx16Sbom,
+    DsseEnvelope, EuCraComplianceReport, ExpectedServiceEdge, KevSymbolEntry, ProofLockRef,
+    ProofLockV1, SbmManifestV1, SharedDaemonProfile, Spdx30AiBom, Spdx30AiBomBuilder,
+    StaticDsseKeyResolver, Subject, BUILD_TRUST_BUNDLE_PREDICATE_V1,
+    CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, IN_TOTO_STATEMENT_V1,
 };
 use jiff::Timestamp;
 use serde::Serialize;
-use uuid::Uuid;
 
+use crate::cmd::sbom::{build_cyclonedx_from_dependencies, write_sbom_file};
 use crate::keys;
 use crate::theme;
 
@@ -93,6 +93,11 @@ pub struct BundleCreateArgs {
     /// Output path for the signed DSSE v1.0 `BuildTrustBundle/v1` envelope JSON.
     #[arg(long, default_value = "build-trust-bundle.dsse.json")]
     pub out: PathBuf,
+
+    /// Optional output path to write the exact CycloneDX 1.6 SBOM whose BLAKE3 digest is sealed
+    /// in `predicate.eu_cra_2027_dossier.sbom_ref` / `sbom_digest`.
+    #[arg(long)]
+    pub sbom_out: Option<PathBuf>,
 
     /// Optional coding model digest(s) to record in `cognitive_slsa.allowed_model_digests`.
     #[arg(long = "model-digest")]
@@ -168,6 +173,10 @@ struct BundleCreateJson {
     agent_checksum: String,
     model_id_used: String,
     sbom_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sbom_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sbom_out: Option<String>,
     aibom_ref: String,
     eu_cra_ce_marking_ready: bool,
     elapsed_ms: u128,
@@ -311,48 +320,35 @@ pub fn assemble_bundle_from_repo(
         None
     };
 
-    // 5. Build CycloneDX 1.6 SBOM + SPDX 3.0 AI-BOM + EU CRA 2027 dossier.
+    // 5. Build deterministic CycloneDX 1.6 SBOM + SPDX 3.0 AI-BOM + EU CRA 2027 dossier.
     let now_rfc3339 = Timestamp::now().to_string();
     let product_name = derive_product_name(subject_name, repo_path);
     let product_version = derive_product_version(subject_name);
-    let serial_uuid = Uuid::now_v7().to_string();
 
-    let mut sbom_builder = CycloneDx16Builder::new(
-        product_name.clone(),
-        product_version.clone(),
-        now_rfc3339.clone(),
-        serial_uuid,
-    )
-    .with_root_purl(format!("pkg:oci/{product_name}@{product_version}"))
-    .add_property("pkggate:lock_digest", pkggate.pkggate_lock_digest.clone());
-
+    let built_sbom = build_cyclonedx_from_dependencies(
+        &product_name,
+        &product_version,
+        &now_rfc3339,
+        true,
+        true,
+        &pkggate.dependencies,
+        &pkggate.pkggate_lock_digest,
+    )?;
     let mut kev_symbol_map = Vec::new();
-    for dep in &pkggate.dependencies {
-        let purl = format!(
-            "pkg:{}/{}@{}",
-            dep.ecosystem.as_str(),
-            dep.name,
-            dep.version.trim_start_matches(['^', '~', '=', '>', '<'])
-        );
-        sbom_builder = sbom_builder.add_component(CycloneDxComponent {
-            component_type: "library".to_string(),
-            name: dep.name.clone(),
-            version: dep.version.clone(),
-            purl: Some(purl.clone()),
-            hashes: Vec::new(),
-            properties: vec![CycloneDxProperty {
-                name: "ironforge:source_file".to_string(),
-                value: dep.source_file.clone(),
-            }],
-        });
+    for comp in &built_sbom.sbom.components {
         if kev_symbol_map.len() < 16 {
-            kev_symbol_map.push(KevSymbolEntry {
-                purl,
-                entry_symbols: vec![format!("{}_entry", dep.name.replace(['-', '@', '/'], "_"))],
-            });
+            if let Some(ref purl) = comp.purl {
+                kev_symbol_map.push(KevSymbolEntry {
+                    purl: purl.clone(),
+                    entry_symbols: vec![format!(
+                        "{}_entry",
+                        comp.name.replace(['-', '@', '/'], "_")
+                    )],
+                });
+            }
         }
     }
-    let sbom = sbom_builder.build();
+    let sbom = built_sbom.sbom;
 
     let aibom = Spdx30AiBomBuilder::from_context_lock(
         format!("{product_name}-aibom"),
@@ -536,6 +532,10 @@ fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
     )
     .with_context(|| format!("failed to write DSSE bundle to `{}`", args.out.display()))?;
 
+    if let Some(ref sbom_out_path) = args.sbom_out {
+        write_sbom_file(sbom_out_path, &assembled.sbom)?;
+    }
+
     let elapsed_ms = start.elapsed().as_millis();
     let out_json = BundleCreateJson {
         out_path: args.out.display().to_string(),
@@ -547,6 +547,12 @@ fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
         agent_checksum,
         model_id_used: model_id.to_string(),
         sbom_ref: assembled.statement.predicate.eu_cra_2027_dossier.sbom_ref,
+        sbom_digest: assembled
+            .statement
+            .predicate
+            .eu_cra_2027_dossier
+            .sbom_digest,
+        sbom_out: args.sbom_out.as_ref().map(|p| p.display().to_string()),
         aibom_ref: assembled.statement.predicate.eu_cra_2027_dossier.aibom_ref,
         eu_cra_ce_marking_ready: assembled.eu_cra_report.ce_marking_ready,
         elapsed_ms,

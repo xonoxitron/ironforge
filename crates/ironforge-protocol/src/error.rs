@@ -119,4 +119,8 @@ pub enum ProtocolError {
     /// `ironforge.toml` declarative configuration failed schema or guardrail validation.
     #[error("invalid ironforge.toml configuration: {0}")]
     InvalidConfig(String),
+
+    /// CycloneDX 1.6 SBOM failed deterministic schema or referential-integrity validation.
+    #[error("invalid CycloneDX 1.6 SBOM: {0}")]
+    InvalidSbom(String),
 }

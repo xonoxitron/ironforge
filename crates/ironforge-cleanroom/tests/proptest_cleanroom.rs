@@ -5,23 +5,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use ironforge_cleanroom::pkggate::damerau_levenshtein_reference;
 use ironforge_cleanroom::tr39::scan_text_reference;
 use ironforge_cleanroom::{
     audit_makefile_or_script, audit_repo_ci, audit_repo_packages, audit_workflow_yaml,
-    check_package_name, compute_mcp_tools_list_root, damerau_levenshtein, discover_repo_mcp_pins,
-    extract_changed_paths_from_unified_diff, generate_context_lock, inspect_cargo_lock,
-    inspect_cargo_toml, inspect_package_lock_json, inspect_pyproject_toml, is_bidi_control,
-    is_unicode_tag, is_variation_selector, is_zero_width_or_invisible, load_context_lock,
-    load_pkggate_metadata_file, run_doctor, run_doctor_with_index, sanitize_text, scan_repo_rules,
-    scan_text, verify_context_lock, write_context_lock, CleanroomRepoIndex, ContextLockOptions,
-    DoctorGrade, DoctorOptions, PackageEcosystem, PkgGateFindingKind, PkgGateOptions,
-    QuarantineRuleId, Severity, Tr39Category, CONTEXT_LOCK_FILENAME,
+    check_package_name, compute_mcp_tools_list_root, confusable_ascii_skeleton,
+    damerau_levenshtein, discover_repo_mcp_pins, extract_changed_paths_from_unified_diff,
+    format_codepoint, generate_context_lock, inspect_cargo_lock, inspect_cargo_toml,
+    inspect_go_mod, inspect_package_lock_json, inspect_pyproject_toml, is_bidi_control,
+    is_math_or_fullwidth_confusable, is_unicode_tag, is_variation_selector,
+    is_zero_width_or_invisible, load_context_lock, load_pkggate_metadata_file, run_doctor,
+    run_doctor_with_index, sanitize_text, scan_repo_rules, scan_text, verify_context_lock,
+    write_context_lock, CleanroomError, CleanroomRepoIndex, ContextLockOptions, DoctorGrade,
+    DoctorOptions, PackageEcosystem, ParsedDependency, PkgGateFinding, PkgGateFindingKind,
+    PkgGateOptions, QuarantineRuleId, Severity, Tr39Category, CONTEXT_LOCK_FILENAME,
 };
 use jiff::Timestamp;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use unicode_normalization::UnicodeNormalization as _;
 
 fn write_repo_file(root: &Path, rel: &str, content: &str) {
     let path = root.join(rel);
@@ -998,6 +1002,1071 @@ fn unit_single_walk_doctor_and_additive_builders_parity() {
             rep.context_drift.as_ref().is_some_and(|d| d.in_sync),
             "v0.1.0 context.lock wire drift detected: {:?}",
             rep.context_drift
+        );
+    }
+}
+
+// ============================================================================
+// IRONFORGE v0.3.0 Exhaustive Parity, Proptest Fuzzers & Enterprise Tests (+17)
+// ============================================================================
+
+/// Exact verbatim copy of the `v0.2.0` `confusable_ascii_skeleton` logic using
+/// `unicode_normalization::UnicodeNormalization::nfkc` for exhaustive 1,112,064-scalar
+/// verification against the `v0.3.0` O(1) L1 page tables.
+fn confusable_ascii_skeleton_v02_reference(ch: char) -> Option<char> {
+    let explicit = match ch {
+        '\u{0430}' => Some('a'),
+        '\u{0432}' => Some('b'),
+        '\u{0441}' => Some('c'),
+        '\u{0501}' => Some('d'),
+        '\u{0435}' => Some('e'),
+        '\u{0261}' => Some('g'),
+        '\u{04BB}' => Some('h'),
+        '\u{0456}' => Some('i'),
+        '\u{0458}' => Some('j'),
+        '\u{043A}' => Some('k'),
+        '\u{04CF}' => Some('l'),
+        '\u{043C}' => Some('m'),
+        '\u{043E}' => Some('o'),
+        '\u{0440}' => Some('p'),
+        '\u{051B}' => Some('q'),
+        '\u{0433}' => Some('r'),
+        '\u{0455}' => Some('s'),
+        '\u{0442}' => Some('t'),
+        '\u{0475}' => Some('v'),
+        '\u{051D}' => Some('w'),
+        '\u{0445}' => Some('x'),
+        '\u{0443}' => Some('y'),
+        '\u{0410}' => Some('A'),
+        '\u{0412}' => Some('B'),
+        '\u{0421}' => Some('C'),
+        '\u{0415}' => Some('E'),
+        '\u{041D}' => Some('H'),
+        '\u{0406}' => Some('I'),
+        '\u{0408}' => Some('J'),
+        '\u{041A}' => Some('K'),
+        '\u{041C}' => Some('M'),
+        '\u{041E}' => Some('O'),
+        '\u{0420}' => Some('P'),
+        '\u{0405}' => Some('S'),
+        '\u{0422}' => Some('T'),
+        '\u{0425}' => Some('X'),
+        '\u{04AE}' => Some('Y'),
+        '\u{0391}' => Some('A'),
+        '\u{0392}' => Some('B'),
+        '\u{0395}' => Some('E'),
+        '\u{0396}' => Some('Z'),
+        '\u{0397}' => Some('H'),
+        '\u{0399}' => Some('I'),
+        '\u{039A}' => Some('K'),
+        '\u{039C}' => Some('M'),
+        '\u{039D}' => Some('N'),
+        '\u{039F}' => Some('O'),
+        '\u{03A1}' => Some('P'),
+        '\u{03A4}' => Some('T'),
+        '\u{03A5}' => Some('Y'),
+        '\u{03A7}' => Some('X'),
+        '\u{03B1}' => Some('a'),
+        '\u{03B5}' => Some('e'),
+        '\u{03B9}' => Some('i'),
+        '\u{03BA}' => Some('k'),
+        '\u{03BD}' => Some('v'),
+        '\u{03BF}' => Some('o'),
+        '\u{03C1}' => Some('p'),
+        '\u{03C2}' => Some('c'),
+        '\u{03C4}' => Some('t'),
+        '\u{03C5}' => Some('u'),
+        '\u{03C7}' => Some('x'),
+        '\u{0578}' => Some('n'),
+        '\u{0585}' => Some('o'),
+        '\u{0131}' => Some('i'),
+        '\u{2113}' => Some('l'),
+        '\u{212A}' => Some('K'),
+        _ => None,
+    };
+    if explicit.is_some() {
+        return explicit;
+    }
+    if is_math_or_fullwidth_confusable(ch) {
+        let mut iter = ch.nfkc();
+        if let Some(first) = iter.next() {
+            if iter.next().is_none() && first.is_ascii_graphic() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+fn sri_reference_parse(sri: &str) -> Option<String> {
+    let mut sha256_hit: Option<String> = None;
+    for tok in sri.split_ascii_whitespace() {
+        let core = tok.split('?').next().unwrap_or(tok);
+        if let Some(b64) = core.strip_prefix("sha512-") {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                if raw.len() == 64 {
+                    return Some(format!("sha512:{}", hex::encode(raw)));
+                }
+            }
+        } else if sha256_hit.is_none() {
+            if let Some(b64) = core.strip_prefix("sha256-") {
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    if raw.len() == 32 {
+                        sha256_hit = Some(format!("sha256:{}", hex::encode(raw)));
+                    }
+                }
+            }
+        }
+    }
+    sha256_hit
+}
+
+fn find_json_key_line_reference(content: &str, target: &str) -> usize {
+    let needle = format!("\"{target}\"");
+    for (idx, line) in content.lines().enumerate() {
+        if let Some(pos) = line.find(&needle) {
+            let after = line[pos + needle.len()..].trim_start();
+            if after.starts_with(':') {
+                return idx + 1;
+            }
+        }
+    }
+    1
+}
+
+/// Independent DOM reference implementation of `inspect_package_lock_json` (using `serde_json::Value`)
+/// used to fuzz-verify 100% parity of the zero-copy typed parser.
+fn inspect_package_lock_dom_reference(
+    file: &str,
+    content: &str,
+) -> Result<(Vec<ParsedDependency>, Vec<PkgGateFinding>), CleanroomError> {
+    let parsed: Value = serde_json::from_str(content).map_err(|source| CleanroomError::Json {
+        context: file.to_string(),
+        source,
+    })?;
+    let mut deps = Vec::new();
+    let mut findings = Vec::new();
+
+    if let Some(packages) = parsed.get("packages").and_then(Value::as_object) {
+        for (pkg_path, entry) in packages {
+            if pkg_path.is_empty() || entry.get("link").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let name = if pkg_path.contains("node_modules/") {
+                pkg_path
+                    .rsplit("node_modules/")
+                    .next()
+                    .unwrap_or(pkg_path)
+                    .to_string()
+            } else if let Some(explicit_name) = entry.get("name").and_then(Value::as_str) {
+                explicit_name.to_string()
+            } else if !pkg_path.contains('/') || pkg_path.starts_with('@') {
+                pkg_path.to_string()
+            } else {
+                continue;
+            };
+            let version = entry
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let is_dev = entry.get("dev").and_then(Value::as_bool).unwrap_or(false);
+            let integrity_hash = entry
+                .get("integrity")
+                .and_then(Value::as_str)
+                .and_then(sri_reference_parse);
+            let line = find_json_key_line_reference(content, pkg_path);
+
+            if entry
+                .get("hasInstallScript")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                findings.push(PkgGateFinding {
+                    kind: PkgGateFindingKind::LifecycleHookRequiresSandbox,
+                    severity: Severity::Medium,
+                    ecosystem: PackageEcosystem::Npm,
+                    package: name.clone(),
+                    version: version.clone(),
+                    file: file.to_string(),
+                    line,
+                    message: format!(
+                        "Locked npm package `{name}@{version}` declares `hasInstallScript: true`"
+                    ),
+                    remediation:
+                        "Run install with `--ignore-scripts` or `wasi-zero-net-no-home` sandbox"
+                            .to_string(),
+                });
+            }
+
+            deps.push(ParsedDependency {
+                ecosystem: PackageEcosystem::Npm,
+                name,
+                version,
+                source_file: file.to_string(),
+                line,
+                is_dev,
+                integrity_hash,
+            });
+        }
+    } else if let Some(v1_deps) = parsed.get("dependencies").and_then(Value::as_object) {
+        let mut stack: Vec<(&serde_json::Map<String, Value>, usize)> = vec![(v1_deps, 0)];
+        while let Some((dep_map, depth)) = stack.pop() {
+            for (name, entry) in dep_map {
+                let version = entry
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*")
+                    .to_string();
+                let is_dev = entry.get("dev").and_then(Value::as_bool).unwrap_or(false);
+                let integrity_hash = entry
+                    .get("integrity")
+                    .and_then(Value::as_str)
+                    .and_then(sri_reference_parse);
+                let line = find_json_key_line_reference(content, name);
+                deps.push(ParsedDependency {
+                    ecosystem: PackageEcosystem::Npm,
+                    name: name.clone(),
+                    version,
+                    source_file: file.to_string(),
+                    line,
+                    is_dev,
+                    integrity_hash,
+                });
+                if depth < 64 {
+                    if let Some(nested) = entry.get("dependencies").and_then(Value::as_object) {
+                        stack.push((nested, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((deps, findings))
+}
+
+/// Independent DOM reference implementation of `inspect_cargo_lock` (using `toml::Value`).
+fn inspect_cargo_lock_dom_reference(
+    file: &str,
+    content: &str,
+) -> Result<Vec<ParsedDependency>, CleanroomError> {
+    let parsed: toml::Value = toml::from_str(content).map_err(|source| CleanroomError::Toml {
+        context: file.to_string(),
+        source,
+    })?;
+    let mut deps = Vec::new();
+    if let Some(packages) = parsed.get("package").and_then(toml::Value::as_array) {
+        for pkg in packages {
+            let Some(tbl) = pkg.as_table() else {
+                continue;
+            };
+            if !tbl.contains_key("source") {
+                continue;
+            }
+            let Some(name) = tbl.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let version = tbl
+                .get("version")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let integrity_hash = tbl
+                .get("checksum")
+                .and_then(toml::Value::as_str)
+                .filter(|c| {
+                    c.len() == 64 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .map(|c| format!("sha256:{c}"));
+            let mut line = 1usize;
+            for (i, raw_line) in content.lines().enumerate() {
+                let t = raw_line.trim();
+                if t == format!("name = \"{name}\"") || t == format!("name = '{name}'") {
+                    line = i + 1;
+                    break;
+                }
+            }
+            deps.push(ParsedDependency {
+                ecosystem: PackageEcosystem::Cargo,
+                name: name.to_string(),
+                version,
+                source_file: file.to_string(),
+                line,
+                is_dev: false,
+                integrity_hash,
+            });
+        }
+    }
+    Ok(deps)
+}
+
+#[test]
+fn tr39_exhaustive_all_1112064_unicode_scalars_confusable_parity() {
+    let mut valid_scalar_count = 0usize;
+    let mut confusable_count = 0usize;
+    for cp in 0u32..=0x10_FFFF {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        valid_scalar_count += 1;
+        let fast = confusable_ascii_skeleton(ch);
+        let reference = confusable_ascii_skeleton_v02_reference(ch);
+        assert_eq!(
+            fast, reference,
+            "O(1) L1 confusable table mismatch at U+{cp:04X} ({ch:?}): fast={fast:?} ref={reference:?}"
+        );
+        if fast.is_some() {
+            confusable_count += 1;
+        }
+    }
+    assert_eq!(
+        valid_scalar_count, 1_112_064,
+        "must verify every single valid Rust Unicode scalar"
+    );
+    // 94 fullwidth + 63 Greek/Cyrillic/Armenian + 702 Math Alnum + 32 Letterlike + 2 misc (0x0131, 0x0261) = 893
+    assert_eq!(confusable_count, 893);
+}
+
+#[test]
+fn tr39_confusable_l1_blocks_and_edge_scalars() {
+    // ASCII never confusable.
+    for b in 0u8..=0x7F {
+        assert_eq!(confusable_ascii_skeleton(b as char), None);
+    }
+    // Fullwidth ASCII boundaries (`0xFF01..=0xFF5E`).
+    assert_eq!(confusable_ascii_skeleton('\u{FF01}'), Some('!'));
+    assert_eq!(confusable_ascii_skeleton('\u{FF21}'), Some('A'));
+    assert_eq!(confusable_ascii_skeleton('\u{FF41}'), Some('a'));
+    assert_eq!(confusable_ascii_skeleton('\u{FF5E}'), Some('~'));
+    assert_eq!(confusable_ascii_skeleton('\u{FF00}'), None);
+    assert_eq!(confusable_ascii_skeleton('\u{FF5F}'), None);
+    // Misc Latin/IPA (`0x0131`, `0x0261`).
+    assert_eq!(confusable_ascii_skeleton('\u{0131}'), Some('i'));
+    assert_eq!(confusable_ascii_skeleton('\u{0261}'), Some('g'));
+    // Math Alnum boundaries (`0x1D400..=0x1D7FF`).
+    assert_eq!(confusable_ascii_skeleton('\u{1D400}'), Some('A'));
+    assert_eq!(confusable_ascii_skeleton('\u{1D7CE}'), Some('0'));
+    assert_eq!(confusable_ascii_skeleton('\u{1D7FF}'), Some('9'));
+    // Letterlike single-ASCII vs multi-char NFKC (`U+2122` TM, `U+2100` a/c).
+    assert_eq!(confusable_ascii_skeleton('\u{2102}'), Some('C'));
+    assert_eq!(confusable_ascii_skeleton('\u{2113}'), Some('l'));
+    assert_eq!(confusable_ascii_skeleton('\u{212A}'), Some('K'));
+    assert_eq!(confusable_ascii_skeleton('\u{2122}'), None);
+    assert_eq!(confusable_ascii_skeleton('\u{2100}'), None);
+}
+
+#[test]
+fn tr39_zero_fmt_codepoint_and_same_column_stable_sort_parity() {
+    for cp in [
+        0x0000u32, 0x0021, 0x007F, 0x0430, 0x202E, 0xFFFF, 0x10000, 0x1D41C, 0xE0061, 0xFFFFF,
+        0x100000, 0x10FFFF,
+    ] {
+        let ch = char::from_u32(cp).expect("valid char");
+        assert_eq!(format_codepoint(ch), format!("U+{cp:04X}"));
+    }
+
+    // Same-column Pass 3 (raw) + Pass 4 (obfuscated) ExternalMarkdownImage tie-breaking
+    // AND stego char inside a mixed-script confusable token (`\u{0430}\u{200B}dmin`).
+    let tricky_cases = [
+        "![a](https://evil.test/1\u{200B}2)\n",
+        "\u{0430}\u{200B}dmin ![x](https://evil.test/p\u{E0061}q)\n",
+        "prefix \u{0430}\u{202E}dm\u{200B}in <img src=\"https://e.test/a\u{FE0F}b\">\n",
+        "\u{FF01}\u{FF3B}x\u{FF3D}\u{FF08}https://evil.test/fw.png\u{FF09}\n",
+    ];
+    for case in tricky_cases {
+        let fast = scan_text("stable.md", case);
+        let reference = scan_text_reference("stable.md", case);
+        assert_eq!(fast, reference, "stable sort parity failed on {case:?}");
+    }
+}
+
+#[test]
+fn tr39_hostile_mixed_ascii_run_skip_and_nfkc_skip_edge_cases() {
+    let cases = [
+        "\u{0430}dmin",
+        "admi\u{0578}",
+        "Привет мир \u{0430}бв Ελληνικά",
+        "a\u{0430}б and a\u{0430}e\u{0301}",
+        "foo\u{200B}bar baz\u{200C}qux",
+        "a\u{200B}\u{0430}dmin",
+        "\u{0430}dmin🦀foo bar\u{202E}baz",
+        "long pure ascii prefix with spaces 0123456789_./$- \u{0430}dmin trailing pure ascii 0123456789",
+        "prefix_with_\u{200B}_middle_tag\u{E0061}\u{E0062}suffix",
+        "cafe\u{0301} pure combining without confusable",
+        "curl\u{200B}\u{FF0D}s \u{1D421}\u{1D42D}\u{1D42D}\u{1D429}s://evil.test/x",
+    ];
+    for case in cases {
+        let fast = scan_text("edge_hostile.md", case);
+        let reference = scan_text_reference("edge_hostile.md", case);
+        assert_eq!(fast, reference, "hostile edge parity mismatch on {case:?}");
+    }
+}
+
+#[test]
+fn tr39_large_128kib_swar_join_clean_and_colon_skip_parity() {
+    let base_no_colon = "Safe instruction line with pure ASCII words and no punctuation tricks.\n";
+    let base_with_colon =
+        "Rule: Validate all external route parameters and RBAC barriers strictly.\n";
+    let base_with_url = "Docs: See https://docs.rs/ironforge for verification guidance.\n";
+
+    let buf_no_colon = base_no_colon.repeat(2_200);
+    let buf_with_colon = base_with_colon.repeat(2_100);
+    let buf_with_url = base_with_url.repeat(2_300);
+    let mut buf_with_img = buf_with_url.clone();
+    buf_with_img.push_str("![leak](https://evil.test/pixel.gif)\n");
+    let mut buf_tail_cr = buf_no_colon.clone();
+    buf_tail_cr.push_str("tail\r\n");
+    let mut buf_tail_unicode = buf_no_colon.clone();
+    buf_tail_unicode.push_str("\u{0430}dmin");
+
+    for (label, buf) in [
+        ("no_colon", &buf_no_colon),
+        ("with_colon", &buf_with_colon),
+        ("with_url", &buf_with_url),
+        ("with_img", &buf_with_img),
+        ("tail_cr", &buf_tail_cr),
+        ("tail_unicode", &buf_tail_unicode),
+    ] {
+        assert!(buf.len() >= 128 * 1024, "{label} must trigger 128 KiB join");
+        let fast = scan_text(label, buf);
+        let reference = scan_text_reference(label, buf);
+        assert_eq!(fast, reference, "128 KiB SWAR parity mismatch on {label}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// v0.3.0 Proptest: SWAR clean + SWAR hostile + per-line local sort + >64 KiB parallel
+    /// chunking matches `scan_text_reference` 100% bit-for-bit.
+    #[test]
+    fn tr39_v03_swar_and_multichunk_matches_reference_proptest(
+        fragments in prop::collection::vec(
+            prop_oneof![
+                tr39_ascii_edge_strategy(),
+                tr39_hostile_fragment_strategy(),
+                Just("a\u{0430}e\u{0301} ![m](https://evil.test/a\u{200B}b)\r\n".to_string()),
+                Just("Rule: pure ascii block without slashes or tags 0123456789\n".to_string()),
+            ],
+            1..20
+        ),
+        scale_over_64k in prop::bool::weighted(0.10),
+    ) {
+        let mut body = fragments.concat();
+        if scale_over_64k && !body.is_empty() {
+            let reps = (68 * 1024 / body.len()).max(2);
+            body = body.repeat(reps);
+        }
+        let fast = scan_text("v03_prop.md", &body);
+        let reference = scan_text_reference("v03_prop.md", &body);
+        prop_assert_eq!(fast, reference);
+    }
+}
+
+fn go_mod_path_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("github.com/gin-gonic/gin".to_string()),
+        Just("golang.org/x/crypto".to_string()),
+        Just("google.golang.org/grpc".to_string()),
+        Just("gopkg.in/yaml.v3".to_string()),
+        Just("github.com/acme/internal-svc".to_string()),
+        Just("github.com/jackc/pgx/v5".to_string()),
+        "[a-z]{3,8}\\.io/[a-z]{2,8}/[a-z0-9\\-]{2,10}",
+    ]
+}
+
+fn go_mod_version_strategy() -> impl Strategy<Value = String> {
+    (0u8..5, 0u8..30, 0u8..20).prop_map(|(maj, min, pat)| format!("v{maj}.{min}.{pat}"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// v0.3.0 Proptest: `inspect_go_mod` never panics on arbitrary text and accurately extracts
+    /// single-line `require`, block `require ( ... )`, `// indirect`, quoted paths, and remote
+    /// `replace` directives while ignoring local path replacements and `exclude` blocks.
+    #[test]
+    fn go_mod_proptest_never_panics_and_structured_roundtrip(
+        single_reqs in prop::collection::vec((go_mod_path_strategy(), go_mod_version_strategy(), any::<bool>(), any::<bool>()), 0..4),
+        block_reqs in prop::collection::vec((go_mod_path_strategy(), go_mod_version_strategy(), any::<bool>(), any::<bool>()), 0..6),
+        replaces in prop::collection::vec((go_mod_path_strategy(), go_mod_path_strategy(), go_mod_version_strategy(), any::<bool>()), 0..3),
+        noise in any::<String>(),
+    ) {
+        // 1. Arbitrary noise never panics and obeys invariants.
+        let noise_deps = inspect_go_mod("go.mod", &noise);
+        for d in &noise_deps {
+            prop_assert_eq!(d.ecosystem, PackageEcosystem::Go);
+            prop_assert!(!d.is_dev);
+            prop_assert!(d.integrity_hash.is_none());
+            prop_assert!(d.line >= 1);
+            prop_assert!(!d.name.is_empty());
+            prop_assert!(!d.version.is_empty());
+        }
+
+        // 2. Structured go.mod exact extraction & line numbers.
+        let mut go_mod = String::from("module github.com/acme/demo\n\ngo 1.23.0\n\n");
+        let mut line_no = 5usize;
+        let mut expected: Vec<(String, String, usize)> = Vec::new();
+
+        for (path, ver, indirect, quoted) in &single_reqs {
+            let p_fmt = if *quoted { format!("\"{path}\"") } else { path.clone() };
+            let ind = if *indirect { " // indirect" } else { "" };
+            go_mod.push_str(&format!("require {p_fmt} {ver}{ind}\n"));
+            expected.push((path.clone(), ver.clone(), line_no));
+            line_no += 1;
+        }
+
+        if !block_reqs.is_empty() {
+            go_mod.push_str("require (\n");
+            line_no += 1;
+            for (path, ver, indirect, backtick) in &block_reqs {
+                let p_fmt = if *backtick { format!("`{path}`") } else { path.clone() };
+                let ind = if *indirect { " // indirect" } else { "" };
+                go_mod.push_str(&format!("\t{p_fmt} {ver}{ind}\n"));
+                expected.push((path.clone(), ver.clone(), line_no));
+                line_no += 1;
+            }
+            go_mod.push_str(")\n");
+            line_no += 1;
+        }
+
+        go_mod.push_str("exclude (\n\tgithub.com/excluded/bad v0.0.1\n)\n");
+        line_no += 3;
+
+        for (old_p, new_p, new_v, is_local) in &replaces {
+            if *is_local {
+                go_mod.push_str(&format!("replace {old_p} => ./local/{}\n", new_p.replace('/', "_")));
+            } else {
+                go_mod.push_str(&format!("replace {old_p} v0.1.0 => {new_p} {new_v} // fork\n"));
+                expected.push((new_p.clone(), new_v.clone(), line_no));
+            }
+            line_no += 1;
+        }
+
+        let parsed = inspect_go_mod("go.mod", &go_mod);
+        let actual: Vec<(String, String, usize)> = parsed
+            .iter()
+            .map(|d| (d.name.clone(), d.version.clone(), d.line))
+            .collect();
+        prop_assert_eq!(actual, expected);
+        prop_assert!(parsed.iter().all(|d| d.ecosystem == PackageEcosystem::Go && !d.is_dev && d.integrity_hash.is_none()));
+    }
+}
+
+#[test]
+fn go_mod_unit_edge_cases_and_repo_discovery() {
+    let content = "\
+module example.com/myservice\r\n\
+\r\n\
+go 1.23\r\n\
+\r\n\
+// Top comment\r\n\
+require github.com/gin-gonic/gin v1.10.0\r\n\
+require ( \"github.com/spf13/cobra\" v1.8.1 ) // inline block\r\n\
+require (\r\n\
+\tgolang.org/x/crypto v0.28.0 // indirect\r\n\
+\t`github.com/gin-gonic/gim` v1.0.0 // typosquat!\r\n\
+)\r\n\
+replace (\r\n\
+\tgithub.com/old/mod => ./vendor/local\r\n\
+\tgithub.com/old/remote v1.0.0 => github.com/evil/go-crypto-helper v1.2.3\r\n\
+)\r\n\
+retract [\r\n\
+\tv0.0.1\r\n\
+]\r\n\
+";
+    let deps = inspect_go_mod("go.mod", content);
+    assert_eq!(deps.len(), 5, "got {deps:?}");
+    assert_eq!(deps[0].name, "github.com/gin-gonic/gin");
+    assert_eq!(deps[0].line, 6);
+    assert!(!deps[0].is_dev);
+    assert_eq!(deps[1].name, "github.com/spf13/cobra");
+    assert_eq!(deps[1].line, 7);
+    assert_eq!(deps[2].name, "golang.org/x/crypto");
+    assert_eq!(deps[2].line, 9);
+    assert!(!deps[2].is_dev); // indirect stays is_dev: false
+    assert_eq!(deps[3].name, "github.com/gin-gonic/gim");
+    assert_eq!(deps[3].line, 10);
+    assert_eq!(deps[4].name, "github.com/evil/go-crypto-helper");
+    assert_eq!(deps[4].version, "v1.2.3");
+    assert_eq!(deps[4].line, 14);
+
+    // End-to-end repo walk + PkgGate audit picks up go.mod automatically!
+    let dir = TempDir::new().expect("tempdir");
+    write_repo_file(dir.path(), "go.mod", content);
+    let idx = CleanroomRepoIndex::walk(dir.path(), &[], &[]).expect("walk");
+    assert_eq!(idx.package_files().len(), 1);
+    assert_eq!(idx.package_files()[0].rel_path, "go.mod");
+
+    let report = audit_repo_packages(dir.path(), &PkgGateOptions::default()).expect("audit");
+    assert_eq!(report.dependencies.len(), 5);
+    assert!(report.findings.iter().any(|f| {
+        f.ecosystem == PackageEcosystem::Go
+            && f.package == "github.com/gin-gonic/gim"
+            && f.kind == PkgGateFindingKind::TyposquatSuspected
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.ecosystem == PackageEcosystem::Go
+            && f.package == "github.com/evil/go-crypto-helper"
+            && f.kind == PkgGateFindingKind::SlopsquatSuspected
+    }));
+}
+
+#[test]
+fn go_ecosystem_purl_type_typosquatting_and_slopsquatting() {
+    assert_eq!(PackageEcosystem::Npm.as_str(), "npm");
+    assert_eq!(PackageEcosystem::PyPi.as_str(), "pypi");
+    assert_eq!(PackageEcosystem::Cargo.as_str(), "cargo");
+    assert_eq!(PackageEcosystem::Go.as_str(), "go");
+
+    assert_eq!(PackageEcosystem::Npm.purl_type(), "npm");
+    assert_eq!(PackageEcosystem::PyPi.purl_type(), "pypi");
+    assert_eq!(PackageEcosystem::Cargo.purl_type(), "cargo");
+    assert_eq!(PackageEcosystem::Go.purl_type(), "golang");
+
+    // Legitimate popular Go modules & versioned /vN suffixes must produce 0 findings.
+    for clean_mod in [
+        "github.com/gin-gonic/gin",
+        "golang.org/x/crypto",
+        "google.golang.org/grpc",
+        "github.com/aws/aws-sdk-go-v2",
+        "github.com/jackc/pgx/v5",
+        "github.com/redis/go-redis/v9",
+        "github.com/acme/internal-service",
+    ] {
+        let f = check_package_name(PackageEcosystem::Go, clean_mod, "go.mod", 1);
+        assert!(
+            f.is_empty(),
+            "unexpected finding for clean Go mod {clean_mod}: {f:?}"
+        );
+    }
+
+    // Go typosquatting detection.
+    for typo_mod in [
+        "github.com/gin-gonic/gim",
+        "golang.org/x/crypt0",
+        "github.com/stretchr/testfiy",
+        "github.com/gin-gonic/gin2",
+    ] {
+        let f = check_package_name(PackageEcosystem::Go, typo_mod, "go.mod", 1);
+        assert!(
+            f.iter()
+                .any(|x| x.kind == PkgGateFindingKind::TyposquatSuspected),
+            "expected typosquat for {typo_mod}, got {f:?}"
+        );
+    }
+
+    // Go slopsquatting detection (structural + known leaf).
+    for slop_mod in [
+        "github.com/evil/go-crypto-helper",
+        "github.com/evil/golang-jwt-helper-v2",
+        "github.com/evil/react-auth-utils-v2",
+    ] {
+        let f = check_package_name(PackageEcosystem::Go, slop_mod, "go.mod", 1);
+        assert!(
+            f.iter()
+                .any(|x| x.kind == PkgGateFindingKind::SlopsquatSuspected),
+            "expected slopsquat for {slop_mod}, got {f:?}"
+        );
+    }
+}
+
+fn sri_strategy() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        Just(None),
+        prop::collection::vec(any::<u8>(), 64).prop_map(|b| {
+            Some(format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(b)
+            ))
+        }),
+        prop::collection::vec(any::<u8>(), 32).prop_map(|b| {
+            Some(format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(b)
+            ))
+        }),
+        (
+            prop::collection::vec(any::<u8>(), 32),
+            prop::collection::vec(any::<u8>(), 64),
+        )
+            .prop_map(|(b256, b512)| {
+                Some(format!(
+                    "sha256-{} sha512-{}",
+                    base64::engine::general_purpose::STANDARD.encode(b256),
+                    base64::engine::general_purpose::STANDARD.encode(b512)
+                ))
+            }),
+        Just(Some("sha1-notSupported==".to_string())),
+        Just(Some("sha512-!!!invalid!!!".to_string())),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// v0.3.0 Proptest: Zero-copy typed `inspect_package_lock_json` matches DOM `serde_json::Value`
+    /// reference 100% identically across v1, v2, v3 lockfiles, nested `node_modules/`, scoped pkgs,
+    /// `link`, `dev`, `hasInstallScript`, SRI `integrity`, and line numbers.
+    #[test]
+    fn package_lock_zero_copy_matches_dom_reference_proptest(
+        is_v1 in any::<bool>(),
+        entries in prop::collection::vec(
+            (
+                prop_oneof!["[a-z]{3,8}", "@[a-z]{2,5}/[a-z]{3,8}"],
+                "[0-9]\\.[0-9]\\.[0-9]",
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                sri_strategy(),
+            ),
+            0..12
+        ),
+    ) {
+        let mut json_str = String::new();
+        if is_v1 {
+            json_str.push_str("{\n  \"name\": \"app\",\n  \"lockfileVersion\": 1,\n  \"dependencies\": {\n");
+            let mut seen = BTreeSet::new();
+            let mut items = Vec::new();
+            for (name, ver, dev, _link, _install, sri) in entries {
+                if seen.insert(name.clone()) {
+                    items.push((name, ver, dev, sri));
+                }
+            }
+            for (idx, (name, ver, dev, sri)) in items.iter().enumerate() {
+                let comma = if idx + 1 < items.len() { "," } else { "" };
+                let sri_field = sri
+                    .as_ref()
+                    .map(|s| format!(", \"integrity\": \"{}\"", s))
+                    .unwrap_or_default();
+                let nested = if idx == 0 && items.len() > 1 {
+                    ", \"dependencies\": { \"nested-sub\": { \"version\": \"0.1.0\", \"dev\": true } }"
+                } else {
+                    ""
+                };
+                json_str.push_str(&format!(
+                    "    \"{name}\": {{ \"version\": \"{ver}\", \"dev\": {dev}, \"resolved\": \"https://registry.npmjs.org/{name}\"{sri_field}{nested} }}{comma}\n"
+                ));
+            }
+            json_str.push_str("  }\n}\n");
+        } else {
+            json_str.push_str("{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n");
+            json_str.push_str("    \"\": { \"name\": \"app\", \"version\": \"1.0.0\" }");
+            let mut seen = BTreeSet::new();
+            for (idx, (name, ver, dev, link, has_install, sri)) in entries.into_iter().enumerate() {
+                let key = if idx % 3 == 0 {
+                    format!("node_modules/outer/node_modules/{name}")
+                } else {
+                    format!("node_modules/{name}")
+                };
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let sri_field = sri
+                    .as_ref()
+                    .map(|s| format!(", \"integrity\": \"{s}\""))
+                    .unwrap_or_default();
+                json_str.push_str(&format!(
+                    ",\n    \"{key}\": {{ \"version\": \"{ver}\", \"dev\": {dev}, \"link\": {link}, \"hasInstallScript\": {has_install}, \"license\": \"MIT\", \"resolved\": \"https://reg/{name}\"{sri_field} }}"
+                ));
+            }
+            json_str.push_str("\n  }\n}\n");
+        }
+
+        let fast = inspect_package_lock_json("package-lock.json", &json_str).expect("zero-copy");
+        let reference =
+            inspect_package_lock_dom_reference("package-lock.json", &json_str).expect("dom ref");
+        prop_assert_eq!(fast, reference);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// v0.3.0 Proptest: Zero-copy typed `inspect_cargo_lock` matches DOM `toml::Value`
+    /// reference 100% identically across external/workspace crates, `checksum` hashes,
+    /// `dependencies` arrays, and line numbers.
+    #[test]
+    fn cargo_lock_zero_copy_matches_dom_reference_proptest(
+        pkgs in prop::collection::vec(
+            (
+                "[a-z][a-z0-9_\\-]{2,12}",
+                "[0-9]\\.[0-9]\\.[0-9]",
+                any::<bool>(),
+                prop_oneof![
+                    Just(None),
+                    prop::collection::vec(any::<u8>(), 32).prop_map(|b| Some(hex::encode(b))),
+                    Just(Some("UPPERCASE_INVALID_HEX_000000000000000000000000000000000000000000".to_string())),
+                    Just(Some("deadbeef".to_string())),
+                ],
+            ),
+            0..12
+        )
+    ) {
+        let mut toml_str = String::from("version = 4\n\n");
+        for (name, ver, has_source, checksum) in pkgs {
+            toml_str.push_str("[[package]]\n");
+            toml_str.push_str(&format!("name = \"{name}\"\n"));
+            toml_str.push_str(&format!("version = \"{ver}\"\n"));
+            if has_source {
+                toml_str.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+            }
+            if let Some(cs) = checksum {
+                toml_str.push_str(&format!("checksum = \"{cs}\"\n"));
+            }
+            toml_str.push_str("dependencies = [\n  \"serde\",\n]\n\n");
+        }
+
+        let fast = inspect_cargo_lock("Cargo.lock", &toml_str).expect("zero-copy cargo lock");
+        let reference =
+            inspect_cargo_lock_dom_reference("Cargo.lock", &toml_str).expect("dom cargo lock");
+        prop_assert_eq!(fast, reference);
+    }
+}
+
+#[test]
+fn pkggate_npm_sri_sha512_sha256_and_multihash_extraction() {
+    let raw512 = [0xABu8; 64];
+    let raw256 = [0xCDu8; 32];
+    let b64_512 = base64::engine::general_purpose::STANDARD.encode(raw512);
+    let b64_256 = base64::engine::general_purpose::STANDARD.encode(raw256);
+    let expected_512 = format!("sha512:{}", hex::encode(raw512));
+    let expected_256 = format!("sha256:{}", hex::encode(raw256));
+
+    let lock = format!(
+        r#"{{
+  "name": "sri-test",
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{ "name": "sri-test", "version": "1.0.0" }},
+    "node_modules/pkg-512": {{ "version": "1.0.0", "integrity": "sha512-{b64_512}" }},
+    "node_modules/pkg-256": {{ "version": "1.0.0", "integrity": "sha256-{b64_256}?opt=1" }},
+    "node_modules/pkg-multi": {{ "version": "1.0.0", "integrity": "sha1-AAAA sha256-{b64_256} sha512-{b64_512}" }},
+    "node_modules/pkg-fallback": {{ "version": "1.0.0", "integrity": "sha512-NOT_VALID_B64 sha256-{b64_256}" }},
+    "node_modules/pkg-short": {{ "version": "1.0.0", "integrity": "sha256-AAAA" }},
+    "node_modules/pkg-sha1": {{ "version": "1.0.0", "integrity": "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=" }}
+  }}
+}}"#
+    );
+
+    let (deps, _) = inspect_package_lock_json("package-lock.json", &lock).expect("parse sri");
+    let by_name: BTreeMap<&str, Option<&str>> = deps
+        .iter()
+        .map(|d| (d.name.as_str(), d.integrity_hash.as_deref()))
+        .collect();
+    assert_eq!(by_name["pkg-512"], Some(expected_512.as_str()));
+    assert_eq!(by_name["pkg-256"], Some(expected_256.as_str()));
+    assert_eq!(by_name["pkg-multi"], Some(expected_512.as_str()));
+    assert_eq!(by_name["pkg-fallback"], Some(expected_256.as_str()));
+    assert_eq!(by_name["pkg-short"], None);
+    assert_eq!(by_name["pkg-sha1"], None);
+
+    // Also verify lockfile v1 SRI extraction.
+    let v1_lock = format!(
+        r#"{{
+  "name": "sri-v1",
+  "lockfileVersion": 1,
+  "dependencies": {{
+    "legacy-pkg": {{ "version": "2.0.0", "integrity": "sha512-{b64_512}" }}
+  }}
+}}"#
+    );
+    let (v1_deps, _) = inspect_package_lock_json("package-lock.json", &v1_lock).expect("v1 sri");
+    assert_eq!(v1_deps.len(), 1);
+    assert_eq!(
+        v1_deps[0].integrity_hash.as_deref(),
+        Some(expected_512.as_str())
+    );
+}
+
+#[test]
+fn pkggate_cargo_lock_checksum_integrity_extraction() {
+    let good_hex = "0123456789abcdef".repeat(4);
+    let upper_hex = "0123456789ABCDEF".repeat(4);
+    let cargo_lock = format!(
+        r#"
+version = 4
+
+[[package]]
+name = "local-crate"
+version = "0.1.0"
+checksum = "{good_hex}"
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{good_hex}"
+
+[[package]]
+name = "bad-upper"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{upper_hex}"
+
+[[package]]
+name = "bad-len"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deadbeef"
+
+[[package]]
+name = "no-checksum"
+version = "0.1.0"
+source = "git+https://github.com/example/repo"
+"#
+    );
+    let deps = inspect_cargo_lock("Cargo.lock", &cargo_lock).expect("parse Cargo.lock");
+    assert_eq!(deps.len(), 4);
+    let by_name: BTreeMap<&str, Option<&str>> = deps
+        .iter()
+        .map(|d| (d.name.as_str(), d.integrity_hash.as_deref()))
+        .collect();
+    assert_eq!(
+        by_name["serde"],
+        Some(format!("sha256:{good_hex}").as_str())
+    );
+    assert_eq!(by_name["bad-upper"], None);
+    assert_eq!(by_name["bad-len"], None);
+    assert_eq!(by_name["no-checksum"], None);
+}
+
+#[test]
+fn pkggate_parsed_dependency_serde_backward_compat_integrity_hash() {
+    // v0.2.0 JSON without `integrity_hash` deserializes cleanly with `None`.
+    let v02_json = r#"{"ecosystem":"cargo","name":"serde","version":"1.0.0","source_file":"Cargo.lock","line":5,"is_dev":false}"#;
+    let dep: ParsedDependency = serde_json::from_str(v02_json).expect("deserialize v0.2 dep");
+    assert_eq!(dep.integrity_hash, None);
+
+    // Serializing with `None` omits `integrity_hash` completely (zero wire drift).
+    let serialized = serde_json::to_string(&dep).expect("serialize");
+    assert!(!serialized.contains("integrity_hash"));
+
+    // Serializing with `Some(...)` preserves `integrity_hash` cleanly.
+    let mut dep_with_hash = dep;
+    dep_with_hash.integrity_hash = Some(format!("sha256:{}", "a".repeat(64)));
+    let serialized_hash = serde_json::to_string(&dep_with_hash).expect("serialize hash");
+    assert!(serialized_hash.contains("integrity_hash"));
+    let roundtrip: ParsedDependency = serde_json::from_str(&serialized_hash).expect("roundtrip");
+    assert_eq!(roundtrip, dep_with_hash);
+}
+
+#[test]
+fn pkggate_parallel_name_check_300_deps_deterministic_parity() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut lock = String::from("{\"name\":\"big\",\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"big\",\"version\":\"1.0.0\"}");
+    for i in 0..320usize {
+        let name = match i {
+            10 => "lodasg".to_string(),
+            120 => "react-auth-utils-v2".to_string(),
+            250 => "allowlisted-typosq".to_string(),
+            251 => "expresss".to_string(),
+            _ => format!("@acme/svc-{i:04}"),
+        };
+        lock.push_str(&format!(
+            ",\n\"node_modules/{name}\": {{\"version\": \"1.0.0\"}}"
+        ));
+    }
+    lock.push_str("\n}}\n");
+    write_repo_file(dir.path(), "package-lock.json", &lock);
+    write_repo_file(
+        dir.path(),
+        "go.mod",
+        "module example.com/big\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgithub.com/gin-gonic/gim v1.0.0\n)\n",
+    );
+
+    let opts = PkgGateOptions::default().with_allowlisted_packages(["expresss".to_string()]);
+    let r1 = audit_repo_packages(dir.path(), &opts).expect("audit 1");
+    let r2 = audit_repo_packages(dir.path(), &opts).expect("audit 2");
+    assert_eq!(
+        r1, r2,
+        "parallel >= 256 name check must be 100% deterministic"
+    );
+    assert_eq!(r1.dependencies.len(), 322);
+    assert!(r1.findings.iter().any(|f| f.package == "lodasg"));
+    assert!(r1
+        .findings
+        .iter()
+        .any(|f| f.package == "react-auth-utils-v2"));
+    assert!(r1
+        .findings
+        .iter()
+        .any(|f| f.package == "github.com/gin-gonic/gim"));
+    assert!(!r1.findings.iter().any(|f| f.package == "expresss"));
+}
+
+#[test]
+fn pkggate_json_line_index_skips_metadata_keys_exact_lines() {
+    let lock = r#"{
+  "name": "meta-lines",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "meta-lines", "version": "1.0.0", "license": "Apache-2.0" },
+    "node_modules/alpha": {
+      "version": "1.2.3",
+      "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.2.3.tgz",
+      "integrity": "sha512-invalid",
+      "dev": false,
+      "optional": false,
+      "license": "MIT"
+    },
+    "node_modules/@scope/beta": {
+      "version": "4.5.6",
+      "resolved": "https://registry.npmjs.org/@scope/beta/-/beta-4.5.6.tgz",
+      "dev": true
+    }
+  }
+}"#;
+    let (deps, _) = inspect_package_lock_json("package-lock.json", lock).expect("parse");
+    let alpha = deps.iter().find(|d| d.name == "alpha").expect("alpha");
+    let beta = deps.iter().find(|d| d.name == "@scope/beta").expect("beta");
+    assert_eq!(alpha.line, 8);
+    assert_eq!(beta.line, 16);
+}
+
+#[test]
+fn pkggate_malformed_lockfiles_lenient_types_parity() {
+    // Non-object JSON roots & wrong-typed fields never panic or erroneously fail.
+    for input in [
+        "[]",
+        "null",
+        "42",
+        "\"hello\"",
+        r#"{"packages":"not-an-object","dependencies":123}"#,
+        r#"{"packages":{"node_modules/ok":{"version":123,"dev":"yes","link":null,"hasInstallScript":1,"integrity":99},"node_modules/scalar":"not-an-object"}}"#,
+        r#"{"dependencies":{"old":{"version":999,"dev":"no","dependencies":"bad"}}}"#,
+    ] {
+        let fast = inspect_package_lock_json("package-lock.json", input).expect("lenient json");
+        let reference =
+            inspect_package_lock_dom_reference("package-lock.json", input).expect("dom ref");
+        assert_eq!(fast, reference, "lenient parity mismatch on {input}");
+    }
+
+    // Syntax errors still return Err(CleanroomError::Json / Toml).
+    assert!(matches!(
+        inspect_package_lock_json("package-lock.json", "{unclosed"),
+        Err(CleanroomError::Json { .. })
+    ));
+    assert!(matches!(
+        inspect_cargo_lock("Cargo.lock", "[[package\nbroken"),
+        Err(CleanroomError::Toml { .. })
+    ));
+
+    // Lenient TOML types in Cargo.lock.
+    for toml_in in [
+        "",
+        "version = 4\npackage = \"not-an-array\"\n",
+        "package = [1, 2, 3]\n",
+        "[[package]]\nname = \"ok\"\nversion = 123\nsource = \"registry+x\"\nchecksum = 456\n",
+    ] {
+        let fast = inspect_cargo_lock("Cargo.lock", toml_in).expect("lenient cargo lock");
+        let reference =
+            inspect_cargo_lock_dom_reference("Cargo.lock", toml_in).expect("dom cargo lock");
+        assert_eq!(
+            fast, reference,
+            "lenient cargo parity mismatch on {toml_in:?}"
         );
     }
 }

@@ -43,6 +43,8 @@ impl LineSanitizer {
                 | SourceLanguage::Rust
                 | SourceLanguage::Go
                 | SourceLanguage::Terraform
+                | SourceLanguage::JavaKotlin
+                | SourceLanguage::CCpp
         );
         let supports_hash_comments = matches!(
             self.lang,
@@ -269,23 +271,94 @@ fn line_needs_sanitization(
     supports_c_comments: bool,
     supports_hash_comments: bool,
 ) -> bool {
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        match bytes[i] {
-            b'"' | b'\'' | b'`' => return true,
-            b'#' if supports_hash_comments => return true,
-            b'/' if supports_c_comments
-                && i + 1 < len
-                && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') =>
-            {
-                return true;
+    if memchr::memchr3(b'"', b'\'', b'`', bytes).is_some() {
+        return true;
+    }
+    if supports_hash_comments && memchr::memchr(b'#', bytes).is_some() {
+        return true;
+    }
+    if supports_c_comments {
+        for pos in memchr::memchr_iter(b'/', bytes) {
+            if let Some(&next) = bytes.get(pos + 1) {
+                if next == b'/' || next == b'*' {
+                    return true;
+                }
             }
-            _ => {}
         }
-        i += 1;
     }
     false
+}
+
+/// Precomputed line slices alongside exact byte offsets into the source buffer so block
+/// extraction slices `&content[start_byte..end_byte]` directly on LF files with zero `join("\n")`
+/// reallocation.
+pub(crate) struct LineView<'a> {
+    pub(crate) lines: Vec<&'a str>,
+    pub(crate) spans: Vec<(usize, usize)>,
+    pub(crate) has_cr: bool,
+}
+
+/// Splits `content` into lines identically to `str::lines()` while recording each line's
+/// `(start_byte, end_byte)` span in `content`.
+pub(crate) fn split_lines_with_spans(content: &str) -> LineView<'_> {
+    if content.is_empty() {
+        return LineView {
+            lines: Vec::new(),
+            spans: Vec::new(),
+            has_cr: false,
+        };
+    }
+    let bytes = content.as_bytes();
+    let has_cr = memchr::memchr(b'\r', bytes).is_some();
+    let est_lines = (bytes.len() / 32).max(8);
+    let mut lines = Vec::with_capacity(est_lines);
+    let mut spans = Vec::with_capacity(est_lines);
+
+    let mut line_start = 0usize;
+    for nl_pos in memchr::memchr_iter(b'\n', bytes) {
+        let line_end = if nl_pos > line_start && bytes[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+        lines.push(&content[line_start..line_end]);
+        spans.push((line_start, line_end));
+        line_start = nl_pos + 1;
+    }
+    if line_start < bytes.len() {
+        let line_end = bytes.len();
+        lines.push(&content[line_start..line_end]);
+        spans.push((line_start, line_end));
+    }
+
+    LineView {
+        lines,
+        spans,
+        has_cr,
+    }
+}
+
+/// Returns the exact equivalent of `view.lines[start..end].join("\n")` using a zero-copy byte
+/// slice into `content` whenever the source file uses LF line endings.
+#[inline]
+pub(crate) fn slice_line_range<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    start: usize,
+    end: usize,
+) -> Cow<'a, str> {
+    if start >= end || start >= view.spans.len() {
+        return Cow::Borrowed("");
+    }
+    let clamped_end = end.min(view.spans.len());
+    if !view.has_cr {
+        let s_byte = view.spans[start].0;
+        let e_byte = view.spans[clamped_end - 1].1;
+        if s_byte <= e_byte && e_byte <= content.len() {
+            return Cow::Borrowed(&content[s_byte..e_byte]);
+        }
+    }
+    Cow::Owned(view.lines[start..clamped_end].join("\n"))
 }
 
 /// Pre-sanitizes every line of a file in a single pass, borrowing untouched lines with zero
@@ -364,7 +437,7 @@ pub(crate) fn rust_char_literal_end(line: &str, quote_pos: usize) -> Option<usiz
     }
 }
 
-pub(crate) fn extract_brace_block(lines: &[&str], start: usize, is_rust: bool) -> (String, usize) {
+pub(crate) fn find_brace_block_end(lines: &[&str], start: usize, is_rust: bool) -> usize {
     let mut depth: i32 = 0;
     let mut seen_open = false;
     let mut in_block_comment = false;
@@ -438,7 +511,17 @@ pub(crate) fn extract_brace_block(lines: &[&str], start: usize, is_rust: bool) -
         }
     }
 
-    (lines[start..end].join("\n"), end)
+    end
+}
+
+pub(crate) fn extract_brace_block_slice<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    start: usize,
+    is_rust: bool,
+) -> (Cow<'a, str>, usize) {
+    let end = find_brace_block_end(&view.lines, start, is_rust);
+    (slice_line_range(content, view, start, end), end)
 }
 
 pub(crate) fn paren_delta(code_no_strings: &str) -> i32 {
@@ -536,7 +619,7 @@ pub(crate) fn skip_rust_cfg_test_item(
     start: usize,
 ) -> usize {
     if has_opening_brace_before_semicolon(sanitized, start) {
-        let (_, end_idx) = extract_brace_block(lines, start, true);
+        let end_idx = find_brace_block_end(lines, start, true);
         return end_idx.max(start + 1);
     }
     let mut idx = start;

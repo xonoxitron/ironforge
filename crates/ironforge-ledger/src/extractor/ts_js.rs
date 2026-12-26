@@ -1,20 +1,24 @@
-//! TypeScript / JavaScript (Express / Fastify / Next.js / MCP) route, barrier, and function extractor.
+//! TypeScript / JavaScript (Express / Fastify / Next.js / MCP) route, barrier, import,
+//! and function extractor.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use ironforge_protocol::{SbmBarrier, SbmEntry};
 use regex::Regex;
 
+use super::imports::{extract_ts_js_imports, FileImport};
 use super::sanitizer::{
-    extract_brace_block, has_inline_brace_in_call, has_opening_brace_before_semicolon,
-    inline_handler_opens_brace, sanitize_all_lines, SanitizedLine,
+    extract_brace_block_slice, has_inline_brace_in_call, has_opening_brace_before_semicolon,
+    inline_handler_opens_brace, sanitize_all_lines, split_lines_with_spans, LineView,
+    SanitizedLine,
 };
 use super::{
     compute_barrier_ast_digest, compute_barrier_policy_digest, is_barrier_function_name,
     make_entry_id, static_regex, ExtractedBarrierDetail, FileExtractor, PendingRoute,
     SourceLanguage, TRUST_ZONE_EXTERNAL_OR_MCP,
 };
-use crate::clones::tokenize_canonical;
+use crate::clones::{strip_comments_cow, tokenize_borrowed};
 
 fn re_express_route() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -77,11 +81,12 @@ fn has_mcp_ts_tool_call(trimmed_no_str: &str) -> bool {
 }
 
 pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
-    let lines: Vec<&str> = content.lines().collect();
-    let sanitized = sanitize_all_lines(&lines, SourceLanguage::TypeScriptJavaScript);
+    let view = split_lines_with_spans(content);
+    let sanitized = sanitize_all_lines(&view.lines, SourceLanguage::TypeScriptJavaScript);
+    extract_ts_js_imports(&sanitized, &mut state.imports);
 
     let mut i = 0;
-    while i < lines.len() {
+    while i < view.lines.len() {
         let trimmed_code = sanitized[i].no_comments.trim();
         let trimmed_no_str = sanitized[i].no_strings.trim();
 
@@ -91,9 +96,10 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
         }
 
         // 1. Named functions & arrow functions
-        if let Some((fn_name, fn_line, body, next_idx)) =
-            extract_ts_function(&lines, &sanitized, i, trimmed_no_str)
+        if let Some((fn_name, fn_line, body_cow, next_idx)) =
+            extract_ts_function(content, &view, &sanitized, i, trimmed_no_str)
         {
+            let body = body_cow.as_ref();
             let fn_id = format!("fn::{rel}::{fn_name}");
             let is_nextjs_route = is_nextjs_api_route(rel)
                 && matches!(
@@ -107,13 +113,13 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                     barrier: SbmBarrier {
                         id: barrier_id,
                         kind: "AUTHZ_MIDDLEWARE".to_string(),
-                        ast_digest: compute_barrier_ast_digest(&body),
+                        ast_digest: compute_barrier_ast_digest(body),
                         policy_digest: compute_barrier_policy_digest(None),
                     },
                     name: fn_name.clone(),
                     file: rel.to_string(),
                     line: fn_line,
-                    raw_body: body.clone(),
+                    raw_body: body.to_string(),
                 });
             }
             let func = state.analyze_function_body(
@@ -122,8 +128,8 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                 rel,
                 fn_line,
                 SourceLanguage::TypeScriptJavaScript,
-                &body,
-                &lines[i..next_idx],
+                body,
+                &view.lines[i..next_idx],
                 &sanitized[i..next_idx],
                 is_barrier_def,
                 is_nextjs_route,
@@ -169,15 +175,16 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                     let entry_id = make_entry_id(rel, &route);
                     let line_no = (i + 1) as u32;
 
-                    let (barriers, named_handler, has_inline_body) = parse_express_route_args(rest);
+                    let (barriers, named_handler, has_inline_body) =
+                        parse_express_route_args_with_imports(rest, &state.imports);
 
                     if has_inline_body {
                         let inline_has_brace =
-                            inline_handler_opens_brace(trimmed_no_str, &lines, &sanitized, i);
-                        let (body, end_idx) = if inline_has_brace {
-                            extract_brace_block(&lines, i, false)
+                            inline_handler_opens_brace(trimmed_no_str, &view.lines, &sanitized, i);
+                        let (body_cow, end_idx) = if inline_has_brace {
+                            extract_brace_block_slice(content, &view, i, false)
                         } else {
-                            (lines[i].to_string(), i + 1)
+                            (Cow::Borrowed(view.lines[i]), i + 1)
                         };
                         let next_i = end_idx.max(i + 1);
                         let synth_name = format!("route_handler_L{line_no}");
@@ -188,8 +195,8 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                             rel,
                             line_no,
                             SourceLanguage::TypeScriptJavaScript,
-                            &body,
-                            &lines[i..next_i],
+                            body_cow.as_ref(),
+                            &view.lines[i..next_i],
                             &sanitized[i..next_i],
                             false,
                             true,
@@ -237,10 +244,10 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                     let entry_id = make_entry_id(rel, &route);
                     let line_no = (i + 1) as u32;
                     let has_brace = has_inline_brace_in_call(&sanitized, i);
-                    let (body, end_idx) = if has_brace {
-                        extract_brace_block(&lines, i, false)
+                    let (body_cow, end_idx) = if has_brace {
+                        extract_brace_block_slice(content, &view, i, false)
                     } else {
-                        (lines[i].to_string(), i + 1)
+                        (Cow::Borrowed(view.lines[i]), i + 1)
                     };
                     let next_i = end_idx.max(i + 1);
                     let synth_name = format!("mcp_tool_{tool_name}");
@@ -251,8 +258,8 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
                         rel,
                         line_no,
                         SourceLanguage::TypeScriptJavaScript,
-                        &body,
-                        &lines[i..next_i],
+                        body_cow.as_ref(),
+                        &view.lines[i..next_i],
                         &sanitized[i..next_i],
                         false,
                         true,
@@ -280,12 +287,13 @@ pub(crate) fn scan_ts_js(state: &mut FileExtractor, rel: &str, content: &str) {
     }
 }
 
-fn extract_ts_function(
-    lines: &[&str],
-    sanitized: &[SanitizedLine<'_>],
+fn extract_ts_function<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    sanitized: &[SanitizedLine<'a>],
     start: usize,
     trimmed: &str,
-) -> Option<(String, u32, String, usize)> {
+) -> Option<(String, u32, Cow<'a, str>, usize)> {
     // `export async function name(` or `function name(` (single-line or multi-line params)
     if let Some(pos) = trimmed.find("function ") {
         let before = &trimmed[..pos];
@@ -300,7 +308,7 @@ fn extract_ts_function(
                 .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
                 .collect();
             if !name.is_empty() && has_opening_brace_before_semicolon(sanitized, start) {
-                let (body, end) = extract_brace_block(lines, start, false);
+                let (body, end) = extract_brace_block_slice(content, view, start, false);
                 return Some((name, (start + 1) as u32, body, end));
             }
         }
@@ -326,13 +334,13 @@ fn extract_ts_function(
     }
     let after_arrow = rhs.split_once("=>").map(|(_, tail)| tail).unwrap_or("");
     if after_arrow.contains('{') {
-        let (body, end) = extract_brace_block(lines, start, false);
+        let (body, end) = extract_brace_block_slice(content, view, start, false);
         Some((name.to_string(), (start + 1) as u32, body, end))
     } else {
         Some((
             name.to_string(),
             (start + 1) as u32,
-            lines[start].trim().to_string(),
+            Cow::Borrowed(view.lines[start].trim()),
             start + 1,
         ))
     }
@@ -407,7 +415,16 @@ fn split_top_level_route_args(rest: &str) -> Vec<&str> {
     args
 }
 
-pub(crate) fn parse_express_route_args(rest: &str) -> (Vec<String>, Option<String>, bool) {
+fn is_qualified_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.')
+            .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+pub(crate) fn parse_express_route_args_with_imports(
+    rest: &str,
+    imports: &[FileImport],
+) -> (Vec<String>, Option<String>, bool) {
     let args = split_top_level_route_args(rest);
     if args.is_empty() {
         return (Vec::new(), None, false);
@@ -426,33 +443,44 @@ pub(crate) fn parse_express_route_args(rest: &str) -> (Vec<String>, Option<Strin
     for &mw in mw_slice {
         if mw.starts_with('{') {
             if mw.contains("preHandler") || mw.contains("onRequest") {
-                for tok in tokenize_canonical(mw) {
-                    if is_barrier_function_name(&tok) && !barriers.contains(&tok) {
-                        barriers.push(tok);
+                let stripped = strip_comments_cow(mw);
+                for tok in tokenize_borrowed(stripped.as_ref()) {
+                    let is_imp_barrier = imports.iter().any(|imp| {
+                        imp.local_name == tok
+                            && imp
+                                .original_name
+                                .as_deref()
+                                .is_some_and(is_barrier_function_name)
+                    });
+                    if (is_barrier_function_name(tok) || is_imp_barrier)
+                        && !barriers.iter().any(|b| b == tok)
+                    {
+                        barriers.push(tok.to_string());
                     }
                 }
             }
             continue;
         }
-        let leaf = mw.rsplit('.').next().unwrap_or(mw).trim();
-        if !leaf.is_empty()
-            && leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
-            && !barriers.contains(&leaf.to_string())
-        {
-            barriers.push(leaf.to_string());
+        let cleaned = mw.trim();
+        if is_qualified_ident(cleaned) && !barriers.iter().any(|b| b == cleaned) {
+            barriers.push(cleaned.to_string());
         }
     }
 
     if has_inline {
         (barriers, None, true)
     } else {
-        let handler = last
-            .trim_end_matches([')', ';', ' '])
-            .rsplit('.')
-            .next()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .map(str::to_string);
+        let handler_raw = last.trim_end_matches([')', ';', ' ']).trim();
+        let handler = if is_qualified_ident(handler_raw) {
+            Some(handler_raw.to_string())
+        } else {
+            handler_raw
+                .rsplit('.')
+                .next()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+        };
         (barriers, handler, false)
     }
 }

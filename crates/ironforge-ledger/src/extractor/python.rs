@@ -1,11 +1,16 @@
-//! Python (FastAPI / Flask / Django / MCP) route, barrier, and function extractor.
+//! Python (FastAPI / Flask / Django / MCP) route, barrier, import, and function extractor.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use ironforge_protocol::{SbmBarrier, SbmEntry};
 use regex::Regex;
 
-use super::sanitizer::{paren_delta, sanitize_all_lines, SanitizedLine};
+use super::imports::{extract_python_imports, FileImport};
+use super::sanitizer::{
+    paren_delta, sanitize_all_lines, slice_line_range, split_lines_with_spans, LineView,
+    SanitizedLine,
+};
 use super::sinks::extract_async_consume_topics;
 use super::{
     compute_barrier_ast_digest, compute_barrier_policy_digest, is_barrier_function_name,
@@ -36,15 +41,20 @@ fn re_py_mcp_dec() -> Option<&'static Regex> {
 
 fn re_py_depends() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static_regex(&RE, r#"(?:Depends|Security)\(\s*([A-Za-z_][A-Za-z0-9_]*)"#)
+    static_regex(
+        &RE,
+        r#"(?:Depends|Security)\(\s*([A-Za-z_][A-Za-z0-9_\.]*)"#,
+    )
 }
 
 pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
-    let lines: Vec<&str> = content.lines().collect();
-    let sanitized = sanitize_all_lines(&lines, SourceLanguage::Python);
+    let view = split_lines_with_spans(content);
+    let sanitized = sanitize_all_lines(&view.lines, SourceLanguage::Python);
+    extract_python_imports(&sanitized, &mut state.imports);
+
     let mut i = 0;
 
-    while i < lines.len() {
+    while i < view.lines.len() {
         let trimmed_code = sanitized[i].no_comments.trim();
         let trimmed_no_str = sanitized[i].no_strings.trim();
 
@@ -58,7 +68,7 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
             if let Some(re) = re_django_path() {
                 if let Some(caps) = re.captures(trimmed_code) {
                     let raw_path = caps.get(1).map(|m| m.as_str()).unwrap_or("/");
-                    let view = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let view_name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
                     let route = format!("ANY /{}", raw_path.trim_start_matches('/'));
                     let entry_id = make_entry_id(rel, &route);
                     let entry = SbmEntry {
@@ -69,7 +79,7 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
                     };
                     state.pending_routes.push(PendingRoute {
                         entry,
-                        handler_name: Some(view.rsplit('.').next().unwrap_or(view).to_string()),
+                        handler_name: Some(view_name.to_string()),
                         handler_node_id: None,
                         barrier_names: Vec::new(),
                         file: rel.to_string(),
@@ -83,7 +93,7 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
             let dec_start = i;
             let mut decorators = Vec::new();
             let mut j = i;
-            while j < lines.len() {
+            while j < view.lines.len() {
                 let tc = sanitized[j].no_comments.trim();
                 if tc.is_empty() {
                     j += 1;
@@ -95,7 +105,7 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
                 let mut full_dec = tc.to_string();
                 let mut paren_depth = paren_delta(&sanitized[j].no_strings);
                 j += 1;
-                while paren_depth > 0 && j < lines.len() {
+                while paren_depth > 0 && j < view.lines.len() {
                     paren_depth += paren_delta(&sanitized[j].no_strings);
                     let tc2 = sanitized[j].no_comments.trim();
                     if !tc2.is_empty() {
@@ -107,17 +117,17 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
                 decorators.push(full_dec);
             }
 
-            if j < lines.len() {
+            if j < view.lines.len() {
                 if let Some((fn_name, fn_line, body, sig_header, next_idx)) =
-                    extract_python_def(&lines, &sanitized, j)
+                    extract_python_def(content, &view, &sanitized, j)
                 {
                     process_python_function(
                         state,
                         rel,
                         &fn_name,
                         fn_line,
-                        &body,
-                        &lines[j..next_idx],
+                        body.as_ref(),
+                        &view.lines[j..next_idx],
                         &sanitized[j..next_idx],
                         &decorators,
                         &sig_header,
@@ -132,15 +142,15 @@ pub(crate) fn scan_python(state: &mut FileExtractor, rel: &str, content: &str) {
 
         // Undecorated `def` / `async def`
         if let Some((fn_name, fn_line, body, sig_header, next_idx)) =
-            extract_python_def(&lines, &sanitized, i)
+            extract_python_def(content, &view, &sanitized, i)
         {
             process_python_function(
                 state,
                 rel,
                 &fn_name,
                 fn_line,
-                &body,
-                &lines[i..next_idx],
+                body.as_ref(),
+                &view.lines[i..next_idx],
                 &sanitized[i..next_idx],
                 &[],
                 &sig_header,
@@ -174,13 +184,13 @@ fn process_python_function(
         if let Some(route) = parse_python_route_decorator(dec, fn_name) {
             route_spec = Some(route);
         }
-        extract_python_depends_barriers(dec, &mut barrier_names);
-        if let Some(b) = parse_python_auth_decorator(dec) {
+        extract_python_depends_barriers(dec, &state.imports, &mut barrier_names);
+        if let Some(b) = parse_python_auth_decorator(dec, &state.imports) {
             barrier_names.push(b);
         }
         extract_async_consume_topics(dec, &mut async_consumes);
     }
-    extract_python_depends_barriers(sig_header, &mut barrier_names);
+    extract_python_depends_barriers(sig_header, &state.imports, &mut barrier_names);
 
     let is_barrier_def = is_barrier_function_name(fn_name);
     if is_barrier_def {
@@ -272,21 +282,40 @@ fn parse_python_route_decorator(dec: &str, fn_name: &str) -> Option<String> {
     None
 }
 
-fn parse_python_auth_decorator(dec: &str) -> Option<String> {
+fn is_imported_barrier_alias(name: &str, imports: &[FileImport]) -> bool {
+    let root = name.split('.').next().unwrap_or(name);
+    imports.iter().any(|imp| {
+        imp.local_name == name
+            && imp
+                .original_name
+                .as_deref()
+                .is_some_and(is_barrier_function_name)
+            || (name.contains('.')
+                && imp.local_name == root
+                && name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(is_barrier_function_name))
+    })
+}
+
+fn parse_python_auth_decorator(dec: &str, imports: &[FileImport]) -> Option<String> {
     let rest = dec.strip_prefix('@')?;
     let ident: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
         .collect();
     let leaf = ident.rsplit('.').next().unwrap_or(&ident);
-    if is_barrier_function_name(leaf) {
+    if is_imported_barrier_alias(&ident, imports) {
+        Some(ident)
+    } else if is_barrier_function_name(leaf) {
         Some(leaf.to_string())
     } else {
         None
     }
 }
 
-fn extract_python_depends_barriers(text: &str, out: &mut Vec<String>) {
+fn extract_python_depends_barriers(text: &str, imports: &[FileImport], out: &mut Vec<String>) {
     if !text.contains("Depends(") && !text.contains("Security(") {
         return;
     }
@@ -294,12 +323,14 @@ fn extract_python_depends_barriers(text: &str, out: &mut Vec<String>) {
         for caps in re.captures_iter(text) {
             if let Some(m) = caps.get(1) {
                 let name = m.as_str();
-                if is_barrier_function_name(name)
-                    || name.to_ascii_lowercase().contains("auth")
-                    || name.to_ascii_lowercase().contains("admin")
-                    || name.to_ascii_lowercase().contains("user")
-                    || name.to_ascii_lowercase().contains("token")
-                    || name.to_ascii_lowercase().contains("tenant")
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                if is_imported_barrier_alias(name, imports)
+                    || is_barrier_function_name(leaf)
+                    || leaf.to_ascii_lowercase().contains("auth")
+                    || leaf.to_ascii_lowercase().contains("admin")
+                    || leaf.to_ascii_lowercase().contains("user")
+                    || leaf.to_ascii_lowercase().contains("token")
+                    || leaf.to_ascii_lowercase().contains("tenant")
                 {
                     out.push(name.to_string());
                 }
@@ -308,12 +339,13 @@ fn extract_python_depends_barriers(text: &str, out: &mut Vec<String>) {
     }
 }
 
-fn extract_python_def(
-    lines: &[&str],
-    sanitized: &[SanitizedLine<'_>],
+fn extract_python_def<'a>(
+    content: &'a str,
+    view: &LineView<'a>,
+    sanitized: &[SanitizedLine<'a>],
     start: usize,
-) -> Option<(String, u32, String, String, usize)> {
-    let line = lines.get(start)?;
+) -> Option<(String, u32, Cow<'a, str>, String, usize)> {
+    let line = view.lines.get(start)?;
     let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
     let trimmed = line.trim();
     let rest = trimmed
@@ -331,7 +363,7 @@ fn extract_python_def(
     let mut sig_header = first_code.to_string();
     let mut end = start + 1;
     let mut sig_complete = first_code.ends_with(':');
-    while !sig_complete && end < lines.len() {
+    while !sig_complete && end < view.lines.len() {
         let tc = sanitized[end].no_comments.trim();
         if !tc.is_empty() {
             sig_header.push(' ');
@@ -343,8 +375,8 @@ fn extract_python_def(
         end += 1;
     }
 
-    while end < lines.len() {
-        let l = lines[end];
+    while end < view.lines.len() {
+        let l = view.lines[end];
         let l_trimmed = l.trim();
         if sanitized[end].started_in_py_triple || l_trimmed.is_empty() || l_trimmed.starts_with('#')
         {
@@ -358,6 +390,6 @@ fn extract_python_def(
         end += 1;
     }
 
-    let body = lines[start..end].join("\n");
+    let body = slice_line_range(content, view, start, end);
     Some((fn_name, (start + 1) as u32, body, sig_header, end))
 }

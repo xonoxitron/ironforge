@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Performance (Multi-Core SIMD BLAKE3, Bit-Parallel Flat-CSR Datalog, Zero-Copy Lockfiles & Warm Cache)
+- **Native SIMD + Multi-Core `blake3` Across Workspace (`Cargo.toml`, `ironforge-protocol/src/digest.rs`):**
+  - Removed `"pure"` from workspace `blake3 1.8` (enabling AVX2/SSE4.1/NEON native SIMD while preserving `#![no_std]` + `alloc` on `intentseal-verify`) and enabled `blake3/rayon` (`update_rayon` for buffers `>= 128 KiB`) on `std` crates with **zero new external crates** in `Cargo.lock`.
+  - Added bulk-slice ASCII string escaping in `#![no_std]` RFC 8785 JCS (`intentseal-verify/src/jcs.rs`).
+- **Flat-CSR + Active-Subgraph Node-Major Bit-Parallel `u64` + Factored Sink-Pull Datalog (`ironforge-ledger/src/datalog.rs`):**
+  - Replaced 6 `Vec<Vec<u32>>` tables with two-pass counting-sort `FlatCsr`, single-pass lexicographic `SymbolTable`, Phase 0 active-subgraph BFS pruning, Phase 1 transposed node-major bit-parallel `u64` propagation, Phase 2 mathematically exact Sink-Node Backward Bit-Parallel Pull (`|S_nodes| <= 2048`) with striped forward fallback, Phase 3 zero-`HashSet`/zero-sort canonical bitset projection with bitwise AND-NOT negation + Rayon parallel materialization, and bulk-slice ASCII TSV export.
+  - **10,000-fact Datalog fixed-point (`40k` reach, `41k` guarded):** `8,669.15 ms` (`v0.1.0`) → `25.35 ms` (`v0.2.0`) → **`6.64 ms` p50 (`6.06 ms` min, `1,506,024 facts/sec`, `3.82×` vs `v0.2.0` / `1,305.6×` vs `v0.1.0`)** with 100% bit-identical `DatalogResult`.
+- **Fused SWAR Clean TR39 + 1.6 KiB L1 O(1) Confusable Tables & Per-Line Parallel Sort (`ironforge-cleanroom/src/tr39.rs`):**
+  - Overlapped single-pass 8-byte SWAR `(ASCII, \r, :)` scan with parallel SIMD BLAKE3 via `rayon::join` (`>= 128 KiB`), replaced per-char `nfkc()` confusable lookups with compile-time 1,648B L1 page tables (`pub const fn confusable_ascii_skeleton`, exhaustively verified across all `1,112,064` valid Rust `char` scalars), added SWAR ASCII-run skipping, zero-`core::fmt` hex/detail builders, and per-line local sort eliminating the 141k single-threaded global sort.
+  - **TR39 4 MiB Clean ASCII:** `9.07 MB/s` (`v0.1.0`) → `1,197.58 MB/s` (`v0.2.0`) → **`2,649.52 MB/s` p50 (`2,977.20 MB/s` peak, `2.21×` vs `v0.2.0` / `292.1×` vs `v0.1.0`)**.
+  - **TR39 1 MiB Hostile Unicode (`141,155` findings):** `2.99 MB/s` (`v0.1.0`) → `28.08 MB/s` (`v0.2.0`) → **`58.59 MB/s` p50 (`59.34 MB/s` peak, `2.09×` vs `v0.2.0` / `19.6×` vs `v0.1.0`)**.
+- **Two-Level Content-Addressed BLAKE3 Incremental Cache & Cold-Path Extractor/Clone Speedups (`ironforge-ledger`):**
+  - Added `crates/ironforge-ledger/src/cache.rs` (`extract_repository_cached`, `scan_repository_cached`, `CacheStats`, `ExtractOptions::cache_dir`, `--cache-dir` / `--no-cache`): parallel BLAKE3 tree hashing, constant-time (`subtle::ConstantTimeEq`) trailing-digest binary codec (`IFEC0001`), symlink/FIFO/traversal refusal, atomic `0600` temp-file swaps, and fail-safe corruption fallback.
+  - Added borrowed-slice `tokenize_borrowed` + per-thread scratch shingle hashing in `clones.rs`, borrowed `FxHashMap` finalize, direct `SinkPatternSpec` resources, SIMD `memchr3` line sanitization, and zero-copy byte-slice block extraction.
+  - **500-file polyglot scan:** cold extract `7.71 ms` → **`5.41 ms`**; cold full scan `22.28 ms` → **`12.69 ms` p50 (`11.54 ms` min, `39,401 files/sec`, `1.76×` vs `v0.2.0` / `24.6×` vs `v0.1.0`)**; **warm BLAKE3 snapshot rescan: `3.60 ms` p50 (`3.50 ms` min, `138,889 files/sec`, `6.19×` vs `v0.2.0` cold / `86.8×` vs `v0.1.0`)**.
+  - **1,000-function clones:** `10.54 ms` (`v0.2.0`) → **`8.06 ms` p50 (`7.60 ms` min, `124,069 fns/sec`, `1.31×` vs `v0.2.0` / `146.6×` vs `v0.1.0`)**.
+- **Zero-Copy Typed Lockfile Parsers (`ironforge-cleanroom/src/pkggate.rs`):**
+  - Replaced untyped `serde_json::Value` and `toml::Value` DOM trees in `inspect_package_lock_json` and `inspect_cargo_lock` with zero-copy borrowed `Cow<'a, str>` serde visitors, safe-Rust `FxBuildHasher` line indices, and parallel name checks (`>= 256` deps).
+  - **1,000-package npm lockfile audit:** `192.96 ms` (`v0.1.0`) → `1.85 ms` (`v0.2.0`) → **`0.75 ms` p50 (`0.59 ms` parse + `0.17 ms` check, `1,333,333 pkgs/sec`, `2.47×` vs `v0.2.0` / `257.3×` vs `v0.1.0`)**.
+- **Reusable Pipe-Drainer Pool & `PersistentSubprocessPatchTarget` (`ironforge-prooflock/src/mutant_oracle/mod.rs`):**
+  - Eliminated 400 per-mutant `pthread_create`+`join` calls via thread-local reusable pipe drainers (with grandchild-fd-leak detach safety) and yield-first adaptive backoff: **200-variant subprocess Mutant-PoC `43.06 ms` → `27.62 ms` p50 (`0.14 ms/mutant`, `7,241 mut/s`, `1.56×` vs `v0.2.0` / `40.2×` vs `v0.1.0`)**.
+  - Added opt-in `PersistentSubprocessPatchTarget` (NDJSON long-lived worker pool `1..=8`, strict ID correlation, bounded output, crash/timeout auto-respawn): **200 external-process mutants in `4.15 ms` p50 (`48,193 mut/s`, `10.38×` vs `v0.2.0` / `267.8×` vs `v0.1.0`)** with bit-identical `oracle_receipt_digest`.
+
+### Added
+- **Deterministic CycloneDX 1.6 SBOM (`ironforge sbom`, `--sbom-out`, `go.mod` & Lockfile Hashes):**
+  - Extended `CycloneDx16Sbom` (`$schema`, `bom-ref`, `scope`, `dependencies[]`, deterministic RFC 4122 UUIDv5 `build_deterministic()`, strict `validate()`, `sbom_digest()`, `is_valid_purl`) and added additive optional `EuCra2027Dossier::sbom_digest` (100% backward-compatible with `v0.1.0`/`v0.2.0` `GOLDEN_BUNDLE_JCS` when `None`).
+  - Added `PackageEcosystem::Go` (`purl_type() == "golang"`), `POPULAR_GO` (35 core Go modules), `inspect_go_mod`, and `ParsedDependency::integrity_hash` extracting `Cargo.lock` SHA-256 checksums and `package-lock.json` W3C SRI `sha512`/`sha256` digests.
+  - Added `ironforge sbom [REPO] [--out] [--deterministic] [--verify] [--include-dev]` and `--sbom-out <PATH>` on `bundle create` and `verify` (`1,000`-component deterministic CycloneDX 1.6 build + validate + JCS in **`7.44 ms` p50**, `134,409 comps/sec`).
+- **Deeper Polyglot Analysis Precision (`ironforge-ledger/src/extractor/{imports.rs,jvm_cpp.rs}`):**
+  - Cross-file import/export & alias symbol resolver for Python, TypeScript/JS, Rust, and Go eliminating multi-file short-name false positives while resolving aliased auth barriers.
+  - New Java/Kotlin (Spring Boot `@GetMapping`..`@RequestMapping`, JAX-RS `@Path`, `@PreAuthorize`/`@Secured`/`@RolesAllowed` with SpEL normalization + JVM sinks) and C/C++ (word-boundary guarded `system`/`popen`/`exec*`/`getenv` sinks + `dlopen`/`dlsym` opaque escapes) extractors.
+- **Diff-Aware Incremental CI & GitHub-Flavored Markdown PR Summaries (`ironforge verify --diff-base <REF>`, `--format markdown`, `--markdown-out`):**
+  - `ironforge verify --diff-base <GIT_REF>` enforces Gate 1 build-control file mutation checks on changed diff paths and Gate 2 cumulative delta over `<base>..HEAD` (ignoring legacy debt in untouched files while blocking new Tier-0 expansions, weakened barriers, and unsealed build-file edits).
+  - Deterministic sticky-comment GFM PR summary (`<!-- ironforge-pr-summary:v1 -->`) with strict HTML/table cell escaping on `verify` and `scan`.
+- **Expanded `ironforge bench` (`6 → 9` Suites):**
+  - Added `--suite warm-cache`, `--suite tr39-hostile`, and `--suite sbom` (plus `persistent_worker_p50_ms` telemetry inside `mutants_200_subprocess`) while keeping `ironforge.bench.report/v1` and all 6 existing suite IDs 100% backward-compatible.
+- **Formal Verification & Adversarial Fuzzing (`280 → 355` Tests, `+75` New):**
+  - Added 256-case differential Datalog `proptest` (testing BOTH sink-pull threshold `2048` and forward fallback `0` against an independent `BTreeSet` oracle), exhaustive `1,112,064`-scalar TR39 confusable parity test, 256-case adversarial cache fuzzer (`cache_adversarial.rs`), CycloneDX 1.6 / PURL / `go.mod` / lockfile `proptest`s, persistent-worker & grandchild-fd-leak resilience tests, and 11 end-to-end CLI integration tests (`31/31` `#![no_std]` on `intentseal-verify`, `0` warnings, `0` new crates in `Cargo.lock`).
+
 ## [0.2.0] - 2026-12-26
 
 ### Performance (10×–342× Hot-Path Speedups, Zero Wire Changes)
@@ -60,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `ARCHITECTURE.md`, `THREAT_MODEL.md`, `llms.txt` (`llmstxt.org`), `docs/EU_CRA_COMPLIANCE.md`, `docs/GETTING_STARTED.md`, `docs/assets/logo.svg`, `.github/workflows/{ci,release,security-audit}.yml`, `deny.toml`, `Makefile`, multi-stage `Dockerfile`, and Plane-A/Plane-B `docker-compose.yml`.
   - **200 / 200** workspace tests passing (`19/19` `#![no_std]`), zero `unsafe`, zero non-test panics, zero `fmt`/`clippy`/`rustdoc` warnings.
 
-[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xonoxitron/ironforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/ironforge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xonoxitron/ironforge/releases/tag/v0.1.0

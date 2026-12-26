@@ -882,8 +882,10 @@ def require_admin(user, req):
     .with_root_purl("pkg:oci/payments-api@4.12.0")
     .add_component(CycloneDxComponent {
         component_type: "library".to_string(),
+        bom_ref: Some("pkg:npm/express@4.21.2".to_string()),
         name: "express".to_string(),
         version: "4.21.2".to_string(),
+        scope: Some("required".to_string()),
         purl: Some("pkg:npm/express@4.21.2".to_string()),
         hashes: Vec::new(),
         properties: Vec::new(),

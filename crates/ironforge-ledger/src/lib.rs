@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod clones;
 pub mod datalog;
 pub mod delta;
@@ -40,14 +41,20 @@ use std::path::Path;
 use ironforge_protocol::{ObservedEdgeV1, SbmManifestV1};
 use serde::{Deserialize, Serialize};
 
+pub use crate::cache::{
+    extract_repository_cached, scan_repository_cached, CacheStats, CACHE_MAGIC,
+    EXTRACTOR_CACHE_SCHEMA_VER, MAX_CACHE_ENTRIES, MAX_CACHE_FILE_BYTES, MAX_STRING_BYTES,
+};
 pub use crate::clones::{
     build_shingles, compute_minhash, detect_clone_families, jaccard_similarity, minhash_similarity,
-    normalize_function_tokens, strip_comments, tokenize_canonical, CloneAnalysisResult,
-    CloneConfig, CloneDriftFinding, FunctionCloneInput, FunctionFingerprint, MINHASH_SIGNATURE_LEN,
+    normalize_function_tokens, strip_comments, tokenize_borrowed, tokenize_canonical,
+    CloneAnalysisResult, CloneConfig, CloneDriftFinding, FunctionCloneInput, FunctionFingerprint,
+    MINHASH_SIGNATURE_LEN,
 };
 pub use crate::datalog::{
-    escape_souffle_tsv, BarrierMutatedFact, BoundaryExpansionFact, CloneDriftFact, DatalogEngine,
-    DatalogResult, OpaqueEscapeFact, ReachableFact, SouffleExport, SOUFFLE_PROGRAM_DL,
+    escape_souffle_tsv, evaluate_datalog_with_sink_pull_threshold, BarrierMutatedFact,
+    BoundaryExpansionFact, CloneDriftFact, DatalogEngine, DatalogResult, OpaqueEscapeFact,
+    ReachableFact, SouffleExport, DEFAULT_SINK_PULL_THRESHOLD, SOUFFLE_PROGRAM_DL,
 };
 pub use crate::delta::{
     apply_waiver_and_advance_anchor, evaluate_cumulative_delta, AnchorState, AppliedWaiver,
@@ -59,8 +66,8 @@ pub use crate::error::LedgerError;
 pub use crate::extractor::{
     compute_barrier_ast_digest, compute_barrier_policy_digest, extract_from_memory,
     extract_repository, CallEdge, EntryBinding, ExtractOptions, ExtractedBarrierDetail,
-    ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, SinkCategory, SinkSensitivityTier,
-    SourceLanguage, TRUST_ZONE_EXTERNAL_OR_MCP, TRUST_ZONE_INTERNAL_MESH,
+    ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, FileImport, SinkCategory,
+    SinkSensitivityTier, SourceLanguage, TRUST_ZONE_EXTERNAL_OR_MCP, TRUST_ZONE_INTERNAL_MESH,
 };
 pub use crate::git_window::{
     extract_git_tree_files, parse_git_window_spec, resolve_git_anchor_days, scan_git_window,
@@ -126,12 +133,19 @@ pub struct LedgerScanReport {
 /// Executes the full deterministic Gate 2 pipeline against a repository on disk:
 /// polyglot extraction → clone-family fingerprinting → `BULKHEAD` `ObservedEdgeV1` stitching →
 /// fixed-point Datalog evaluation → canonical `SBM/v1` manifest + Soufflé export.
+///
+/// When `options.extract.cache_dir` is `Some(...)`, transparently routes through
+/// [`scan_repository_cached`] for `< 2 ms` warm content-addressed BLAKE3 rescans.
 pub fn scan_repository(
     repo_root: &Path,
     commit_sha: impl Into<String>,
     options: &LedgerScanOptions,
 ) -> Result<LedgerScanReport, LedgerError> {
     let commit_sha = commit_sha.into();
+    if options.extract.cache_dir.is_some() {
+        let (report, _stats) = scan_repository_cached(repo_root, commit_sha, options)?;
+        return Ok(report);
+    }
     let graph = extract_repository(repo_root, commit_sha.clone(), &options.extract)?;
     build_scan_report(graph, &commit_sha, options)
 }
@@ -148,16 +162,24 @@ pub fn scan_memory_repository(
     build_scan_report(graph, &commit_sha, options)
 }
 
-fn build_scan_report(
+pub(crate) fn build_scan_report(
     graph: ExtractedGraph,
     commit_sha: &str,
     options: &LedgerScanOptions,
 ) -> Result<LedgerScanReport, LedgerError> {
-    let clone_inputs = graph.clone_inputs(options.include_all_functions_in_clones);
-    let clone_analysis = detect_clone_families(&clone_inputs, &options.clones);
+    // Run clone-family clustering and Datalog EDB loading concurrently across Rayon threads.
+    let (clone_analysis, mut engine) = rayon::join(
+        || {
+            let clone_inputs = graph.clone_inputs(options.include_all_functions_in_clones);
+            detect_clone_families(&clone_inputs, &options.clones)
+        },
+        || {
+            let mut eng = DatalogEngine::new();
+            eng.load_extracted_graph(&graph);
+            eng
+        },
+    );
 
-    let mut engine = DatalogEngine::new();
-    engine.load_extracted_graph(&graph);
     engine.load_clone_families(&clone_analysis.sbm_clone_families);
     for bid in &options.compromised_barriers {
         engine.mark_barrier_compromised(bid);
@@ -167,8 +189,11 @@ fn build_scan_report(
     }
 
     let (manifest, datalog) = engine.materialize_manifest(commit_sha);
-    let manifest_digest = manifest.compute_digest()?;
-    let souffle_export = engine.export_souffle_program();
+    let (manifest_digest_res, souffle_export) = rayon::join(
+        || manifest.compute_digest(),
+        || engine.export_souffle_program(),
+    );
+    let manifest_digest = manifest_digest_res?;
 
     Ok(LedgerScanReport {
         manifest,

@@ -11,7 +11,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use intentseal_verify::canonicalize_jcs;
 use serde::{Deserialize, Serialize};
 
-use crate::digest::{blake3_digest, is_valid_lowercase_hex};
+use crate::digest::{
+    blake3_digest, is_valid_lowercase_hex, is_valid_prefixed_digest, BLAKE3_PREFIX,
+};
 use crate::error::ProtocolError;
 
 /// Canonical `in-toto` Statement v1 `_type` URI.
@@ -153,6 +155,13 @@ pub struct EuCra2027Dossier {
     pub regulation: String,
     /// Content-addressed CycloneDX 1.6 SBOM reference (`"cyclonedx-1.6://blake3:<64-hex>"`).
     pub sbom_ref: String,
+    /// Optional raw `"blake3:<64-hex>"` digest of the canonical CycloneDX 1.6 SBOM
+    /// (mirrors the digest suffix of [`Self::sbom_ref`]).
+    ///
+    /// Additive in `v0.3.0`: omitted when `None` so `v0.1.0`/`v0.2.0` `BuildTrustBundle/v1`
+    /// golden payloads remain 100% byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbom_digest: Option<String>,
     /// Content-addressed SPDX 3.0 AI-BOM reference (`"spdx-3.0-ai://blake3:<64-hex>"`).
     pub aibom_ref: String,
     /// Continuous $N$-PR boundary-delta verdict (e.g., `"MONOTONIC_ZERO_UNRATIFIED_EXPANSION"`).
@@ -278,6 +287,21 @@ pub fn validate_statement(statement: &BuildTrustBundleStatement) -> Result<(), P
     }
     if statement.subject.is_empty() {
         return Err(ProtocolError::EmptySubjects);
+    }
+    if let Some(ref sbom_digest) = statement.predicate.eu_cra_2027_dossier.sbom_digest {
+        if !is_valid_prefixed_digest(sbom_digest, BLAKE3_PREFIX) {
+            return Err(ProtocolError::InvalidDigestFormat {
+                field: "predicate.eu_cra_2027_dossier.sbom_digest",
+                value: sbom_digest.clone(),
+            });
+        }
+        let expected_ref = format!("cyclonedx-1.6://{sbom_digest}");
+        if statement.predicate.eu_cra_2027_dossier.sbom_ref != expected_ref {
+            return Err(ProtocolError::InvalidDigestFormat {
+                field: "predicate.eu_cra_2027_dossier.sbom_ref",
+                value: statement.predicate.eu_cra_2027_dossier.sbom_ref.clone(),
+            });
+        }
     }
     Ok(())
 }

@@ -227,6 +227,21 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
                         println!("{}", log.to_json_pretty()?);
                     }
                 }
+                OutputFormat::Markdown => {
+                    println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
+                    println!("## IRONFORGE Gate 3 ProofLock — **BLOCKED**");
+                    println!();
+                    println!(
+                        "- **Target:** `{}`",
+                        crate::markdown::escape_markdown_cell(&out.target_id)
+                    );
+                    if let Some(ref err) = out.spec_authority_error {
+                        println!(
+                            "- **Spec Authority Error:** {}",
+                            crate::markdown::escape_markdown_cell(err)
+                        );
+                    }
+                }
                 OutputFormat::Human => render_human(&out),
             }
             return Ok(1);
@@ -371,6 +386,45 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         OutputFormat::Sarif => {
             if let Some(ref log) = sarif_log {
                 println!("{}", log.to_json_pretty()?);
+            }
+        }
+        OutputFormat::Markdown => {
+            println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
+            println!(
+                "## IRONFORGE Gate 3 ProofLock — **{}**",
+                if out.passed { "VERIFIED" } else { "BLOCKED" }
+            );
+            println!();
+            println!(
+                "- **Target:** `{}`",
+                crate::markdown::escape_markdown_cell(&out.target_id)
+            );
+            println!(
+                "- **Magic Audit:** {}",
+                if out
+                    .magic_audit
+                    .as_ref()
+                    .is_some_and(|m| m.findings.is_empty())
+                {
+                    "CLEAN"
+                } else {
+                    "FAILED"
+                }
+            );
+            if let Some(ref mo) = out.mutant_oracle {
+                let bypasses = mo.bypass_witnesses.len();
+                println!(
+                    "- **Mutant-PoC Oracle:** {}/{} killed ({} bypasses)",
+                    mo.total_mutants_run.saturating_sub(bypasses),
+                    mo.total_mutants_run,
+                    bypasses
+                );
+            }
+            if let Some(ref dig) = out.proof_lock_digest {
+                println!(
+                    "- **proof.lock Digest:** `{}`",
+                    crate::markdown::escape_markdown_cell(dig)
+                );
             }
         }
         OutputFormat::Human => render_human(&out),

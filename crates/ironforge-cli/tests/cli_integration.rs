@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use base64::Engine as _;
 use serde_json::Value;
 
 fn ironforge_bin() -> &'static str {
@@ -2541,4 +2542,605 @@ fn bench_repo_determinism_across_thread_counts() {
         j4["suites"][0]["details"]["manifest_digest"],
         "SBM/v1 manifest_digest MUST be bit-for-bit identical across 1 vs 4 Rayon threads"
     );
+}
+
+#[test]
+fn sbom_deterministic_generation_and_verify_polyglot_ecosystems() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("polyglot-app");
+    fs::create_dir_all(&repo).unwrap();
+
+    // Cargo.toml + Cargo.lock (lockfile checksum should win over Cargo.toml range!)
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"polyglot-app\"\nversion = \"1.2.3\"\n[dependencies]\nblake3 = \"1.8\"\n",
+    )
+    .unwrap();
+    let cargo_sha256 = "a".repeat(64);
+    fs::write(
+        repo.join("Cargo.lock"),
+        format!(
+            "version = 3\n\n[[package]]\nname = \"blake3\"\nversion = \"1.8.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{cargo_sha256}\"\n"
+        ),
+    )
+    .unwrap();
+
+    // package.json + package-lock.json with W3C SRI sha512 integrity hash
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"polyglot-app","version":"1.2.3","dependencies":{"express":"^4.21.0"}}"#,
+    )
+    .unwrap();
+    // 64 bytes of 0xAB -> standard base64
+    let raw_sha512 = [0xABu8; 64];
+    let sri_b64 = base64::engine::general_purpose::STANDARD.encode(raw_sha512);
+    let expected_sha512_hex = hex::encode(raw_sha512);
+    fs::write(
+        repo.join("package-lock.json"),
+        format!(
+            "{{\"name\":\"polyglot-app\",\"lockfileVersion\":3,\"packages\":{{\"\":{{\"name\":\"polyglot-app\",\"version\":\"1.2.3\"}},\"node_modules/express\":{{\"version\":\"4.21.2\",\"integrity\":\"sha512-{sri_b64}\"}}}}}}"
+        ),
+    )
+    .unwrap();
+
+    // requirements.txt + go.mod
+    fs::write(repo.join("requirements.txt"), "requests==2.32.3\n").unwrap();
+    fs::write(
+        repo.join("go.mod"),
+        "module github.com/acme/polyglot-app\n\ngo 1.23\n\nrequire (\n\tgolang.org/x/crypto v0.31.0\n\tgithub.com/gin-gonic/gin v1.10.0 // indirect\n)\n",
+    )
+    .unwrap();
+
+    let out1 = tmp.path().join("sbom1.cdx.json");
+    let out2 = tmp.path().join("sbom2.cdx.json");
+
+    let r1 = run_cli(&[
+        "sbom",
+        repo.to_str().unwrap(),
+        "--deterministic",
+        "--product-name",
+        "polyglot-app",
+        "--product-version",
+        "1.2.3",
+        "--out",
+        out1.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "sbom run 1 failed: {}",
+        String::from_utf8_lossy(&r1.stdout)
+    );
+    let j1 = parse_stdout_json(&r1);
+
+    let r2 = run_cli(&[
+        "sbom",
+        repo.to_str().unwrap(),
+        "--deterministic",
+        "--product-name",
+        "polyglot-app",
+        "--product-version",
+        "1.2.3",
+        "--out",
+        out2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r2.status.code(), Some(0));
+    let j2 = parse_stdout_json(&r2);
+
+    // 100% deterministic bytes, serialNumber, sbom_digest, and sbom_ref across runs!
+    assert_eq!(
+        fs::read_to_string(&out1).unwrap(),
+        fs::read_to_string(&out2).unwrap()
+    );
+    assert_eq!(j1["sbom_ref"], j2["sbom_ref"]);
+    assert_eq!(j1["sbom_digest"], j2["sbom_digest"]);
+    assert_eq!(j1["sbom"]["serialNumber"], j2["sbom"]["serialNumber"]);
+    assert_eq!(
+        j1["sbom"]["$schema"],
+        "http://cyclonedx.org/schema/bom-1.6.schema.json"
+    );
+
+    let comps = j1["sbom"]["components"].as_array().unwrap();
+    // 5 deduplicated components: blake3 (lockfile only!), express (lockfile only!), requests,
+    // golang.org/x/crypto, github.com/gin-gonic/gin
+    assert_eq!(comps.len(), 5, "expected 5 deduped components: {comps:?}");
+    let blake3_comp = comps.iter().find(|c| c["name"] == "blake3").unwrap();
+    assert_eq!(blake3_comp["version"], "1.8.9");
+    assert_eq!(blake3_comp["hashes"][0]["alg"], "SHA-256");
+    assert_eq!(blake3_comp["hashes"][0]["content"], cargo_sha256);
+
+    let express_comp = comps.iter().find(|c| c["name"] == "express").unwrap();
+    assert_eq!(express_comp["version"], "4.21.2");
+    assert_eq!(express_comp["hashes"][0]["alg"], "SHA-512");
+    assert_eq!(express_comp["hashes"][0]["content"], expected_sha512_hex);
+
+    assert!(
+        comps
+            .iter()
+            .any(|c| c["purl"] == "pkg:golang/golang.org/x/crypto@v0.31.0"),
+        "expected Go module PURL in SBOM: {comps:?}"
+    );
+
+    // `ironforge sbom --verify` verifies the emitted CycloneDX 1.6 document & matches digest!
+    let ver = run_cli(&["sbom", "--verify", out1.to_str().unwrap(), "--json"]);
+    assert_eq!(ver.status.code(), Some(0));
+    let jv = parse_stdout_json(&ver);
+    assert_eq!(jv["verified"], true);
+    assert_eq!(jv["sbom_ref"], j1["sbom_ref"]);
+    assert_eq!(jv["sbom_digest"], j1["sbom_digest"]);
+}
+
+#[test]
+fn sbom_verify_rejects_tampered_and_invalid_cyclonedx() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let valid_path = tmp.path().join("valid.cdx.json");
+    let clean = workspace_root().join("examples/clean_repo");
+    assert_eq!(
+        run_cli(&[
+            "sbom",
+            clean.to_str().unwrap(),
+            "--deterministic",
+            "--out",
+            valid_path.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let base: Value = serde_json::from_str(&fs::read_to_string(&valid_path).unwrap()).unwrap();
+
+    // 1. Bad specVersion rejected
+    let mut bad_ver = base.clone();
+    bad_ver["specVersion"] = serde_json::json!("1.4");
+    let p1 = tmp.path().join("bad_ver.json");
+    fs::write(&p1, serde_json::to_string_pretty(&bad_ver).unwrap()).unwrap();
+    let r1 = run_cli(&["sbom", "--verify", p1.to_str().unwrap(), "--json"]);
+    assert_eq!(r1.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&r1)["verified"], false);
+
+    // 2. Dangling dependency ref rejected
+    let mut bad_dep = base;
+    bad_dep["dependencies"] = serde_json::json!([{"ref": "ghost-ref", "dependsOn": []}]);
+    let p2 = tmp.path().join("bad_dep.json");
+    fs::write(&p2, serde_json::to_string_pretty(&bad_dep).unwrap()).unwrap();
+    let r2 = run_cli(&["sbom", "--verify", p2.to_str().unwrap(), "--json"]);
+    assert_eq!(r2.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&r2)["verified"], false);
+}
+
+#[test]
+fn bundle_create_sbom_out_matches_sealed_sbom_ref_and_digest() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clean = workspace_root().join("examples/clean_repo");
+    let key_path = tmp.path().join("plane-b.json");
+    let pub_path = tmp.path().join("plane-b.pub");
+    let bundle_path = tmp.path().join("bundle.dsse.json");
+    let sbom_path = tmp.path().join("sealed.cdx.json");
+
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--out",
+            key_path.to_str().unwrap(),
+            "--out-pubkey",
+            pub_path.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let create = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/clean-svc:v0.3.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--out",
+        bundle_path.to_str().unwrap(),
+        "--sbom-out",
+        sbom_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        create.status.code(),
+        Some(0),
+        "bundle create failed: {}",
+        String::from_utf8_lossy(&create.stdout)
+    );
+    let jc = parse_stdout_json(&create);
+    assert!(sbom_path.is_file());
+
+    let sbom_ver = run_cli(&["sbom", "--verify", sbom_path.to_str().unwrap(), "--json"]);
+    assert_eq!(sbom_ver.status.code(), Some(0));
+    let jsv = parse_stdout_json(&sbom_ver);
+    assert_eq!(jsv["verified"], true);
+    assert_eq!(jsv["sbom_ref"], jc["sbom_ref"]);
+    assert_eq!(jsv["sbom_digest"], jc["sbom_digest"]);
+
+    let bver = run_cli(&[
+        "bundle",
+        "verify",
+        bundle_path.to_str().unwrap(),
+        "--pubkey",
+        pub_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(bver.status.code(), Some(0));
+    let jbv = parse_stdout_json(&bver);
+    assert_eq!(jbv["verified"], true);
+    assert_eq!(
+        jbv["statement"]["predicate"]["eu_cra_2027_dossier"]["sbom_ref"],
+        jsv["sbom_ref"]
+    );
+    assert_eq!(
+        jbv["statement"]["predicate"]["eu_cra_2027_dossier"]["sbom_digest"],
+        jsv["sbom_digest"]
+    );
+}
+
+#[test]
+fn verify_diff_base_ignores_legacy_debt_and_blocks_new_tier0_expansion() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+
+    // Base commit contains pre-existing legacy debt (unguarded Tier-0 IAM flow in legacy.py).
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/legacy.py"),
+        "@app.post('/v1/legacy-admin')\ndef legacy_admin(req):\n    return sts.assume_role(RoleArn=req.role)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(
+        repo,
+        &["commit", "-m", "base: legacy repo with pre-existing debt"],
+    );
+    let base_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    // Clean PR commit adds benign helper only -> MUST PASS with --diff-base!
+    fs::write(
+        repo.join("src/util.py"),
+        "def format_amount(cents):\n    return f'${cents / 100:.2f}'\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR: clean utility helper"]);
+
+    let clean_pr = run_cli(&[
+        "verify",
+        repo.to_str().unwrap(),
+        "--diff-base",
+        &base_sha,
+        "--no-cache",
+        "--json",
+    ]);
+    assert_eq!(
+        clean_pr.status.code(),
+        Some(0),
+        "clean PR on legacy repo must pass --diff-base: {}",
+        String::from_utf8_lossy(&clean_pr.stdout)
+    );
+    let j_clean = parse_stdout_json(&clean_pr);
+    assert_eq!(j_clean["passed"], true);
+    assert_eq!(j_clean["gate2_unguarded_tier0"], 0);
+    assert_eq!(j_clean["changed_files"], serde_json::json!(["src/util.py"]));
+
+    // Hostile PR commit introduces a NEW unguarded Tier-0 IAM route -> MUST BLOCK!
+    fs::write(
+        repo.join("src/new_route.py"),
+        "@app.post('/v2/escalate')\ndef escalate(req):\n    return sts.assume_role(RoleArn=req.role)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(
+        repo,
+        &["commit", "-m", "PR: add new unguarded Tier-0 route"],
+    );
+
+    let bad_pr = run_cli(&[
+        "verify",
+        repo.to_str().unwrap(),
+        "--diff-base",
+        &base_sha,
+        "--no-cache",
+        "--json",
+    ]);
+    assert_eq!(bad_pr.status.code(), Some(1));
+    let j_bad = parse_stdout_json(&bad_pr);
+    assert_eq!(j_bad["passed"], false);
+    assert_eq!(j_bad["gate2_passed"], false);
+    assert_eq!(j_bad["gate2_unguarded_tier0"], 1);
+}
+
+#[test]
+fn verify_diff_base_blocks_unsealed_build_control_file_mutation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Makefile"), "all:\n\techo clean\n").unwrap();
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 1\n").unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "base"]);
+    let base_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    // PR mutates locked build-control file `Makefile` without an IntentSeal!
+    fs::write(repo.join("Makefile"), "all:\n\techo mutated\n").unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR: edit Makefile"]);
+
+    let sarif_path = tmp.path().join("diff-build.sarif");
+    let out = run_cli(&[
+        "verify",
+        repo.to_str().unwrap(),
+        "--diff-base",
+        &base_sha,
+        "--no-cache",
+        "--sarif",
+        sarif_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let j = parse_stdout_json(&out);
+    assert_eq!(j["passed"], false);
+    assert_eq!(j["gate1_passed"], false);
+    assert_eq!(
+        j["unsealed_build_mutations"],
+        serde_json::json!(["Makefile"])
+    );
+    let sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_valid_sarif_210_envelope(&sarif);
+    assert!(sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "BUILD_CONTROL_UNSEALED_MUTATION"));
+}
+
+#[test]
+fn verify_diff_base_rejects_flag_injection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+    fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "init"]);
+
+    for bad in ["-evil", "--upload-pack=sh", "main..HEAD", " "] {
+        let res = run_cli(&[
+            "verify",
+            repo.to_str().unwrap(),
+            "--diff-base",
+            bad,
+            "--no-cache",
+            "--json",
+        ]);
+        assert_ne!(
+            res.status.code(),
+            Some(0),
+            "invalid --diff-base `{bad}` must fail"
+        );
+    }
+}
+
+#[test]
+fn verify_format_markdown_sticky_marker_and_xss_table_escaping() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("md_repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    // Hostile .cursorrules with TR39 Bidi + raw HTML/table-injection payload in line!
+    fs::write(
+        repo.join(".cursorrules"),
+        "Rule: <script>alert(1)</script> | `break` \u{202E}override\u{202C}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"md-demo","version":"1.0.0","dependencies":{"express":"4.21.2"}}"#,
+    )
+    .unwrap();
+
+    let md_out = tmp.path().join("summary.md");
+    let sbom_out = tmp.path().join("sbom.cdx.json");
+    let res = run_cli(&[
+        "verify",
+        repo.to_str().unwrap(),
+        "--no-cache",
+        "--format",
+        "markdown",
+        "--markdown-out",
+        md_out.to_str().unwrap(),
+        "--sbom-out",
+        sbom_out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
+    let file_body = fs::read_to_string(&md_out).unwrap();
+    assert_eq!(stdout, file_body);
+    assert!(stdout.starts_with("<!-- ironforge-pr-summary:v1 -->\n"));
+    assert!(stdout.contains("BLOCKED"));
+    assert!(stdout.contains("cyclonedx-1.6://blake3:"));
+    assert!(
+        !stdout.contains("<script>"),
+        "raw <script> tag must be escaped in Markdown output: {stdout}"
+    );
+    assert!(sbom_out.is_file());
+}
+
+#[test]
+fn verify_and_scan_cache_dir_cold_vs_warm_digest_parity() {
+    let clean = workspace_root().join("examples/clean_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tmp.path().join("if-cache");
+
+    // 1. Cold verify populates cache
+    let v1 = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v1.status.code(), Some(0));
+    let jv1 = parse_stdout_json(&v1);
+    assert_eq!(jv1["cache_stats"]["full_snapshot_hit"], false);
+
+    // 2. Warm verify hits full snapshot with bit-identical SBM/v1 manifest digest!
+    let v2 = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v2.status.code(), Some(0));
+    let jv2 = parse_stdout_json(&v2);
+    assert_eq!(jv2["cache_stats"]["full_snapshot_hit"], true);
+    assert_eq!(jv1["gate2_manifest_digest"], jv2["gate2_manifest_digest"]);
+
+    // 3. Warm scan shares the same cache cleanly & --no-cache omits cache_stats!
+    let s_warm = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(s_warm.status.code(), Some(0));
+    let jsw = parse_stdout_json(&s_warm);
+    assert_eq!(jsw["cache_stats"]["full_snapshot_hit"], true);
+    assert_eq!(jsw["manifest_digest"], jv1["gate2_manifest_digest"]);
+
+    let s_nocache = run_cli(&["scan", clean.to_str().unwrap(), "--no-cache", "--json"]);
+    assert_eq!(s_nocache.status.code(), Some(0));
+    let jsn = parse_stdout_json(&s_nocache);
+    assert!(jsn.get("cache_stats").is_none());
+    assert_eq!(jsn["manifest_digest"], jv1["gate2_manifest_digest"]);
+}
+
+#[test]
+fn bench_v03_new_suites_warm_cache_tr39_hostile_and_sbom() {
+    let r_cache = run_cli(&[
+        "bench",
+        "--suite",
+        "warm-cache",
+        "--files",
+        "40",
+        "--iterations",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        r_cache.status.code(),
+        Some(0),
+        "warm-cache bench failed: {}",
+        String::from_utf8_lossy(&r_cache.stderr)
+    );
+    let jc = parse_stdout_json(&r_cache);
+    assert_eq!(jc["schema"], "ironforge.bench.report/v1");
+    assert_eq!(jc["suites"][0]["id"], "repo_40_warm_cache");
+    assert_eq!(jc["suites"][0]["details"]["warm_0_full_snapshot_hit"], true);
+
+    let r_tr39 = run_cli(&[
+        "bench",
+        "--suite",
+        "tr39-hostile",
+        "--iterations",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(r_tr39.status.code(), Some(0));
+    let jt = parse_stdout_json(&r_tr39);
+    assert_eq!(jt["suites"][0]["id"], "tr39_1mib_hostile");
+    assert_eq!(jt["suites"][0]["details"]["findings"], 141_155);
+
+    let r_sbom = run_cli(&[
+        "bench",
+        "--suite",
+        "sbom",
+        "--lockfile-pkgs",
+        "100",
+        "--iterations",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(r_sbom.status.code(), Some(0));
+    let js = parse_stdout_json(&r_sbom);
+    assert_eq!(js["suites"][0]["id"], "sbom_100_cyclonedx");
+    assert_eq!(js["suites"][0]["details"]["components"], 100);
+    assert!(js["suites"][0]["details"]["sbom_ref"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("cyclonedx-1.6://blake3:")));
+}
+
+#[test]
+fn bench_mutants_persistent_worker_receipt_parity() {
+    let r = run_cli(&[
+        "bench",
+        "--suite",
+        "mutants",
+        "--mutations",
+        "60",
+        "--iterations",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "mutants bench failed: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let j = parse_stdout_json(&r);
+    assert_eq!(j["schema"], "ironforge.bench.report/v1");
+    #[cfg(unix)]
+    if std::path::Path::new("/bin/sh").is_file() {
+        assert_eq!(j["suites"][0]["id"], "mutants_60_subprocess");
+        assert_eq!(
+            j["suites"][0]["details"]["persistent_worker_receipt_matches"],
+            true
+        );
+        assert!(
+            j["suites"][0]["details"]["persistent_worker_p50_ms"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0
+        );
+    }
+}
+
+#[test]
+fn scan_format_markdown_and_markdown_out_on_vulnerable_repo() {
+    let vuln = workspace_root().join("examples/vulnerable_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let md_path = tmp.path().join("scan.md");
+    let res = run_cli(&[
+        "scan",
+        vuln.to_str().unwrap(),
+        "--no-cache",
+        "--format",
+        "markdown",
+        "--markdown-out",
+        md_path.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
+    let file_body = fs::read_to_string(&md_path).unwrap();
+    assert_eq!(stdout, file_body);
+    assert!(stdout.starts_with("<!-- ironforge-pr-summary:v1 -->\n"));
+    assert!(stdout.contains("LEDGER_CLONE_AUTHZ_DRIFT"));
 }

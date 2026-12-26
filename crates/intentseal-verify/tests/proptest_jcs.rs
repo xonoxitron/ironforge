@@ -231,3 +231,94 @@ fn jcs_rfc8785_section_3_2_3_surrogate_before_bmp_private_use() {
     let jcs = canonicalize_jcs_value(&Value::Object(map)).unwrap();
     assert_eq!(jcs, "{\"ascii\":3,\"\u{1F600}\":2,\"\u{E000}\":1}");
 }
+
+fn reference_jcs_string(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn arb_escape_heavy_string() -> impl Strategy<Value = String> {
+    let char_strat = prop_oneof![
+        prop::char::range('\u{0000}', '\u{001F}'),
+        Just('"'),
+        Just('\\'),
+        prop::char::range(' ', '~'),
+        prop::char::range('\u{0080}', '\u{07FF}'),
+        prop::char::range('\u{E000}', '\u{FFFD}'),
+        prop::char::range('\u{10000}', '\u{10FFFF}'),
+    ];
+    prop::collection::vec(char_strat, 0..128).prop_map(|cs| cs.into_iter().collect())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Property #7 (v0.3.0): Bulk-slice `write_jcs_string` matches char-by-char RFC 8785
+    /// reference string escaping on every combination of control bytes, quotes, backslashes,
+    /// ASCII spans, BMP, and astral Unicode.
+    #[test]
+    fn jcs_bulk_string_escape_parity_proptest(s in arb_escape_heavy_string()) {
+        let actual = canonicalize_jcs_value(&Value::String(s.clone())).expect("jcs string");
+        let expected = reference_jcs_string(&s);
+        prop_assert_eq!(&actual, &expected);
+        let decoded: String = serde_json::from_str(&actual).expect("valid JSON string");
+        prop_assert_eq!(decoded, s);
+    }
+}
+
+#[test]
+fn jcs_all_control_characters_exact_escapes() {
+    for byte in 0u8..0x20 {
+        let ch = byte as char;
+        let s = ch.to_string();
+        let actual = canonicalize_jcs(&s).expect("control char JCS");
+        let expected = reference_jcs_string(&s);
+        assert_eq!(actual, expected, "mismatch on control byte 0x{byte:02x}");
+        let roundtrip: String = serde_json::from_str(&actual).expect("roundtrip");
+        assert_eq!(roundtrip, s);
+    }
+    assert_eq!(canonicalize_jcs(&"\"\\").expect("quote+bs"), "\"\\\"\\\\\"");
+}
+
+#[test]
+fn jcs_large_string_mixed_escape_spans() {
+    let mut s = String::new();
+    for i in 0..256 {
+        s.push_str("plain_ascii_span_0123456789_");
+        if i % 4 == 0 {
+            s.push('"');
+        } else if i % 4 == 1 {
+            s.push('\\');
+        } else if i % 4 == 2 {
+            s.push('\u{0001}');
+        } else {
+            s.push_str("αβγ😀");
+        }
+    }
+    let actual = canonicalize_jcs(&s).expect("large string JCS");
+    assert_eq!(actual, reference_jcs_string(&s));
+    let decoded: String = serde_json::from_str(&actual).expect("decode");
+    assert_eq!(decoded, s);
+}

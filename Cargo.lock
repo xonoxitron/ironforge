@@ -138,6 +138,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -645,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "intentseal-verify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -664,9 +665,10 @@ dependencies = [
 
 [[package]]
 name = "ironforge-cleanroom"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
+ "base64",
  "blake3",
  "ed25519-dalek",
  "globset",
@@ -692,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -725,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-ledger"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -743,6 +745,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "subtle",
  "tempfile",
  "thiserror",
  "toml",
@@ -751,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-prooflock"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -774,13 +777,14 @@ dependencies = [
 
 [[package]]
 name = "ironforge-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
  "ed25519-dalek",
  "hex",
  "intentseal-verify",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",

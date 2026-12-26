@@ -1422,6 +1422,7 @@ fn pkggate_exact_14_day_boundary_future_clock_skew_and_epoch_0() {
         source_file: "package.json".to_string(),
         line: 3,
         is_dev: false,
+        integrity_hash: None,
     };
     let make_meta = |published_at| PackageReleaseMetadata {
         ecosystem: PackageEcosystem::Npm,

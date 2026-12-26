@@ -62,11 +62,12 @@ pub use crate::digest::{
 };
 pub use crate::error::ProtocolError;
 pub use crate::eu_cra::{
-    build_eu_cra_dossier, evaluate_eu_cra_compliance, CycloneDx16Builder, CycloneDx16Sbom,
-    CycloneDxComponent, CycloneDxHash, CycloneDxMetadata, CycloneDxProperty, CycloneDxTool,
-    EuCraAnnexICheck, EuCraComplianceReport, Spdx30AiBom, Spdx30AiBomBuilder, Spdx30AiPackage,
-    Spdx30CreationInfo, Spdx30McpToolElement, CONTINUOUS_BOUNDARY_DELTA_MONOTONIC,
-    CONTINUOUS_BOUNDARY_DELTA_VIOLATION, CONTINUOUS_BOUNDARY_DELTA_WAIVED, CYCLONEDX_BOM_FORMAT,
+    build_eu_cra_dossier, evaluate_eu_cra_compliance, is_valid_purl, CycloneDx16Builder,
+    CycloneDx16Sbom, CycloneDxComponent, CycloneDxDependency, CycloneDxHash, CycloneDxMetadata,
+    CycloneDxProperty, CycloneDxTool, EuCraAnnexICheck, EuCraComplianceReport, Spdx30AiBom,
+    Spdx30AiBomBuilder, Spdx30AiPackage, Spdx30CreationInfo, Spdx30McpToolElement,
+    CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, CONTINUOUS_BOUNDARY_DELTA_VIOLATION,
+    CONTINUOUS_BOUNDARY_DELTA_WAIVED, CYCLONEDX_BOM_FORMAT, CYCLONEDX_SCHEMA_URI_1_6,
     CYCLONEDX_SPEC_VERSION, EU_CRA_REGULATION_ID, SPDX_3_0_CONTEXT_URI,
 };
 pub use crate::proof_lock::{
@@ -204,6 +205,7 @@ mod tests {
                     sbom_ref:
                         "cyclonedx-1.6://blake3:aa12000000000000000000000000000000000000000000000000000000000004"
                             .to_string(),
+                    sbom_digest: None,
                     aibom_ref:
                         "spdx-3.0-ai://blake3:bb34000000000000000000000000000000000000000000000000000000000005"
                             .to_string(),
@@ -530,8 +532,10 @@ mod tests {
         .with_root_purl("pkg:oci/payments-api@v4.12.0")
         .add_component(CycloneDxComponent {
             component_type: "library".to_string(),
+            bom_ref: None,
             name: "openssl".to_string(),
             version: "3.0.11".to_string(),
+            scope: None,
             purl: Some("pkg:deb/debian/openssl@3.0.11".to_string()),
             hashes: vec![CycloneDxHash {
                 alg: "SHA-256".to_string(),
@@ -935,8 +939,10 @@ mod tests {
         );
         let make_comp = |i: usize| CycloneDxComponent {
             component_type: "library".to_string(),
+            bom_ref: None,
             name: format!("pkg-{i:04}"),
             version: format!("1.{}.0", i % 10),
+            scope: None,
             purl: Some(format!("pkg:cargo/pkg-{i:04}@1.{}.0", i % 10)),
             hashes: Vec::new(),
             properties: Vec::new(),

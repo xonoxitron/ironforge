@@ -1,5 +1,5 @@
-//! Single-pass Aho-Corasick sink & opaque-escape matchers, fast-path callee extractor, and
-//! async topic / ARN pattern helpers.
+//! Single-pass Aho-Corasick sink & opaque-escape matchers (with direct resource dispatch),
+//! fast-path callee + qualified-callee extractor, and async topic / ARN pattern helpers.
 
 use std::sync::OnceLock;
 
@@ -9,410 +9,738 @@ use regex::Regex;
 
 use super::{static_regex, ExtractedSinkDetail, SinkCategory, SinkSensitivityTier};
 
-const SINK_GROUP_IAM: u8 = 1 << 0;
-const SINK_GROUP_EXEC: u8 = 1 << 1;
-const SINK_GROUP_SECRET: u8 = 1 << 2;
-const SINK_GROUP_LEDGER: u8 = 1 << 3;
-const SINK_GROUP_RAW_SQL: u8 = 1 << 4;
-const SINK_GROUP_EGRESS: u8 = 1 << 5;
+const SINK_GROUP_IAM: u8 = 0;
+const SINK_GROUP_EXEC: u8 = 1;
+const SINK_GROUP_SECRET: u8 = 2;
+const SINK_GROUP_LEDGER: u8 = 3;
+const SINK_GROUP_RAW_SQL: u8 = 4;
+const SINK_GROUP_EGRESS: u8 = 5;
+
+const GROUP_BIT_IAM: u8 = 1 << SINK_GROUP_IAM;
+const GROUP_BIT_EXEC: u8 = 1 << SINK_GROUP_EXEC;
+const GROUP_BIT_SECRET: u8 = 1 << SINK_GROUP_SECRET;
+const GROUP_BIT_LEDGER: u8 = 1 << SINK_GROUP_LEDGER;
+const GROUP_BIT_RAW_SQL: u8 = 1 << SINK_GROUP_RAW_SQL;
+const GROUP_BIT_EGRESS: u8 = 1 << SINK_GROUP_EGRESS;
 
 struct SinkPatternSpec {
     pattern: &'static str,
-    group: u8,
+    group_idx: u8,
     case_sensitive: bool,
     word_boundary: bool,
+    reject_dot_prefix: bool,
+    default_resource: &'static str,
+    priority: u8,
 }
 
 const SINK_SPECS: &[SinkPatternSpec] = &[
-    // Group 1: Tier-0 IAM / Cloud Policy Mutations
+    // Group 0: Tier-0 IAM / Cloud Policy Mutations
     SinkPatternSpec {
         pattern: "AssumeRole",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:AssumeRole",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "assume_role",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
-    },
-    SinkPatternSpec {
-        pattern: "aws:iam:",
-        group: SINK_GROUP_IAM,
-        case_sensitive: false,
-        word_boundary: false,
-    },
-    SinkPatternSpec {
-        pattern: "create_policy",
-        group: SINK_GROUP_IAM,
-        case_sensitive: false,
-        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:AssumeRole",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "attach_role_policy",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:AttachRolePolicy",
+        priority: 5,
     },
     SinkPatternSpec {
         pattern: "put_role_policy",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:PutRolePolicy",
+        priority: 4,
+    },
+    SinkPatternSpec {
+        pattern: "create_policy",
+        group_idx: SINK_GROUP_IAM,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:CreatePolicy",
+        priority: 3,
     },
     SinkPatternSpec {
         pattern: "create_access_key",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:CreateAccessKey",
+        priority: 2,
+    },
+    SinkPatternSpec {
+        pattern: "aws:iam:",
+        group_idx: SINK_GROUP_IAM,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:PolicyMutation",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "grant_admin",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:PolicyMutation",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "clusterrolebinding",
-        group: SINK_GROUP_IAM,
+        group_idx: SINK_GROUP_IAM,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "aws:iam:PolicyMutation",
+        priority: 1,
     },
-    // Group 2: Tier-0 Shell / Command Execution
+    // Group 1: Tier-0 Shell / Command Execution (Python, JS/TS, Rust, Go, Java/Kotlin, C/C++)
     SinkPatternSpec {
         pattern: "subprocess.run",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:subprocess",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "subprocess.popen",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:subprocess",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "subprocess.call",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:subprocess",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "subprocess.check_output",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:subprocess",
+        priority: 6,
     },
     SinkPatternSpec {
         pattern: "os.system(",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:os.system",
+        priority: 5,
     },
     SinkPatternSpec {
         pattern: "os.popen(",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
-    },
-    SinkPatternSpec {
-        pattern: "child_process",
-        group: SINK_GROUP_EXEC,
-        case_sensitive: false,
-        word_boundary: false,
-    },
-    SinkPatternSpec {
-        pattern: "execsync(",
-        group: SINK_GROUP_EXEC,
-        case_sensitive: false,
-        word_boundary: false,
-    },
-    SinkPatternSpec {
-        pattern: "spawnsync(",
-        group: SINK_GROUP_EXEC,
-        case_sensitive: false,
-        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:os.system",
+        priority: 5,
     },
     SinkPatternSpec {
         pattern: "Command::new(",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:std::process::Command",
+        priority: 4,
     },
     SinkPatternSpec {
         pattern: "exec.Command(",
-        group: SINK_GROUP_EXEC,
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:os/exec.Command",
+        priority: 3,
     },
     SinkPatternSpec {
-        pattern: "runtime.getruntime().exec",
-        group: SINK_GROUP_EXEC,
+        pattern: "ProcessBuilder(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "shell:java.lang.ProcessBuilder",
+        priority: 3,
+    },
+    SinkPatternSpec {
+        pattern: "Runtime.getRuntime().exec",
+        group_idx: SINK_GROUP_EXEC,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:java.lang.Runtime.exec",
+        priority: 3,
     },
-    // Group 3: Tier-0 Secrets / KMS / Vault / Env Secret Reads
+    SinkPatternSpec {
+        pattern: "InitialContext.lookup",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "java:jndi:InitialContext.lookup",
+        priority: 3,
+    },
+    SinkPatternSpec {
+        pattern: "child_process",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:child_process",
+        priority: 2,
+    },
+    SinkPatternSpec {
+        pattern: "execsync(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:child_process",
+        priority: 2,
+    },
+    SinkPatternSpec {
+        pattern: "spawnsync(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "shell:child_process",
+        priority: 2,
+    },
+    SinkPatternSpec {
+        pattern: "system(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "shell:c:system",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "popen(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "shell:c:popen",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "execve(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "shell:c:execve",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "execvp(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "shell:c:execvp",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "execl(",
+        group_idx: SINK_GROUP_EXEC,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "shell:c:execl",
+        priority: 1,
+    },
+    // Group 2: Tier-0 Secrets / KMS / Vault / Env Secret Reads
     SinkPatternSpec {
         pattern: "get_secret_value",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:aws:secretsmanager",
+        priority: 4,
     },
     SinkPatternSpec {
         pattern: "GetSecretValue",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:aws:secretsmanager",
+        priority: 4,
     },
     SinkPatternSpec {
         pattern: "secretsmanager",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:aws:secretsmanager",
+        priority: 4,
     },
     SinkPatternSpec {
         pattern: "kms.decrypt",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:aws:kms:Decrypt",
+        priority: 3,
     },
     SinkPatternSpec {
         pattern: "vault.read",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:vault:read",
+        priority: 2,
     },
     SinkPatternSpec {
         pattern: "os.environ[",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "os.environ.get(",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "os.getenv(",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "process.env.",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "std::env::var(",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "os.Getenv(",
-        group: SINK_GROUP_SECRET,
+        group_idx: SINK_GROUP_SECRET,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
     },
-    // Group 4a: Tier-0 Billing / Ledger Writes
+    SinkPatternSpec {
+        pattern: "System.getenv(",
+        group_idx: SINK_GROUP_SECRET,
+        case_sensitive: true,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "secret:env:read",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "getenv(",
+        group_idx: SINK_GROUP_SECRET,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: true,
+        default_resource: "secret:env:read",
+        priority: 1,
+    },
+    // Group 3: Tier-0 Billing / Ledger Writes
     SinkPatternSpec {
         pattern: "ledger.credit",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "ledger.debit",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "ledger.write",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "ledger.transfer",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "stripe.refund",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "stripe.transfers",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "issue_refund(",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "transfer_funds(",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "payout(",
-        group: SINK_GROUP_LEDGER,
+        group_idx: SINK_GROUP_LEDGER,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "billing:ledger:mutate",
+        priority: 1,
     },
-    // Group 4b: Raw SQL Queries
+    // Group 4: Raw SQL Queries (Python, JS/TS, Rust, Go, Java/Kotlin JDBC)
     SinkPatternSpec {
         pattern: "cursor.execute(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "db.execute(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "db.exec(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "db.query(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "raw_sql(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "execute_raw(",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "sqlx::query",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "prisma.$queryraw",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "prisma.$executeraw",
-        group: SINK_GROUP_RAW_SQL,
+        group_idx: SINK_GROUP_RAW_SQL,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "createStatement(",
+        group_idx: SINK_GROUP_RAW_SQL,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "executeQuery(",
+        group_idx: SINK_GROUP_RAW_SQL,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "executeUpdate(",
+        group_idx: SINK_GROUP_RAW_SQL,
+        case_sensitive: true,
+        word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_write",
+        priority: 2,
+    },
+    SinkPatternSpec {
+        pattern: "jdbcTemplate.execute(",
+        group_idx: SINK_GROUP_RAW_SQL,
+        case_sensitive: false,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "sql:raw_query",
+        priority: 1,
     },
     // Group 5: External Network Egress
     SinkPatternSpec {
         pattern: "requests.get(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "requests.post(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "requests.put(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "requests.request(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "httpx.get(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "httpx.post(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "urllib.request",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "fetch(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "axios.get(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "axios.post(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "reqwest::",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "http.Get(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "http.Post(",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: true,
         word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
+    },
+    SinkPatternSpec {
+        pattern: "HttpClient.newHttpClient",
+        group_idx: SINK_GROUP_EGRESS,
+        case_sensitive: true,
+        word_boundary: false,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
     SinkPatternSpec {
         pattern: "curl ",
-        group: SINK_GROUP_EGRESS,
+        group_idx: SINK_GROUP_EGRESS,
         case_sensitive: false,
         word_boundary: true,
+        reject_dot_prefix: false,
+        default_resource: "net:http:egress",
+        priority: 1,
     },
 ];
 
@@ -460,6 +788,8 @@ const OPAQUE_ESCAPE_SPECS: &[(&str, &str)] = &[
     (".MethodByName(", "go_reflect_method"),
     ("vm.runInNewContext(", "node_vm"),
     ("libloading::Library", "rust_dlopen"),
+    ("dlopen(", "c_dlopen"),
+    ("dlsym(", "c_dlsym"),
 ];
 
 fn opaque_escape_automaton() -> Option<&'static AhoCorasick> {
@@ -482,20 +812,15 @@ fn is_word_boundary_before(haystack: &str, byte_idx: usize) -> bool {
 }
 
 #[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+fn is_preceded_by_dot(haystack: &str, byte_idx: usize) -> bool {
+    haystack
+        .get(..byte_idx)
+        .is_some_and(|before| before.ends_with('.'))
 }
 
 /// Detects Tier-0 / Tier-1 / Tier-2 sinks on a single pre-sanitized code line using a single-pass
-/// `AhoCorasick` automaton (zero allocations when no sink patterns match).
+/// `AhoCorasick` automaton with direct resource-tag dispatch (zero secondary rescans and zero
+/// allocations when no sink patterns match).
 pub(crate) fn detect_line_sinks(
     code_no_strings: &str,
     code_no_comments: &str,
@@ -508,11 +833,15 @@ pub(crate) fn detect_line_sinks(
     };
 
     let mut groups: u8 = 0;
+    let mut group_res: [&'static str; 6] = [""; 6];
+    let mut group_prio: [u8; 6] = [0; 6];
+
     for m in ac.find_overlapping_iter(code_no_strings) {
         let Some(spec) = SINK_SPECS.get(m.pattern().as_usize()) else {
             continue;
         };
-        if (groups & spec.group) != 0 {
+        let g = spec.group_idx as usize;
+        if spec.priority <= group_prio[g] {
             continue;
         }
         if spec.case_sensitive && code_no_strings.get(m.start()..m.end()) != Some(spec.pattern) {
@@ -521,7 +850,12 @@ pub(crate) fn detect_line_sinks(
         if spec.word_boundary && !is_word_boundary_before(code_no_strings, m.start()) {
             continue;
         }
-        groups |= spec.group;
+        if spec.reject_dot_prefix && is_preceded_by_dot(code_no_strings, m.start()) {
+            continue;
+        }
+        groups |= 1u8 << spec.group_idx;
+        group_res[g] = spec.default_resource;
+        group_prio[g] = spec.priority;
     }
 
     if groups == 0 {
@@ -531,29 +865,14 @@ pub(crate) fn detect_line_sinks(
     let mut hits = Vec::new();
 
     // 1. Tier-0 IAM / Cloud Policy Mutations
-    if (groups & SINK_GROUP_IAM) != 0 {
+    if (groups & GROUP_BIT_IAM) != 0 {
         let arn = extract_arn_from_text(code_no_comments).unwrap_or_default();
-        let resource = if code_no_strings.contains("AssumeRole")
-            || contains_ascii_ignore_case(code_no_strings, "assume_role")
-        {
-            "aws:iam:AssumeRole".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "attach_role_policy") {
-            "aws:iam:AttachRolePolicy".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "put_role_policy") {
-            "aws:iam:PutRolePolicy".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "create_policy") {
-            "aws:iam:CreatePolicy".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "create_access_key") {
-            "aws:iam:CreateAccessKey".to_string()
-        } else {
-            "aws:iam:PolicyMutation".to_string()
-        };
         let sink_id = format!("sink::iam::{rel}::L{line_no}");
         hits.push(ExtractedSinkDetail {
             sink: SbmSink {
                 id: sink_id,
                 tier: SinkTier::Tier0Iam,
-                resource,
+                resource: group_res[SINK_GROUP_IAM as usize].to_string(),
                 iac_arn: arn,
             },
             category: SinkCategory::IamPolicy,
@@ -565,26 +884,13 @@ pub(crate) fn detect_line_sinks(
     }
 
     // 2. Tier-0 Shell / Command Execution
-    if (groups & SINK_GROUP_EXEC) != 0 {
-        let resource = if contains_ascii_ignore_case(code_no_strings, "subprocess") {
-            "shell:subprocess".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "os.system")
-            || contains_ascii_ignore_case(code_no_strings, "os.popen")
-        {
-            "shell:os.system".to_string()
-        } else if code_no_strings.contains("Command::new") {
-            "shell:std::process::Command".to_string()
-        } else if code_no_strings.contains("exec.Command") {
-            "shell:os/exec.Command".to_string()
-        } else {
-            "shell:child_process".to_string()
-        };
+    if (groups & GROUP_BIT_EXEC) != 0 {
         let sink_id = format!("sink::exec::{rel}::L{line_no}");
         hits.push(ExtractedSinkDetail {
             sink: SbmSink {
                 id: sink_id,
                 tier: SinkTier::Tier0Exec,
-                resource,
+                resource: group_res[SINK_GROUP_EXEC as usize].to_string(),
                 iac_arn: String::new(),
             },
             category: SinkCategory::ShellExec,
@@ -596,24 +902,13 @@ pub(crate) fn detect_line_sinks(
     }
 
     // 3. Tier-0 Secrets / KMS / Vault / Env Secret Reads
-    if (groups & SINK_GROUP_SECRET) != 0 {
-        let resource = if contains_ascii_ignore_case(code_no_strings, "secretsmanager")
-            || contains_ascii_ignore_case(code_no_strings, "secret_value")
-        {
-            "secret:aws:secretsmanager".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "kms") {
-            "secret:aws:kms:Decrypt".to_string()
-        } else if contains_ascii_ignore_case(code_no_strings, "vault") {
-            "secret:vault:read".to_string()
-        } else {
-            "secret:env:read".to_string()
-        };
+    if (groups & GROUP_BIT_SECRET) != 0 {
         let sink_id = format!("sink::secret::{rel}::L{line_no}");
         hits.push(ExtractedSinkDetail {
             sink: SbmSink {
                 id: sink_id,
                 tier: SinkTier::Tier0Secret,
-                resource,
+                resource: group_res[SINK_GROUP_SECRET as usize].to_string(),
                 iac_arn: extract_arn_from_text(code_no_comments).unwrap_or_default(),
             },
             category: SinkCategory::SecretsAccess,
@@ -625,18 +920,19 @@ pub(crate) fn detect_line_sinks(
     }
 
     // 4. Tier-0 Billing / Ledger Writes & Raw SQL Queries
-    let is_ledger_or_billing = (groups & SINK_GROUP_LEDGER) != 0;
-    let is_raw_sql = (groups & SINK_GROUP_RAW_SQL) != 0;
+    let is_ledger_or_billing = (groups & GROUP_BIT_LEDGER) != 0;
+    let is_raw_sql = (groups & GROUP_BIT_RAW_SQL) != 0;
     if is_ledger_or_billing || is_raw_sql {
         let is_mutating_sql = !is_ledger_or_billing
-            && mutating_sql_automaton().is_some_and(|ac| ac.is_match(code_no_comments));
+            && (group_res[SINK_GROUP_RAW_SQL as usize] == "sql:raw_write"
+                || mutating_sql_automaton().is_some_and(|ac| ac.is_match(code_no_comments)));
 
         let (tier, sensitivity, resource) = if is_ledger_or_billing || is_mutating_sql {
             (
                 SinkTier::Tier0Billing,
                 SinkSensitivityTier::Tier0,
                 if is_ledger_or_billing {
-                    "billing:ledger:mutate".to_string()
+                    group_res[SINK_GROUP_LEDGER as usize].to_string()
                 } else {
                     "sql:raw_write".to_string()
                 },
@@ -645,7 +941,7 @@ pub(crate) fn detect_line_sinks(
             (
                 SinkTier::Tier1Standard,
                 SinkSensitivityTier::Tier1,
-                "sql:raw_query".to_string(),
+                group_res[SINK_GROUP_RAW_SQL as usize].to_string(),
             )
         };
         let sink_id = format!("sink::sql::{rel}::L{line_no}");
@@ -665,13 +961,13 @@ pub(crate) fn detect_line_sinks(
     }
 
     // 5. Tier-1 / Tier-2 External Network Egress
-    if (groups & SINK_GROUP_EGRESS) != 0 {
+    if (groups & GROUP_BIT_EGRESS) != 0 {
         let sink_id = format!("sink::egress::{rel}::L{line_no}");
         hits.push(ExtractedSinkDetail {
             sink: SbmSink {
                 id: sink_id,
                 tier: SinkTier::Tier1Standard,
-                resource: "net:http:egress".to_string(),
+                resource: group_res[SINK_GROUP_EGRESS as usize].to_string(),
                 iac_arn: String::new(),
             },
             category: SinkCategory::ExternalEgress,
@@ -685,8 +981,8 @@ pub(crate) fn detect_line_sinks(
     hits
 }
 
-/// Detects dynamic/opaque escape sites (`eval`, `exec`, `Function(`, `getattr`, `reflect`, etc.)
-/// using a single-pass `AhoCorasick` automaton (zero allocations when no escape patterns match).
+/// Detects dynamic/opaque escape sites (`eval`, `exec`, `Function(`, `getattr`, `reflect`,
+/// `dlopen`, `dlsym`, etc.) using a single-pass `AhoCorasick` automaton.
 pub(crate) fn detect_line_opaque_escapes(
     code_no_strings: &str,
     raw_line: &str,
@@ -697,7 +993,7 @@ pub(crate) fn detect_line_opaque_escapes(
         return Vec::new();
     };
 
-    let mut matched = [false; 11];
+    let mut matched = [false; OPAQUE_ESCAPE_SPECS.len()];
     let mut any_hit = false;
 
     for m in ac.find_overlapping_iter(code_no_strings) {
@@ -711,11 +1007,9 @@ pub(crate) fn detect_line_opaque_escapes(
         let start = m.start();
         let ok = match needle {
             s if s.starts_with('.') => true,
-            "exec(" => {
+            "exec(" | "dlopen(" | "dlsym(" => {
                 is_word_boundary_before(code_no_strings, start)
-                    && code_no_strings
-                        .get(..start)
-                        .is_some_and(|before| !before.ends_with('.'))
+                    && !is_preceded_by_dot(code_no_strings, start)
             }
             "Function(" => {
                 is_word_boundary_before(code_no_strings, start)
@@ -762,12 +1056,15 @@ const IGNORE_CALLEES: &[&str] = &[
 
 fn re_call_site() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static_regex(&RE, r#"\b([\p{L}_][\p{L}\p{N}_]*)\s*\("#)
+    static_regex(
+        &RE,
+        r#"(?:(?:[\p{L}_][\p{L}\p{N}_]*(?:\.|::)){0,3})([\p{L}_][\p{L}\p{N}_]*)\s*\("#,
+    )
 }
 
-/// Extracts callee identifiers from a sanitized code line using a `memchr` `(` prefilter and
-/// direct backward ASCII identifier scan on ASCII lines (falling back to Unicode regex only on
-/// non-ASCII lines).
+/// Extracts callee identifiers (including qualified `alias.func` / `mod::func` targets for import
+/// disambiguation) from a sanitized code line using a `memchr` `(` prefilter and direct backward
+/// ASCII scan on ASCII lines.
 pub(crate) fn extract_line_callees(
     line: &str,
     self_name: &str,
@@ -785,21 +1082,61 @@ pub(crate) fn extract_line_callees(
             while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
                 end -= 1;
             }
-            let mut start = end;
-            while start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            let mut leaf_start = end;
+            while leaf_start > 0
+                && (bytes[leaf_start - 1].is_ascii_alphanumeric() || bytes[leaf_start - 1] == b'_')
             {
-                start -= 1;
+                leaf_start -= 1;
             }
-            if start < end {
-                let first = bytes[start];
-                if first.is_ascii_alphabetic() || first == b'_' {
-                    let name = &line[start..end];
-                    if name != self_name && !IGNORE_CALLEES.contains(&name) {
-                        out.push((name.to_string(), line_no));
-                    }
+            if leaf_start >= end {
+                continue;
+            }
+            let first = bytes[leaf_start];
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                continue;
+            }
+            let leaf_name = &line[leaf_start..end];
+            if IGNORE_CALLEES.contains(&leaf_name) {
+                continue;
+            }
+
+            // Walk backward over up to 3 `.` or `::` qualifier segments (e.g., `alias.func` or `iam::run`).
+            let mut full_start = leaf_start;
+            let mut segments = 0u8;
+            while segments < 3 {
+                let sep_len = if full_start >= 1 && bytes[full_start - 1] == b'.' {
+                    1
+                } else if full_start >= 2
+                    && bytes[full_start - 1] == b':'
+                    && bytes[full_start - 2] == b':'
+                {
+                    2
+                } else {
+                    break;
+                };
+                let seg_end = full_start - sep_len;
+                let mut seg_start = seg_end;
+                while seg_start > 0
+                    && (bytes[seg_start - 1].is_ascii_alphanumeric()
+                        || bytes[seg_start - 1] == b'_')
+                {
+                    seg_start -= 1;
+                }
+                if seg_start < seg_end
+                    && (bytes[seg_start].is_ascii_alphabetic() || bytes[seg_start] == b'_')
+                {
+                    full_start = seg_start;
+                    segments += 1;
+                } else {
+                    break;
                 }
             }
+
+            let callee = &line[full_start..end];
+            if callee == self_name {
+                continue;
+            }
+            out.push((callee.to_string(), line_no));
         }
         return;
     }
@@ -808,12 +1145,21 @@ pub(crate) fn extract_line_callees(
         return;
     };
     for caps in re.captures_iter(line) {
-        if let Some(m) = caps.get(1) {
-            let name = m.as_str();
-            if name != self_name && !IGNORE_CALLEES.contains(&name) {
-                out.push((name.to_string(), line_no));
-            }
+        let Some(full_m) = caps.get(0) else {
+            continue;
+        };
+        let Some(leaf_m) = caps.get(1) else {
+            continue;
+        };
+        let leaf_name = leaf_m.as_str();
+        if IGNORE_CALLEES.contains(&leaf_name) {
+            continue;
         }
+        let qualified = line[full_m.start()..leaf_m.end()].trim();
+        if qualified == self_name {
+            continue;
+        }
+        out.push((qualified.to_string(), line_no));
     }
 }
 

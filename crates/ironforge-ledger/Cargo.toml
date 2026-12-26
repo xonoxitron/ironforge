@@ -15,7 +15,9 @@ intentseal-verify = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 serde_yaml_ng.workspace = true
-blake3 = { workspace = true, features = ["std"] }
+blake3 = { workspace = true, features = ["std", "rayon"] }
+hex = { workspace = true, features = ["std"] }
+subtle.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 regex.workspace = true

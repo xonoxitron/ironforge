@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use ironforge_prooflock::{
     audit_patch_diff_bytes, audit_spec_diff, verify_mutant_oracle_non_vacuous, verify_proof_lock,
     verify_spec_authority, FnPatchTarget, MagicAuditConfig, MagicAuditSeverity, MutantGenerator,
-    MutantOracle, MutantOracleConfig, MutationStrategy, PatchTarget, ProofLockError, PropertyClass,
-    SpecAuthorityPolicy, SpecAuthoritySubmission, SpecTrustRoots, SubprocessPatchTarget,
-    SyncPatchTarget, TargetOutcome, MAX_STANDARD_MUTATIONS, MIN_STANDARD_MUTATIONS,
+    MutantOracle, MutantOracleConfig, MutationStrategy, PatchTarget,
+    PersistentSubprocessPatchTarget, ProofLockError, PropertyClass, SpecAuthorityPolicy,
+    SpecAuthoritySubmission, SpecTrustRoots, SubprocessPatchTarget, SyncPatchTarget, TargetOutcome,
+    DEFAULT_MUTATION_COUNT, MAX_PERSISTENT_WORKERS, MAX_STANDARD_MUTATIONS, MIN_STANDARD_MUTATIONS,
 };
 use ironforge_protocol::{
     blake3_digest, MagicLiteralAuditStatus, ProofLockEntry, ProofLockV1, ProofTier, SpecOrigin,
@@ -775,4 +776,655 @@ fn subprocess_adaptive_timeout_enforcement() {
         elapsed_large < Duration::from_millis(1000),
         "large-stdin adaptive timeout should reap promptly, took {elapsed_large:?}"
     );
+}
+
+/// v0.3.0 Test #1: Reusable pipe-drainer pool timeout + grandchild-fd-leak resilience.
+///
+/// Verifies that:
+/// 1. When a timed-out child leaves a background grandchild holding stdout/stderr open for 3s,
+///    `SubprocessPatchTarget` detaches the stuck drainer(s) and returns cleanly well before 3s.
+/// 2. Subsequent evaluations on the exact same thread (and across the parallel Rayon oracle pool)
+///    lazily spawn fresh replacement drainers and capture stdout/stderr cleanly.
+/// 3. Even when a child exits quickly while a background grandchild still holds stdout open, the
+///    drain deadline detaches the stuck drainer without blocking for 3s, and subsequent runs work.
+#[cfg(unix)]
+#[test]
+fn subprocess_reusable_drainer_survives_grandchild_fd_leak_and_recovers() {
+    let echo_out = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "echo fresh-stdout; exit 0".to_string()],
+        Duration::from_secs(2),
+    );
+    let echo_err = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "echo fresh-stderr >&2; exit 1".to_string(),
+        ],
+        Duration::from_secs(2),
+    );
+
+    // 1. Warm the thread-local drainer pair on the current thread.
+    for _ in 0..3 {
+        assert_eq!(
+            echo_out.evaluate("warm").expect("warm stdout"),
+            TargetOutcome::Accepted {
+                detail: "fresh-stdout".to_string(),
+            }
+        );
+        assert_eq!(
+            echo_err.evaluate("warm").expect("warm stderr"),
+            TargetOutcome::Rejected {
+                detail: "exit=1: fresh-stderr".to_string(),
+            }
+        );
+    }
+
+    // 2. Timed-out child with a background grandchild keeping stdout & stderr open for 3 seconds.
+    let timed_out_with_grandchild = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "(sleep 3) & sleep 3".to_string()],
+        Duration::from_millis(80),
+    );
+    let t0 = Instant::now();
+    let leak_timeout_out = timed_out_with_grandchild
+        .evaluate("trigger-leak")
+        .expect("timed-out grandchild leak should return Fault");
+    let leak_timeout_elapsed = t0.elapsed();
+    assert!(
+        matches!(leak_timeout_out, TargetOutcome::Fault { ref detail } if detail.contains("timed out")),
+        "expected timeout Fault on grandchild fd leak, got {leak_timeout_out:?}"
+    );
+    assert!(
+        leak_timeout_elapsed < Duration::from_millis(1500),
+        "stuck drainer blocked on leaked grandchild fd! elapsed={leak_timeout_elapsed:?}"
+    );
+
+    // 3. Immediately verify fresh replacement drainers on the SAME thread succeed cleanly.
+    assert_eq!(
+        echo_out
+            .evaluate("after-timeout-leak")
+            .expect("recover stdout"),
+        TargetOutcome::Accepted {
+            detail: "fresh-stdout".to_string(),
+        }
+    );
+    assert_eq!(
+        echo_err
+            .evaluate("after-timeout-leak")
+            .expect("recover stderr"),
+        TargetOutcome::Rejected {
+            detail: "exit=1: fresh-stderr".to_string(),
+        }
+    );
+
+    // 4. Fast-exiting child whose background grandchild keeps stdout/stderr open for 3 seconds:
+    //    must detach stuck drainers at the bounded drain deadline (not block 3s) and recover.
+    let fast_exit_grandchild = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "(sleep 3) & exit 1".to_string()],
+        Duration::from_millis(100),
+    );
+    let t1 = Instant::now();
+    let fast_exit_out = fast_exit_grandchild
+        .evaluate("fast-exit-leak")
+        .expect("fast-exit grandchild leak should return cleanly");
+    let fast_exit_elapsed = t1.elapsed();
+    assert!(
+        fast_exit_out.is_rejected(),
+        "expected Rejected from fast-exit child, got {fast_exit_out:?}"
+    );
+    assert!(
+        fast_exit_elapsed < Duration::from_millis(1500),
+        "fast-exit drain blocked on leaked grandchild fd! elapsed={fast_exit_elapsed:?}"
+    );
+
+    assert_eq!(
+        echo_out
+            .evaluate("after-fast-exit-leak")
+            .expect("recover stdout 2"),
+        TargetOutcome::Accepted {
+            detail: "fresh-stdout".to_string(),
+        }
+    );
+    assert_eq!(
+        echo_err
+            .evaluate("after-fast-exit-leak")
+            .expect("recover stderr 2"),
+        TargetOutcome::Rejected {
+            detail: "exit=1: fresh-stderr".to_string(),
+        }
+    );
+
+    // 5. Parallel oracle pool workers also recover cleanly after grandchild-leak faults.
+    let small_oracle = MutantOracle::new(MutantOracleConfig {
+        mutation_count: 8,
+        enforce_standard_bounds: false,
+        require_baseline_repro: true,
+        ..MutantOracleConfig::default()
+    })
+    .expect("small oracle");
+    let baseline = FnPatchTarget::new(|_| TargetOutcome::accepted("baseline"));
+    let leak_rep = small_oracle
+        .verify_patch_parallel(
+            "drainer::leak_parallel",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &timed_out_with_grandchild,
+        )
+        .expect("parallel leak run");
+    assert!(!leak_rep.passed);
+    assert_eq!(leak_rep.bypass_witnesses.len(), 8);
+
+    let recover_rep = small_oracle
+        .verify_patch_parallel(
+            "drainer::recover_parallel",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &echo_err,
+        )
+        .expect("parallel recovery run");
+    assert!(recover_rep.passed);
+    assert!(recover_rep.bypass_witnesses.is_empty());
+}
+
+/// v0.3.0 Test #2: `PersistentSubprocessPatchTarget` bit-identical `oracle_receipt_digest` parity
+/// vs sequential AND `SubprocessPatchTarget` across a full 120-mutant run (both all-rejected and
+/// mixed-bypass/benign scenarios, plus `.with_env(...)` propagation and `Send + Sync` bounds).
+#[cfg(unix)]
+#[test]
+fn persistent_worker_bit_identical_digest_parity_120_mutants() {
+    fn assert_send_sync_target<T: Send + Sync + SyncPatchTarget>() {}
+    assert_send_sync_target::<PersistentSubprocessPatchTarget>();
+
+    let oracle = MutantOracle::new(MutantOracleConfig {
+        mutation_count: DEFAULT_MUTATION_COUNT, // 120 mutants
+        ..MutantOracleConfig::default()
+    })
+    .expect("120-mutant oracle");
+    let baseline = FnPatchTarget::new(|_| TargetOutcome::accepted("baseline"));
+
+    // A. Pure all-rejected 120-mutant parity: SubprocessPatchTarget vs PersistentSubprocessPatchTarget
+    //    (both sequential and parallel), also exercising `.with_env(...)`.
+    let sub_reject = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "exit 1".to_string()],
+        Duration::from_secs(2),
+    );
+    let persistent_reject = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  printf '{"id":%s,"outcome":"rejected","detail":"%s"}\n' "$id" "$IRONFORGE_TEST_DETAIL"
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_max_workers(4)
+    .with_env("IRONFORGE_TEST_DETAIL", "exit=1: no output");
+
+    let sub_par = oracle
+        .verify_patch_parallel(
+            "persistent::parity_120_reject",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &sub_reject,
+        )
+        .expect("subprocess 120 parallel");
+    let persistent_seq = oracle
+        .verify_patch(
+            "persistent::parity_120_reject",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &persistent_reject,
+        )
+        .expect("persistent 120 sequential");
+    let persistent_par = oracle
+        .verify_patch_parallel(
+            "persistent::parity_120_reject",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &[],
+            &baseline,
+            &persistent_reject,
+        )
+        .expect("persistent 120 parallel");
+
+    assert!(sub_par.passed);
+    assert_eq!(sub_par.total_mutants_run, 120);
+    assert_eq!(persistent_seq, sub_par);
+    assert_eq!(persistent_par, sub_par);
+    assert_eq!(
+        persistent_par.oracle_receipt_digest,
+        sub_par.oracle_receipt_digest
+    );
+
+    // B. Mixed bypass + benign parity (non-empty `bypass_witnesses` AND benign acceptance):
+    //    both targets accept inputs starting with `reports/` or containing `%25` (intentional
+    //    bypass on double-encoded variants!) and reject everything else with identical details.
+    let benign = ["reports/2026/q4.pdf", "reports/summary.json"];
+    let sub_mixed = SubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"input=$(cat)
+case "$input" in
+  reports/*|*%25*) exit 0 ;;
+  *) exit 1 ;;
+esac"#
+                .to_string(),
+        ],
+        Duration::from_secs(2),
+    );
+    let persistent_mixed = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  case "$line" in
+    *'"input":"reports/'*|*%25*)
+      printf '{"id":%s,"outcome":"accepted","detail":"no output"}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"outcome":"rejected","detail":"exit=1: no output"}\n' "$id"
+      ;;
+  esac
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_max_workers(4);
+
+    let sub_mixed_rep = oracle
+        .verify_patch_parallel(
+            "persistent::parity_120_mixed",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &benign,
+            &baseline,
+            &sub_mixed,
+        )
+        .expect("subprocess mixed 120");
+    let persistent_mixed_seq = oracle
+        .verify_patch(
+            "persistent::parity_120_mixed",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &benign,
+            &baseline,
+            &persistent_mixed,
+        )
+        .expect("persistent mixed 120 seq");
+    let persistent_mixed_par = oracle
+        .verify_patch_parallel(
+            "persistent::parity_120_mixed",
+            PropertyClass::PathConfinement,
+            "../../etc/passwd",
+            &benign,
+            &baseline,
+            &persistent_mixed,
+        )
+        .expect("persistent mixed 120 par");
+
+    assert!(
+        !sub_mixed_rep.bypass_witnesses.is_empty(),
+        "mixed test should exercise non-empty bypass_witnesses parity"
+    );
+    assert!(sub_mixed_rep.benign_failures.is_empty());
+    assert_eq!(persistent_mixed_seq, sub_mixed_rep);
+    assert_eq!(persistent_mixed_par, sub_mixed_rep);
+    assert_eq!(
+        persistent_mixed_par.oracle_receipt_digest,
+        sub_mixed_rep.oracle_receipt_digest
+    );
+}
+
+/// v0.3.0 Test #3: `PersistentSubprocessPatchTarget` worker reuse + crash auto-respawn.
+///
+/// Confirms that consecutive healthy calls reuse the exact same OS worker PID, a crashing request
+/// fails closed with `TargetOutcome::Fault`, and the next request cleanly auto-respawns a new PID.
+#[cfg(unix)]
+#[test]
+fn persistent_worker_crash_returns_fault_and_auto_respawns() {
+    let target = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  case "$line" in
+    *CRASH_NOW*) exit 13 ;;
+    *) printf '{"id":%s,"outcome":"rejected","detail":"pid=%s"}\n' "$id" "$$" ;;
+  esac
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_max_workers(1);
+
+    // 1. Two sequential calls share the exact same long-lived worker PID.
+    let pid1 = match target.evaluate("normal-1").expect("call 1") {
+        TargetOutcome::Rejected { detail } => detail,
+        other => panic!("expected Rejected, got {other:?}"),
+    };
+    let pid1_again = match target.evaluate("normal-2").expect("call 2") {
+        TargetOutcome::Rejected { detail } => detail,
+        other => panic!("expected Rejected, got {other:?}"),
+    };
+    assert_eq!(
+        pid1, pid1_again,
+        "pooled persistent worker should be reused"
+    );
+
+    // 2. Crash trigger fails closed with TargetOutcome::Fault.
+    let crash_out = target.evaluate("CRASH_NOW").expect("crash returns Fault");
+    assert!(
+        matches!(crash_out, TargetOutcome::Fault { .. }),
+        "expected Fault when worker crashes mid-request, got {crash_out:?}"
+    );
+
+    // 3. Subsequent request automatically respawns a fresh worker PID and succeeds cleanly.
+    let pid2 = match target.evaluate("normal-3").expect("call 3 after respawn") {
+        TargetOutcome::Rejected { detail } => detail,
+        other => panic!("expected Rejected after respawn, got {other:?}"),
+    };
+    assert_ne!(pid2, pid1, "crashed worker should be replaced by a new PID");
+
+    // 4. Respawned worker stays pooled and is reused on subsequent calls.
+    let pid2_again = match target.evaluate("normal-4").expect("call 4") {
+        TargetOutcome::Rejected { detail } => detail,
+        other => panic!("expected Rejected, got {other:?}"),
+    };
+    assert_eq!(pid2, pid2_again);
+}
+
+/// v0.3.0 Test #4: `PersistentSubprocessPatchTarget` worker hang/timeout fail-closed + respawn,
+/// covering both small inline requests and large (`> 64 KiB`) requests against an unresponsive worker.
+#[cfg(unix)]
+#[test]
+fn persistent_worker_timeout_fails_closed_and_respawns() {
+    let target = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  case "$line" in
+    *HANG_NOW*) sleep 3 ;;
+    *) printf '{"id":%s,"outcome":"accepted","detail":"pid=%s"}\n' "$id" "$$" ;;
+  esac
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_millis(90))
+    .with_max_workers(1);
+
+    let pid1 = match target.evaluate("ok-before-hang").expect("ok 1") {
+        TargetOutcome::Accepted { detail } => detail,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    let t0 = Instant::now();
+    let hang_out = target.evaluate("HANG_NOW").expect("hang returns Fault");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(hang_out, TargetOutcome::Fault { ref detail } if detail.contains("timed out")),
+        "expected timeout Fault, got {hang_out:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "persistent worker timeout stalled! elapsed={elapsed:?}"
+    );
+
+    // Subsequent request respawns a fresh worker and succeeds cleanly.
+    let pid2 = match target.evaluate("ok-after-hang").expect("ok 2") {
+        TargetOutcome::Accepted { detail } => detail,
+        other => panic!("expected Accepted after timeout respawn, got {other:?}"),
+    };
+    assert_ne!(pid2, pid1, "timed-out worker must be killed and replaced");
+
+    // Large (> 64 KiB) request against a worker that never reads stdin must also honor timeout
+    // without deadlocking on the stdin pipe write.
+    let non_reading = PersistentSubprocessPatchTarget::new("sleep", vec!["3".to_string()])
+        .with_timeout(Duration::from_millis(80))
+        .with_max_workers(1);
+    let large_payload = "Z".repeat(131_072);
+    let t1 = Instant::now();
+    let large_out = non_reading
+        .evaluate(&large_payload)
+        .expect("large-input timeout returns Fault");
+    let large_elapsed = t1.elapsed();
+    assert!(
+        matches!(large_out, TargetOutcome::Fault { ref detail } if detail.contains("timed out")),
+        "expected timeout Fault on large input to non-reading worker, got {large_out:?}"
+    );
+    assert!(
+        large_elapsed < Duration::from_millis(1500),
+        "large-input persistent worker write deadlocked! elapsed={large_elapsed:?}"
+    );
+}
+
+/// v0.3.0 Test #5: `PersistentSubprocessPatchTarget` malformed JSON, unknown outcome, and
+/// mismatched `id` correlation all fail closed (`Fault`), kill the misbehaving worker, and
+/// respawn cleanly for subsequent requests.
+#[cfg(unix)]
+#[test]
+fn persistent_worker_malformed_json_unknown_outcome_and_id_mismatch_fail_closed() {
+    let target = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  case "$line" in
+    *BAD_JSON*) printf 'not-valid-json{{\n' ;;
+    *WRONG_ID*) printf '{"id":99999999,"outcome":"rejected","detail":"spoofed"}\n' ;;
+    *BAD_OUTCOME*) printf '{"id":%s,"outcome":"maybe","detail":"bogus"}\n' "$id" ;;
+    *EXPLICIT_FAULT*) printf '{"id":%s,"outcome":"fault","detail":"worker-reported-fault"}\n' "$id" ;;
+    *) printf '{"id":%s,"outcome":"rejected","detail":"pid=%s"}\n' "$id" "$$" ;;
+  esac
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_max_workers(1);
+
+    let extract_pid = |input: &str| match target.evaluate(input).expect("healthy eval") {
+        TargetOutcome::Rejected { detail } => detail,
+        other => panic!("expected Rejected for `{input}`, got {other:?}"),
+    };
+
+    let pid0 = extract_pid("ok-0");
+
+    // 1. Malformed JSON -> Fault + worker killed & respawned.
+    let bad_json = target.evaluate("BAD_JSON").expect("bad json returns Fault");
+    assert!(
+        matches!(bad_json, TargetOutcome::Fault { ref detail } if detail.contains("malformed JSON")),
+        "expected malformed JSON Fault, got {bad_json:?}"
+    );
+    let pid1 = extract_pid("ok-1");
+    assert_ne!(pid1, pid0);
+
+    // 2. Mismatched correlation `id` -> Fault + worker killed & respawned.
+    let wrong_id = target.evaluate("WRONG_ID").expect("wrong id returns Fault");
+    assert!(
+        matches!(wrong_id, TargetOutcome::Fault { ref detail } if detail.contains("id mismatch")),
+        "expected id mismatch Fault, got {wrong_id:?}"
+    );
+    let pid2 = extract_pid("ok-2");
+    assert_ne!(pid2, pid1);
+
+    // 3. Unknown outcome string -> Fault + worker killed & respawned.
+    let bad_outcome = target
+        .evaluate("BAD_OUTCOME")
+        .expect("bad outcome returns Fault");
+    assert!(
+        matches!(bad_outcome, TargetOutcome::Fault { ref detail } if detail.contains("unknown outcome")),
+        "expected unknown outcome Fault, got {bad_outcome:?}"
+    );
+    let pid3 = extract_pid("ok-3");
+    assert_ne!(pid3, pid2);
+
+    // 4. Valid protocol-level `"fault"` outcome preserves detail AND keeps healthy worker pooled.
+    let explicit_fault = target
+        .evaluate("EXPLICIT_FAULT")
+        .expect("explicit fault ok");
+    assert_eq!(
+        explicit_fault,
+        TargetOutcome::Fault {
+            detail: "worker-reported-fault".to_string(),
+        }
+    );
+    let pid3_reused = extract_pid("ok-4");
+    assert_eq!(pid3_reused, pid3);
+}
+
+/// v0.3.0 Test #6: `PersistentSubprocessPatchTarget` oversized output protection (both
+/// newline-terminated >64 KiB lines AND runaway non-terminated floods) fails closed without OOM
+/// and respawns cleanly.
+#[cfg(unix)]
+#[test]
+fn persistent_worker_oversized_output_faults_and_recovers() {
+    let target = PersistentSubprocessPatchTarget::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  case "$line" in
+    *FLOOD_LINE*)
+      head -c 100000 /dev/zero | tr '\0' 'X'
+      printf '\n'
+      ;;
+    *FLOOD_NO_NL*)
+      head -c 100000 /dev/zero | tr '\0' 'Y'
+      sleep 3
+      ;;
+    *)
+      printf '{"id":%s,"outcome":"rejected","detail":"ok-%s"}\n' "$id" "$$"
+      ;;
+  esac
+done"#
+                .to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_max_workers(1);
+
+    // 1. Oversized single line (> 65,536 bytes) with trailing newline -> Fault + respawn.
+    let flood_line = target
+        .evaluate("FLOOD_LINE")
+        .expect("oversized line returns Fault");
+    assert!(
+        matches!(flood_line, TargetOutcome::Fault { ref detail } if detail.contains("exceeded")),
+        "expected oversized cap Fault, got {flood_line:?}"
+    );
+    assert!(target
+        .evaluate("recover-1")
+        .expect("recover after flood line")
+        .is_rejected());
+
+    // 2. Runaway non-terminated output (> 65,536 bytes, no '\n', then sleep 3s):
+    //    must immediately fault & kill once cap is exceeded without waiting 3s!
+    let t0 = Instant::now();
+    let flood_no_nl = target
+        .evaluate("FLOOD_NO_NL")
+        .expect("non-terminated flood returns Fault");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(flood_no_nl, TargetOutcome::Fault { ref detail } if detail.contains("exceeded")),
+        "expected oversized cap Fault on non-terminated flood, got {flood_no_nl:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "non-terminated oversized flood should abort immediately, took {elapsed:?}"
+    );
+    assert!(target
+        .evaluate("recover-2")
+        .expect("recover after non-terminated flood")
+        .is_rejected());
+}
+
+/// v0.3.0 Test #7: `PersistentSubprocessPatchTarget` configuration bounds clamping (`1..=8`),
+/// missing/empty program error paths, and prompt clean `Drop` reaping of pooled workers.
+#[test]
+fn persistent_worker_bounds_errors_and_clean_drop() {
+    let min_clamped = PersistentSubprocessPatchTarget::new("/bin/sh", vec![]).with_max_workers(0);
+    assert_eq!(min_clamped.max_workers(), 1);
+
+    let max_clamped = PersistentSubprocessPatchTarget::new("/bin/sh", vec![])
+        .with_max_workers(64)
+        .with_timeout(Duration::from_millis(250));
+    assert_eq!(max_clamped.max_workers(), MAX_PERSISTENT_WORKERS);
+    assert_eq!(max_clamped.timeout(), Duration::from_millis(250));
+
+    let empty_prog = PersistentSubprocessPatchTarget::new("   ", vec![]);
+    assert!(matches!(
+        empty_prog.evaluate("x"),
+        Err(ProofLockError::SubprocessError { .. })
+    ));
+
+    let missing_bin =
+        PersistentSubprocessPatchTarget::new("/nonexistent/ironforge-persistent-worker", vec![]);
+    assert!(matches!(
+        missing_bin.evaluate("x"),
+        Err(ProofLockError::SubprocessError { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        let drop_start = {
+            let pooled = PersistentSubprocessPatchTarget::new(
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    r#"while IFS= read -r line; do
+  rest=${line#*:}
+  id=${rest%%,*}
+  printf '{"id":%s,"outcome":"rejected","detail":"ok"}\n' "$id"
+done"#
+                        .to_string(),
+                ],
+            )
+            .with_max_workers(2)
+            .with_envs([("IRONFORGE_ENV_A", "1"), ("IRONFORGE_ENV_B", "2")]);
+
+            assert!(pooled
+                .evaluate("warm-drop-1")
+                .expect("warm 1")
+                .is_rejected());
+            assert!(pooled
+                .evaluate("warm-drop-2")
+                .expect("warm 2")
+                .is_rejected());
+            Instant::now()
+            // `pooled` drops here and must kill+reap all pooled workers promptly.
+        };
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "Drop of PersistentSubprocessPatchTarget stalled!"
+        );
+    }
 }

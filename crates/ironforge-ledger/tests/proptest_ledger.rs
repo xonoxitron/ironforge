@@ -14,15 +14,18 @@ use intentseal_verify::{
 };
 use ironforge_ledger::probes::MAX_PREDICATE_DEPTH;
 use ironforge_ledger::{
-    build_shingles, compute_barrier_ast_digest, compute_barrier_policy_digest, compute_minhash,
-    detect_clone_families, escape_souffle_tsv, extract_predicate_from_barrier_source,
-    jaccard_similarity, minhash_similarity, parse_git_window_spec, probe_all_extracted_barriers,
-    reevaluate_with_compromised_barriers, resolve_git_anchor_days, scan_git_window,
-    scan_git_window_with_waiver, scan_memory_repository, scan_repository, AuthPredicate,
+    auto_probe_mutated_barriers, build_shingles, compute_barrier_ast_digest,
+    compute_barrier_policy_digest, compute_minhash, detect_clone_families, escape_souffle_tsv,
+    evaluate_datalog_with_sink_pull_threshold, extract_from_memory,
+    extract_predicate_from_barrier_source, jaccard_similarity, minhash_similarity,
+    parse_git_window_spec, probe_all_extracted_barriers, reevaluate_with_compromised_barriers,
+    resolve_git_anchor_days, scan_git_window, scan_git_window_with_waiver, scan_memory_repository,
+    scan_repository, strip_comments, tokenize_borrowed, tokenize_canonical, AuthPredicate,
     BarrierMutatedFact, BoundaryExpansionFact, CloneConfig, CloneDriftFact, DatalogEngine,
     DatalogResult, DeltaPolicy, DeltaVerdict, FunctionCloneInput, GitWindowOptions, LedgerError,
-    LedgerScanOptions, OpaqueEscapeFact, ReachableFact, WaiverVerifyOptions,
-    CLONE_AUTHZ_DRIFT_MIN_GUARDED, CLONE_AUTHZ_DRIFT_THRESHOLD_PCT, TRUST_ZONE_EXTERNAL_OR_MCP,
+    LedgerScanOptions, OpaqueEscapeFact, ProbeFailureKind, ProbePrincipalKind, ReachableFact,
+    SourceLanguage, WaiverVerifyOptions, CLONE_AUTHZ_DRIFT_MIN_GUARDED,
+    CLONE_AUTHZ_DRIFT_THRESHOLD_PCT, DEFAULT_SINK_PULL_THRESHOLD, TRUST_ZONE_EXTERNAL_OR_MCP,
     TRUST_ZONE_INTERNAL_MESH,
 };
 use ironforge_protocol::{
@@ -1730,4 +1733,1111 @@ fn datalog_interned_engine_dense_cyclic_graph_stress_and_determinism() {
     assert!(r3.guarded_flows.is_empty());
     assert_eq!(r3.unguarded_flows.len(), 1);
     assert_eq!(r3.boundary_expansions.len(), 1);
+}
+
+// =============================================================================
+// v0.3.0 TESTS: 256-Case Differential Datalog Oracle (Both Threshold Paths),
+//               Import/Alias Resolution, Java/Kotlin & C/C++ Extractors, Clones
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RichDatalogScenario {
+    graph: RandomDatalogGraph,
+    /// Extra unreachable island edges verifying Phase 0 active-subgraph pruning.
+    island_edges: Vec<(usize, usize)>,
+    /// Extra direct `ObservedEdgeV1` entries (including entries with no `entry_handler`).
+    direct_observed: Vec<(usize, usize, bool)>,
+    /// Extra clone family tuples testing `clone_authz_drift`.
+    clone_members: Vec<(usize, usize, bool)>,
+    /// Anchor barrier digest mutations testing `barrier_mutated`.
+    mutated_barriers: Vec<usize>,
+}
+
+fn arb_rich_datalog_scenario() -> impl Strategy<Value = RichDatalogScenario> {
+    (
+        arb_random_datalog_graph(28, 85),
+        prop::collection::vec((0usize..12, 0usize..12), 0..=16),
+        prop::collection::vec((0usize..8, 0usize..8, any::<bool>()), 0..=6),
+        prop::collection::vec((0usize..8, 0usize..3, any::<bool>()), 0..=10),
+        prop::collection::vec(0usize..6, 0..=3),
+    )
+        .prop_map(
+            |(graph, island_edges, direct_observed, clone_members, mutated_barriers)| {
+                RichDatalogScenario {
+                    graph,
+                    island_edges,
+                    direct_observed,
+                    clone_members,
+                    mutated_barriers,
+                }
+            },
+        )
+}
+
+fn build_rich_engine_and_oracle(s: &RichDatalogScenario) -> (DatalogEngine, DatalogResult) {
+    let mut engine = build_datalog_engine(&s.graph);
+
+    // Add unreachable background island nodes & sinks (must NOT alter any output relation!).
+    for &(u, v) in &s.island_edges {
+        engine.add_call_edge(format!("island_{u}"), format!("island_{v}"));
+    }
+    engine.add_node_sink("island_0", "sink::s0");
+
+    // Add clone families
+    let mut cf_set: BTreeSet<(String, String, bool)> = BTreeSet::new();
+    let mut cf_vec: Vec<SbmCloneFamily> = Vec::new();
+    for &(fn_i, fam_i, has_b) in &s.clone_members {
+        let fn_id = format!("fn::cl_{fn_i}");
+        let fam_h = format!("blake3:{:064x}", fam_i + 100);
+        if cf_set.insert((fn_id.clone(), fam_h.clone(), has_b)) {
+            cf_vec.push(SbmCloneFamily {
+                fn_id,
+                family_hash: fam_h,
+                has_barrier: has_b,
+            });
+        }
+    }
+    engine.load_clone_families(&cf_vec);
+
+    // Load mutated anchor barriers
+    let mut anchor = ironforge_protocol::SbmManifestV1::new("sha-anchor-rich");
+    for &(e_idx, s_idx) in &s.graph.anchor_unguarded {
+        anchor.unguarded_flows.push(SbmUnguardedFlow {
+            entry_id: format!("entry::e{e_idx}"),
+            sink_id: format!("sink::s{s_idx}"),
+            source_kind: FlowSourceKind::Static,
+        });
+    }
+    let mut expected_mutations: BTreeMap<String, BarrierMutatedFact> = BTreeMap::new();
+    for &b_idx in &s.mutated_barriers {
+        if b_idx < s.graph.num_barriers {
+            let bid = format!("barrier::b{b_idx}");
+            let old_ast = compute_barrier_ast_digest(&format!("old_expr_{b_idx}"));
+            let old_pol = compute_barrier_policy_digest(None);
+            let new_ast = compute_barrier_ast_digest(&format!("is_admin && b{b_idx}"));
+            anchor.barriers.push(SbmBarrier {
+                id: bid.clone(),
+                kind: "AUTHZ_GUARD".to_string(),
+                ast_digest: old_ast.clone(),
+                policy_digest: old_pol.clone(),
+            });
+            expected_mutations.insert(
+                bid.clone(),
+                BarrierMutatedFact {
+                    barrier_id: bid,
+                    old_ast_digest: old_ast,
+                    new_ast_digest: new_ast,
+                    old_policy_digest: old_pol.clone(),
+                    new_policy_digest: old_pol,
+                },
+            );
+        }
+    }
+    engine.load_anchor_manifest(&anchor);
+
+    // Base oracle evaluation
+    let mut oracle = reference_evaluate_datalog(&s.graph);
+
+    // Add direct `ObservedEdgeV1` entries (verifying observed_edge rules + entries with/without
+    // handlers + untrusted_bypass=true vs false) into BOTH engine and reference oracle!
+    let mut entry_has_intact: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let compromised_set: BTreeSet<usize> = s.graph.compromised_barriers.iter().copied().collect();
+    for &(e_idx, b_idx) in &s.graph.entry_barriers {
+        if e_idx < s.graph.entries.len()
+            && b_idx < s.graph.num_barriers
+            && !compromised_set.contains(&b_idx)
+        {
+            entry_has_intact
+                .entry(format!("entry::e{e_idx}"))
+                .or_default()
+                .insert(format!("barrier::b{b_idx}"));
+        }
+    }
+    let mut sink_tiers_by_res: BTreeMap<String, (String, SinkTier)> = BTreeMap::new();
+    for &(_, s_idx, tier_code) in &s.graph.node_sinks {
+        let sid = format!("sink::s{s_idx}");
+        let tier = match tier_code % 5 {
+            0 => SinkTier::Tier0Iam,
+            1 => SinkTier::Tier0Secret,
+            2 => SinkTier::Tier0Exec,
+            3 => SinkTier::Tier0Billing,
+            _ => SinkTier::Tier1Standard,
+        };
+        sink_tiers_by_res.insert(format!("res::{s_idx}"), (sid, tier));
+    }
+    let mut is_ext_entry: BTreeMap<String, bool> = BTreeMap::new();
+    for (e_idx, &(_, is_ext)) in s.graph.entries.iter().enumerate() {
+        is_ext_entry.insert(format!("entry::e{e_idx}"), is_ext);
+    }
+    let anchor_ung_set: BTreeSet<(String, String)> = s
+        .graph
+        .anchor_unguarded
+        .iter()
+        .map(|&(e, s_i)| (format!("entry::e{e}"), format!("sink::s{s_i}")))
+        .collect();
+
+    let mut obs_edges = Vec::new();
+    let mut obs_triples: Vec<(String, String, bool, SinkTier)> = Vec::new();
+    for (idx, &(e_idx, s_idx, untrusted_bypass)) in s.direct_observed.iter().enumerate() {
+        let entry_id = if e_idx < s.graph.entries.len() {
+            format!("entry::e{e_idx}")
+        } else {
+            let eid = format!("entry::obs_{e_idx}");
+            engine.add_entry(SbmEntry {
+                id: eid.clone(),
+                trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+                route: format!("POST /obs/{e_idx}"),
+                file: "obs.rs".to_string(),
+            });
+            is_ext_entry.insert(eid.clone(), true);
+            // Attach an intact barrier to half of synthesized entries without handlers!
+            if e_idx % 2 == 0 && s.graph.num_barriers > 0 && !compromised_set.contains(&0) {
+                engine.add_entry_barrier(&eid, "barrier::b0");
+                entry_has_intact
+                    .entry(eid.clone())
+                    .or_default()
+                    .insert("barrier::b0".to_string());
+            }
+            eid
+        };
+        let sink_uri = format!("res::{s_idx}");
+        let (resolved_sink_id, resolved_tier) = sink_tiers_by_res
+            .get(&sink_uri)
+            .cloned()
+            .unwrap_or_else(|| (format!("sink::runtime::res::{s_idx}"), SinkTier::Tier0Iam));
+        let edge = ironforge_protocol::ObservedEdgeV1 {
+            schema: ironforge_protocol::OCSF_OBSERVED_EDGE_SCHEMA_V1.to_string(),
+            ocsf_version: ironforge_protocol::OCSF_VERSION_V1_3_0.to_string(),
+            class_uid: ironforge_protocol::OCSF_CLASS_NETWORK_ACTIVITY,
+            trace_id: format!("{:032x}", idx + 1),
+            observed_at_ms: 1_700_000_000_000 + idx as u64,
+            node_spiffe_id: "spiffe://acme/node".to_string(),
+            source_proc: "/usr/bin/app".to_string(),
+            source_elf_build_id: None,
+            source_entry_hint: Some(entry_id.clone()),
+            sink_uri,
+            sink_kind: ironforge_protocol::ObservedSinkKind::CloudApi,
+            lineage_hex: None,
+            taint_c: 0,
+            taint_i: if untrusted_bypass { 0x8008 } else { 0 },
+            count: 1,
+            first_seen_ms: 1_700_000_000_000,
+            last_seen_ms: 1_700_000_000_000 + idx as u64,
+            matches_bundle_baseline: !untrusted_bypass,
+            reproducer_ref: None,
+        };
+        obs_edges.push(edge);
+        obs_triples.push((entry_id, resolved_sink_id, untrusted_bypass, resolved_tier));
+    }
+    if !obs_edges.is_empty() {
+        engine
+            .ingest_observed_edges(&obs_edges)
+            .expect("ingest observed edges");
+
+        // Mirror exact `SOUFFLE_PROGRAM_DL` observed_edge rules in reference oracle!
+        let mut reach_set: BTreeSet<(String, String, u8)> = oracle
+            .reachable
+            .iter()
+            .map(|r| {
+                (
+                    r.entry_id.clone(),
+                    r.sink_id.clone(),
+                    u8::from(r.source_kind == FlowSourceKind::OtelRuntime),
+                )
+            })
+            .collect();
+        let mut ung_set: BTreeSet<(String, String, u8)> = oracle
+            .unguarded_flows
+            .iter()
+            .map(|u| {
+                (
+                    u.entry_id.clone(),
+                    u.sink_id.clone(),
+                    u8::from(u.source_kind == FlowSourceKind::OtelRuntime),
+                )
+            })
+            .collect();
+        let mut exp_map: BTreeMap<(String, String), SinkTier> = oracle
+            .boundary_expansions
+            .iter()
+            .map(|x| ((x.entry_id.clone(), x.sink_id.clone()), x.tier))
+            .collect();
+
+        for (e, sk, bypass, tier) in &obs_triples {
+            reach_set.insert((e.clone(), sk.clone(), 1));
+            let has_b = entry_has_intact.get(e).is_some_and(|bs| !bs.is_empty());
+            if *bypass || !has_b {
+                ung_set.insert((e.clone(), sk.clone(), 1));
+                if is_ext_entry.get(e).copied().unwrap_or(false)
+                    && !anchor_ung_set.contains(&(e.clone(), sk.clone()))
+                    && tier.is_tier0()
+                {
+                    exp_map.insert((e.clone(), sk.clone()), *tier);
+                }
+            }
+        }
+
+        let has_ung: BTreeSet<(String, String)> = ung_set
+            .iter()
+            .map(|(e, sk, _)| (e.clone(), sk.clone()))
+            .collect();
+        let mut guard_set: BTreeSet<(String, String, String, u8)> = oracle
+            .guarded_flows
+            .iter()
+            .filter(|g| !has_ung.contains(&(g.entry_id.clone(), g.sink_id.clone())))
+            .map(|g| {
+                (
+                    g.entry_id.clone(),
+                    g.barrier_id.clone(),
+                    g.sink_id.clone(),
+                    u8::from(g.source_kind == FlowSourceKind::OtelRuntime),
+                )
+            })
+            .collect();
+        for (e, sk, bypass, _) in &obs_triples {
+            if !*bypass && !has_ung.contains(&(e.clone(), sk.clone())) {
+                if let Some(bs) = entry_has_intact.get(e) {
+                    for b in bs {
+                        guard_set.insert((e.clone(), b.clone(), sk.clone(), 1));
+                    }
+                }
+            }
+        }
+
+        oracle.reachable = reach_set
+            .into_iter()
+            .map(|(entry_id, sink_id, s_tag)| ReachableFact {
+                entry_id,
+                sink_id,
+                source_kind: if s_tag == 0 {
+                    FlowSourceKind::Static
+                } else {
+                    FlowSourceKind::OtelRuntime
+                },
+            })
+            .collect();
+        oracle.unguarded_flows = ung_set
+            .into_iter()
+            .map(|(entry_id, sink_id, s_tag)| SbmUnguardedFlow {
+                entry_id,
+                sink_id,
+                source_kind: if s_tag == 0 {
+                    FlowSourceKind::Static
+                } else {
+                    FlowSourceKind::OtelRuntime
+                },
+            })
+            .collect();
+        oracle.guarded_flows = guard_set
+            .into_iter()
+            .map(|(entry_id, barrier_id, sink_id, s_tag)| SbmGuardedFlow {
+                entry_id,
+                barrier_id,
+                sink_id,
+                source_kind: if s_tag == 0 {
+                    FlowSourceKind::Static
+                } else {
+                    FlowSourceKind::OtelRuntime
+                },
+            })
+            .collect();
+        oracle.boundary_expansions = exp_map
+            .into_iter()
+            .map(|((entry_id, sink_id), tier)| BoundaryExpansionFact {
+                entry_id,
+                sink_id,
+                tier,
+            })
+            .collect();
+    }
+
+    // Derive expected clone_authz_drift on `cf_set`
+    let mut fam_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (_, fam, has_b) in &cf_set {
+        let e = fam_counts.entry(fam.as_str()).or_insert((0, 0));
+        e.1 += 1;
+        if *has_b {
+            e.0 += 1;
+        }
+    }
+    let mut expected_drift = Vec::new();
+    for (fn_id, fam, has_b) in &cf_set {
+        if !*has_b {
+            if let Some(&(g, tot)) = fam_counts.get(fam.as_str()) {
+                if g >= CLONE_AUTHZ_DRIFT_MIN_GUARDED
+                    && g * 100 >= tot * usize::from(CLONE_AUTHZ_DRIFT_THRESHOLD_PCT)
+                {
+                    expected_drift.push(CloneDriftFact {
+                        fn_missing: fn_id.clone(),
+                        family_hash: fam.clone(),
+                    });
+                }
+            }
+        }
+    }
+    expected_drift.sort();
+    oracle.clone_authz_drift = expected_drift;
+    oracle.barrier_mutations = expected_mutations.into_values().collect();
+    oracle.barrier_mutations.sort();
+
+    (engine, oracle)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// 256-case differential Datalog oracle verifying BOTH Sink-Node Backward Pull (`threshold = 2048`)
+    /// AND Striped Active-Node Forward Fallback (`threshold = 0`) match the textbook `BTreeSet<String>`
+    /// oracle bit-for-bit across all 7 IDB relations!
+    #[test]
+    fn datalog_v03_256_case_differential_oracle_both_sink_pull_and_forward_fallback(
+        scenario in arb_rich_datalog_scenario()
+    ) {
+        let (engine, oracle) = build_rich_engine_and_oracle(&scenario);
+        let pull = evaluate_datalog_with_sink_pull_threshold(&engine, DEFAULT_SINK_PULL_THRESHOLD);
+        let fwd = evaluate_datalog_with_sink_pull_threshold(&engine, 0);
+
+        // Both Phase 2 execution paths must be 100% bit-identical to each other!
+        prop_assert_eq!(&pull, &fwd);
+
+        // And 100% bit-identical to the independent textbook `BTreeSet<String>` oracle on all 7 IDB relations!
+        prop_assert_eq!(&pull.reachable, &oracle.reachable);
+        prop_assert_eq!(&pull.guarded_flows, &oracle.guarded_flows);
+        prop_assert_eq!(&pull.unguarded_flows, &oracle.unguarded_flows);
+        prop_assert_eq!(&pull.opaque_escapes, &oracle.opaque_escapes);
+        prop_assert_eq!(&pull.boundary_expansions, &oracle.boundary_expansions);
+        prop_assert_eq!(&pull.clone_authz_drift, &oracle.clone_authz_drift);
+        prop_assert_eq!(&pull.barrier_mutations, &oracle.barrier_mutations);
+    }
+}
+
+#[test]
+fn datalog_parallel_materialization_threshold_matches_serial_and_both_phase2_paths() {
+    // 40 entries x 260 sinks = 10,400 reachable tuples (> 8,192 parallel materialization threshold)
+    let mut engine = DatalogEngine::new();
+    for b in 0..8 {
+        engine.add_barrier(SbmBarrier {
+            id: format!("barrier::b_{b}"),
+            kind: "AUTHZ_GUARD".to_string(),
+            ast_digest: format!("blake3:{:064x}", b + 1),
+            policy_digest: format!("blake3:{:064x}", b + 100),
+        });
+    }
+    for s in 0..260 {
+        engine.add_sink(SbmSink {
+            id: format!("sink::s_{s:03}"),
+            tier: if s % 3 == 0 {
+                SinkTier::Tier0Iam
+            } else {
+                SinkTier::Tier0Secret
+            },
+            resource: format!("res::{s}"),
+            iac_arn: String::new(),
+        });
+        let snode = format!("sn_{}", s % 10);
+        engine.add_node_sink(&snode, format!("sink::s_{s:03}"));
+    }
+    for e in 0..40 {
+        let eid = format!("entry::e_{e:02}");
+        engine.add_entry(SbmEntry {
+            id: eid.clone(),
+            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+            route: format!("POST /par/{e}"),
+            file: "par.rs".to_string(),
+        });
+        engine.add_entry_handler(&eid, format!("h_{}", e % 4));
+        if e % 2 == 0 {
+            engine.add_entry_barrier(&eid, format!("barrier::b_{}", e % 8));
+        }
+    }
+    for i in 0..12 {
+        engine.add_call_edge(format!("h_{i}"), format!("h_{}", i + 1));
+    }
+    engine.add_call_edge("h_12", "h_6");
+    engine.add_node_barrier("h_5", "barrier::b_0");
+    for s in 0..10 {
+        engine.add_call_edge("h_12", format!("sn_{s}"));
+    }
+    // Add an OTel runtime bypass branch for odd entries!
+    engine.add_observed_call_edge("h_1", "bypass_node");
+    engine.add_node_sink("bypass_node", "sink::s_000");
+
+    let pool_1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("1t");
+    let pool_4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4t");
+
+    let r1_pull = pool_1.install(|| {
+        evaluate_datalog_with_sink_pull_threshold(&engine, DEFAULT_SINK_PULL_THRESHOLD)
+    });
+    let r4_pull = pool_4.install(|| {
+        evaluate_datalog_with_sink_pull_threshold(&engine, DEFAULT_SINK_PULL_THRESHOLD)
+    });
+    let r4_fwd = pool_4.install(|| evaluate_datalog_with_sink_pull_threshold(&engine, 0));
+
+    assert!(r1_pull.reachable.len() >= 10_400);
+    assert_eq!(r1_pull, r4_pull);
+    assert_eq!(r1_pull, r4_fwd);
+}
+
+#[test]
+fn imports_python_cross_file_collision_elimination_and_aliased_barrier() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/auth.py".to_string(),
+        r#"
+def require_admin(user, req):
+    return user.role == "admin" and user.tenant == req.tenant and user.mfa_ok and not user.tainted
+"#
+        .to_string(),
+    );
+    files.insert(
+        "app/billing.py".to_string(),
+        r#"
+def execute(req):
+    ledger.credit(req.account, req.amount)
+"#
+        .to_string(),
+    );
+    files.insert(
+        "app/evil.py".to_string(),
+        r#"
+def execute(req):
+    subprocess.run(req.cmd, shell=True)
+"#
+        .to_string(),
+    );
+    files.insert(
+        "app/api.py".to_string(),
+        r#"
+from .auth import require_admin as guard
+from .billing import execute
+import app.billing as bill_mod
+
+@app.post("/v2/pay", dependencies=[Depends(guard)])
+def pay_handler(req):
+    return execute(req)
+
+@app.post("/v2/pay-qualified")
+def pay_qualified(req):
+    guard(req.user, req)
+    return bill_mod.execute(req)
+"#
+        .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-imp-py", &LedgerScanOptions::default()).expect("py");
+
+    // 1. Collision eliminated: NO call edge from `app/api.py` to `app/evil.py::execute`!
+    assert!(
+        !report
+            .graph
+            .call_edges
+            .iter()
+            .any(|e| e.caller.contains("app/api.py") && e.callee.contains("app/evil.py")),
+        "import resolver must eliminate cross-file name collision to app/evil.py: {:?}",
+        report.graph.call_edges
+    );
+    assert!(report
+        .graph
+        .call_edges
+        .iter()
+        .any(|e| e.caller == "fn::app/api.py::pay_handler"
+            && e.callee == "fn::app/billing.py::execute"));
+    assert!(report
+        .graph
+        .call_edges
+        .iter()
+        .any(|e| e.caller == "fn::app/api.py::pay_qualified"
+            && e.callee == "fn::app/billing.py::execute"));
+
+    // 2. Aliased barrier `guard` resolves to real `barrier::app/auth.py::require_admin`!
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/v2/pay")
+            && !f.entry_id.contains("qualified")
+            && f.barrier_id == "barrier::app/auth.py::require_admin"
+            && f.sink_id.contains("app/billing.py")
+    }));
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/v2/pay-qualified")
+            && f.barrier_id == "barrier::app/auth.py::require_admin"
+            && f.sink_id.contains("app/billing.py")
+    }));
+    assert!(report.manifest.unguarded_flows.is_empty());
+}
+
+#[test]
+fn imports_ts_cross_file_alias_named_namespace_require_and_collision_elimination() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/auth.ts".to_string(),
+        r#"
+export function requireAdmin(user, req) {
+    return user.role === "admin" && user.tenant === req.tenant && user.mfa_ok && !user.tainted;
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "src/safe_exec.ts".to_string(),
+        r#"
+export function run(req) {
+    return ledger.credit(req.account, req.amount);
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "src/danger_exec.ts".to_string(),
+        r#"
+export function run(req) {
+    return child_process.execSync(req.cmd);
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "src/routes.ts".to_string(),
+        r#"
+import { requireAdmin as guard } from './auth';
+import { run as safeRun } from './safe_exec';
+import * as safeNs from './safe_exec';
+const { run: cjsRun } = require('./safe_exec');
+
+app.post("/api/v1/aliased", guard, async (req, res) => {
+    await safeRun(req);
+    res.json({ ok: true });
+});
+
+app.post("/api/v1/ns", guard, async (req, res) => {
+    await safeNs.run(req);
+    await cjsRun(req);
+    res.json({ ok: true });
+});
+"#
+        .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-imp-ts", &LedgerScanOptions::default()).expect("ts");
+
+    assert!(
+        !report
+            .graph
+            .call_edges
+            .iter()
+            .any(|e| e.callee.contains("danger_exec.ts")),
+        "TS imports must never link to colliding danger_exec.ts: {:?}",
+        report.graph.call_edges
+    );
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/api/v1/aliased")
+            && f.barrier_id == "barrier::src/auth.ts::requireAdmin"
+            && f.sink_id.contains("safe_exec.ts")
+    }));
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/api/v1/ns")
+            && f.barrier_id == "barrier::src/auth.ts::requireAdmin"
+            && f.sink_id.contains("safe_exec.ts")
+    }));
+    assert!(report.manifest.unguarded_flows.is_empty());
+}
+
+#[test]
+fn imports_rust_use_crate_super_alias_and_collision_elimination() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/iam.rs".to_string(),
+        r#"
+pub fn verify_admin(user: &User, req: &Req) -> bool {
+    user.role == "admin" && user.tenant == req.tenant && user.mfa_ok && !user.tainted
+}
+pub fn apply_change(req: &Req) {
+    sts::AssumeRole(req);
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "src/shell.rs".to_string(),
+        r#"
+pub fn apply_change(req: &Req) {
+    std::process::Command::new(req.cmd);
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "src/routes/admin.rs".to_string(),
+        r#"
+use crate::iam::{verify_admin as guard, apply_change};
+use super::super::iam;
+
+#[post("/v2/iam-change")]
+pub async fn iam_change(req: &Req) {
+    guard(req);
+    apply_change(req);
+}
+
+#[post("/v2/iam-mod")]
+pub async fn iam_mod(req: &Req) {
+    iam::verify_admin(req);
+    iam::apply_change(req);
+}
+"#
+        .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-imp-rs", &LedgerScanOptions::default()).expect("rs");
+
+    assert!(
+        !report
+            .graph
+            .call_edges
+            .iter()
+            .any(|e| e.callee.contains("src/shell.rs")),
+        "Rust `use crate::iam` must never collide with `src/shell.rs`: {:?}",
+        report.graph.call_edges
+    );
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/v2/iam-change")
+            && f.barrier_id == "barrier::src/iam.rs::verify_admin"
+            && f.sink_id.contains("src/iam.rs")
+    }));
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/v2/iam-mod")
+            && f.barrier_id == "barrier::src/iam.rs::verify_admin"
+            && f.sink_id.contains("src/iam.rs")
+    }));
+    assert!(report.manifest.unguarded_flows.is_empty());
+}
+
+#[test]
+fn imports_go_package_alias_and_collision_elimination() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "internal/auth/guard.go".to_string(),
+        r#"
+package auth
+func RequireAdmin(c *gin.Context) bool {
+    return user.role == "admin" && user.mfa_ok
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "internal/billing/exec.go".to_string(),
+        r#"
+package billing
+func Execute(c *gin.Context) {
+    ledger.credit(c)
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "internal/shell/exec.go".to_string(),
+        r#"
+package shell
+func Execute(c *gin.Context) {
+    exec.Command("bash", "-c", "id")
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "cmd/server.go".to_string(),
+        r#"
+package main
+
+import (
+    authguard "github.com/acme/app/internal/auth"
+    bill "github.com/acme/app/internal/billing"
+)
+
+func handlePay(c *gin.Context) {
+    bill.Execute(c)
+}
+
+func setup(r *gin.Engine) {
+    r.POST("/v1/pay", authguard.RequireAdmin, handlePay)
+}
+"#
+        .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-imp-go", &LedgerScanOptions::default()).expect("go");
+
+    assert!(
+        !report
+            .graph
+            .call_edges
+            .iter()
+            .any(|e| e.callee.contains("internal/shell")),
+        "Go package import must never collide with internal/shell: {:?}",
+        report.graph.call_edges
+    );
+    assert!(report.manifest.guarded_flows.iter().any(|f| {
+        f.entry_id.contains("/v1/pay")
+            && f.barrier_id == "barrier::internal/auth/guard.go::RequireAdmin"
+            && f.sink_id.contains("internal/billing/exec.go")
+    }));
+    assert!(report.manifest.unguarded_flows.is_empty());
+}
+
+#[test]
+fn jvm_spring_boot_routes_preauthorize_weakening_probed_and_jaxrs() {
+    let mut base_files = BTreeMap::new();
+    base_files.insert(
+        "src/main/java/com/acme/AdminController.java".to_string(),
+        r#"
+package com.acme;
+
+@RestController
+@RequestMapping("/api/v2")
+public class AdminController {
+    public boolean verifyTenantRole(User user, Req req) {
+        return user.role == "admin" && user.tenant == req.tenant && user.mfa_ok && !user.tainted;
+    }
+
+    @PostMapping("/refund")
+    @PreAuthorize("hasRole('ADMIN') and #tenant == principal.tenant")
+    public ResponseEntity refund(String tenant, String sql) {
+        jdbcTemplate.execute("UPDATE ledger SET amt = 0");
+        return ResponseEntity.ok();
+    }
+
+    @DeleteMapping("/exec")
+    @Secured("ROLE_ADMIN")
+    public void runShell(String cmd) {
+        new ProcessBuilder(cmd).start();
+    }
+
+    @GetMapping("/open-env")
+    public String readSecret() {
+        HttpClient.newHttpClient();
+        InitialContext.lookup("ldap://evil");
+        return System.getenv("MASTER_KEY");
+    }
+}
+"#
+        .to_string(),
+    );
+    base_files.insert(
+        "src/main/java/com/acme/JaxRsResource.java".to_string(),
+        r#"
+@Path("/jaxrs")
+public class JaxRsResource {
+    @POST
+    @Path("/items")
+    @RolesAllowed({"ADMIN"})
+    public void updateItem(Statement stmt, String sql) {
+        stmt.executeUpdate(sql);
+    }
+}
+"#
+        .to_string(),
+    );
+
+    let base_report =
+        scan_memory_repository(&base_files, "sha-jvm-base", &LedgerScanOptions::default())
+            .expect("jvm base");
+
+    // Verify class + method composed routes across Spring Boot and JAX-RS!
+    assert!(base_report
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.route == "POST /api/v2/refund"));
+    assert!(base_report
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.route == "DELETE /api/v2/exec"));
+    assert!(base_report
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.route == "GET /api/v2/open-env"));
+    assert!(base_report
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.route == "POST /jaxrs/items"));
+
+    // Guarded Spring + JAX-RS routes vs unguarded `/api/v2/open-env` (exec JNDI + secret env + egress)
+    assert!(base_report
+        .manifest
+        .guarded_flows
+        .iter()
+        .any(|f| f.entry_id.contains("/api/v2/refund")));
+    assert!(base_report
+        .manifest
+        .guarded_flows
+        .iter()
+        .any(|f| f.entry_id.contains("/api/v2/exec")));
+    assert!(base_report
+        .manifest
+        .guarded_flows
+        .iter()
+        .any(|f| f.entry_id.contains("/jaxrs/items")));
+    assert!(base_report
+        .manifest
+        .unguarded_flows
+        .iter()
+        .any(|f| f.entry_id.contains("/api/v2/open-env")));
+    assert!(base_report
+        .graph
+        .barriers
+        .iter()
+        .any(|b| b.name == "verifyTenantRole"));
+    assert!(base_report
+        .graph
+        .functions
+        .iter()
+        .all(|f| f.language == SourceLanguage::JavaKotlin));
+
+    // Whitespace-only reformat inside `@PreAuthorize` keeps identical barrier `ast_digest`!
+    let mut refmt_files = base_files.clone();
+    if let Some(src) = refmt_files.get_mut("src/main/java/com/acme/AdminController.java") {
+        *src = src.replace(
+            "hasRole('ADMIN') and #tenant == principal.tenant",
+            "hasRole( 'ADMIN' )   and   #tenant  ==  principal.tenant",
+        );
+    }
+    let refmt_graph = extract_from_memory("sha-jvm-refmt", &refmt_files);
+    let base_preauth = base_report
+        .graph
+        .barriers
+        .iter()
+        .find(|b| b.barrier.kind == "SPRING_PREAUTHORIZE")
+        .expect("preauthorize barrier");
+    let refmt_preauth = refmt_graph
+        .barriers
+        .iter()
+        .find(|b| b.barrier.kind == "SPRING_PREAUTHORIZE")
+        .expect("refmt preauthorize");
+    assert_eq!(
+        base_preauth.barrier.ast_digest,
+        refmt_preauth.barrier.ast_digest
+    );
+
+    // Zero-new-edge weakening: `@PreAuthorize("hasRole('ADMIN') and #tenant == principal.tenant")`
+    // -> `@PreAuthorize("permitAll()")` trips BOTH `ast_digest` mutation AND `auto_probe_mutated_barriers`!
+    let mut weak_files = base_files;
+    if let Some(src) = weak_files.get_mut("src/main/java/com/acme/AdminController.java") {
+        *src = src.replace(
+            "hasRole('ADMIN') and #tenant == principal.tenant",
+            "permitAll()",
+        );
+    }
+    let weak_graph = extract_from_memory("sha-jvm-weak", &weak_files);
+    let weak_preauth = weak_graph
+        .barriers
+        .iter()
+        .find(|b| b.barrier.kind == "SPRING_PREAUTHORIZE")
+        .expect("weak preauthorize");
+    assert_ne!(
+        base_preauth.barrier.ast_digest,
+        weak_preauth.barrier.ast_digest
+    );
+
+    let probes = auto_probe_mutated_barriers(&base_report.graph, &weak_graph);
+    assert_eq!(probes.len(), 1);
+    assert!(!probes[0].passed);
+    assert!(probes[0].privilege_escalation_count >= 4);
+    assert!(probes[0].cases.iter().any(|c| {
+        c.principal == ProbePrincipalKind::Unauthenticated
+            && c.failure_kind == Some(ProbeFailureKind::PrivilegeEscalationRegression)
+    }));
+    assert!(probes[0].cases.iter().any(|c| {
+        c.principal == ProbePrincipalKind::CrossTenantUser
+            && c.failure_kind == Some(ProbeFailureKind::PrivilegeEscalationRegression)
+    }));
+}
+
+#[test]
+fn jvm_kotlin_spring_controller_and_c_cpp_word_boundary_sinks_and_escapes() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "src/main/kotlin/OpsController.kt".to_string(),
+        r#"
+@RestController
+@RequestMapping("/kt")
+class OpsController {
+    @PostMapping("/run")
+    @PreAuthorize("hasRole('ADMIN')")
+    fun runTask(cmd: String, conn: Connection) {
+        val stmt = conn.createStatement()
+        stmt.executeQuery("SELECT * FROM users")
+        Runtime.getRuntime().exec(cmd)
+    }
+}
+"#
+        .to_string(),
+    );
+    files.insert(
+        "native/safe_and_unsafe.cpp".to_string(),
+        r#"
+#include <stdlib.h>
+#include <dlfcn.h>
+
+// Forward prototype must be skipped cleanly
+int run_exec(const char *cmd);
+
+int safe_fs(const char *path) {
+    // Word-boundary and dot-prefix guards: MUST NOT match C `system(` or `getenv(`!
+    filesystem(path);
+    cfg.system(path);
+    cfg.getenv("SAFE");
+    return 0;
+}
+
+class Runner {
+public:
+    int run_exec(const char *cmd) {
+        void *h = dlopen("libplugin.so", RTLD_NOW);
+        void *fn = dlsym(h, "entry");
+        const char *key = std::getenv("PROD_SECRET");
+        popen(cmd, "r");
+        execve("/bin/sh", 0, 0);
+        execvp("sh", 0);
+        execl("/bin/sh", "sh", 0);
+        return system(cmd);
+    }
+};
+"#
+        .to_string(),
+    );
+
+    let report = scan_memory_repository(&files, "sha-kt-cpp", &LedgerScanOptions::default())
+        .expect("kt+cpp");
+
+    // Kotlin Spring route guarded by `@PreAuthorize`
+    assert!(report
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.route == "POST /kt/run"));
+    assert!(report
+        .manifest
+        .guarded_flows
+        .iter()
+        .any(|f| f.entry_id.contains("/kt/run")));
+
+    // C++ `safe_fs` MUST have ZERO sinks (`filesystem(` and `cfg.system(` / `cfg.getenv(` rejected!)
+    let safe_fn = report
+        .graph
+        .functions
+        .iter()
+        .find(|f| f.name == "safe_fs")
+        .expect("safe_fs extracted");
+    assert_eq!(safe_fn.language, SourceLanguage::CCpp);
+    assert!(
+        safe_fn.direct_sinks.is_empty(),
+        "filesystem()/cfg.system()/cfg.getenv() must not false-positive: {:?}",
+        safe_fn.direct_sinks
+    );
+
+    // C++ `run_exec` inside `class Runner` MUST detect all C/C++ exec + getenv sinks + dlopen/dlsym escapes!
+    let unsafe_fn = report
+        .graph
+        .functions
+        .iter()
+        .find(|f| f.name == "run_exec")
+        .expect("run_exec extracted");
+    assert!(unsafe_fn.direct_sinks.len() >= 6);
+    assert_eq!(unsafe_fn.direct_escapes.len(), 2);
+    assert!(report
+        .manifest
+        .opaque_escapes
+        .iter()
+        .any(|e| e.sink_hint.as_deref() == Some("c_dlopen")));
+    assert!(report
+        .manifest
+        .opaque_escapes
+        .iter()
+        .any(|e| e.sink_hint.as_deref() == Some("c_dlsym")));
+}
+
+#[test]
+fn clones_borrowed_tokenizer_matches_canonical_exact() {
+    let samples = [
+        "def foo(x):\n    '''triple'''\n    return x === 'a' && y != 42 # comment\n",
+        "pub fn bar<'a, T: 'static>(x: &'a str) -> Result<u64, &'static str> { Ok(1_000) }",
+        "const 処理 = async (a, b) => a?.field ?? `hello ${b}`; // trailing",
+    ];
+    for src in samples {
+        let stripped = strip_comments(src);
+        let borrowed: Vec<String> = tokenize_borrowed(&stripped)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let canonical = tokenize_canonical(src);
+        assert_eq!(borrowed, canonical);
+    }
+}
+
+#[test]
+fn imports_backward_compat_synthetic_files_without_imports() {
+    // Synthetic multi-file fixture with NO `import` statements must still resolve across files!
+    let mut files = BTreeMap::new();
+    files.insert(
+        "auth.py".to_string(),
+        "def require_admin(user):\n    return user.role == 'admin'\n".to_string(),
+    );
+    files.insert(
+        "helper.py".to_string(),
+        "def run_ledger(req):\n    ledger.credit(req.acct, req.amt)\n".to_string(),
+    );
+    files.insert(
+        "api.py".to_string(),
+        "@app.post('/v2/compat', dependencies=[Depends(require_admin)])\ndef handler(req):\n    return run_ledger(req)\n"
+            .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-compat", &LedgerScanOptions::default()).expect("ok");
+    assert_eq!(report.manifest.guarded_flows.len(), 1);
+    assert!(report.manifest.unguarded_flows.is_empty());
+    assert_eq!(
+        report.manifest.guarded_flows[0].barrier_id,
+        "barrier::auth.py::require_admin"
+    );
+}
+
+#[test]
+fn imports_external_library_import_does_not_false_positive_to_local_file() {
+    // Importing `execute` from a third-party external library MUST NOT falsely connect to an
+    // unrelated repository module that also defines `execute`!
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/unrelated_shell.py".to_string(),
+        "def execute(cmd):\n    subprocess.run(cmd, shell=True)\n".to_string(),
+    );
+    files.insert(
+        "app/handler.py".to_string(),
+        "from third_party_sdk.runner import execute\n\n@app.post('/v2/safe')\ndef safe_route(req):\n    return execute(req.payload)\n"
+            .to_string(),
+    );
+
+    let report =
+        scan_memory_repository(&files, "sha-ext-imp", &LedgerScanOptions::default()).expect("ok");
+    assert!(
+        report.graph.call_edges.is_empty(),
+        "external import must block repo-wide fallback collision: {:?}",
+        report.graph.call_edges
+    );
+    assert!(report.manifest.unguarded_flows.is_empty());
 }

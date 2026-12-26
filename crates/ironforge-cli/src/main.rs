@@ -11,8 +11,9 @@
 //! - `ironforge bundle create|verify` — Signed `in-toto` DSSE v1.0 `BuildTrustBundle/v1` (`CAPLOCK` + `BULKHEAD` handoff)
 //! - `ironforge seal init|sign|verify` — Ed25519 & real 2-of-3 RFC 9591 FROST `IntentSeal/v1` tooling
 //! - `ironforge cra-report` — CycloneDX-1.6 SBOM + SPDX-3.0-AI AIBOM + EU CRA 2027 Annex I readiness report
+//! - `ironforge sbom` — Deterministic CycloneDX 1.6 SBOM generator & schema/digest verifier
 //! - `ironforge demo` — Self-contained end-to-end live showcase exercising all 3 gates + Plane B DSSE seal
-//! - `ironforge verify` — Unified Gate 1 + Gate 2 repository verification
+//! - `ironforge verify` — Unified Gate 1 + Gate 2 repository verification (with `--diff-base`, `--format markdown`, `--sbom-out`)
 //! - `ironforge bench` — Built-in deterministic multi-core performance benchmark suite
 
 #![forbid(unsafe_code)]
@@ -20,6 +21,7 @@
 mod cmd;
 mod config;
 mod keys;
+mod markdown;
 mod sarif;
 mod theme;
 
@@ -62,6 +64,8 @@ enum Commands {
     Seal(cmd::seal::SealArgs),
     /// EU CRA 2027: Emit CycloneDX-1.6 SBOM + SPDX-3.0-AI AIBOM + Annex I compliance readiness report.
     CraReport(cmd::cra_report::CraReportArgs),
+    /// EU CRA 2027: Generate or verify a deterministic CycloneDX 1.6 SBOM across Cargo/npm/PyPI/Go.
+    Sbom(cmd::sbom::SbomArgs),
     /// Run a breathtaking, self-contained live showcase exercising all 3 IRONFORGE gates & Plane B DSSE.
     Demo,
     /// Run unified Gate 1 (Cleanroom) + Gate 2 (Security-Boundary Ledger) verification on a repository.
@@ -79,6 +83,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Commands::Bundle(args) => cmd::bundle::run(args, cli.json),
         Commands::Seal(args) => cmd::seal::run(args, cli.json),
         Commands::CraReport(args) => cmd::cra_report::run(args, cli.json),
+        Commands::Sbom(args) => cmd::sbom::run(args, cli.json),
         Commands::Demo => cmd::demo::run(cli.json),
         Commands::Verify(args) => cmd::verify::run(args, cli.json),
         Commands::Bench(args) => cmd::bench::run(args, cli.json),

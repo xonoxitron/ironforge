@@ -13,13 +13,16 @@ repository.workspace = true
 intentseal-verify = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-blake3 = { workspace = true, features = ["std"] }
+blake3 = { workspace = true, features = ["std", "rayon"] }
 sha2 = { workspace = true, features = ["std"] }
 ed25519-dalek = { workspace = true, features = ["std", "rand_core"] }
 base64 = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

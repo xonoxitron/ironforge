@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use ironforge_protocol::{SbmBarrier, SbmEntry, SbmSink, SinkTier};
 use regex::Regex;
 
-use super::sanitizer::{extract_brace_block, sanitize_all_lines};
+use super::sanitizer::{extract_brace_block_slice, sanitize_all_lines, split_lines_with_spans};
 use super::sinks::extract_arn_from_text;
 use super::{
     compute_barrier_ast_digest, compute_barrier_policy_digest, make_entry_id, sanitize_id,
@@ -22,11 +22,11 @@ fn re_tf_block() -> Option<&'static Regex> {
 }
 
 pub(crate) fn scan_terraform(state: &mut FileExtractor, rel: &str, content: &str) {
-    let lines: Vec<&str> = content.lines().collect();
-    let sanitized = sanitize_all_lines(&lines, SourceLanguage::Terraform);
+    let view = split_lines_with_spans(content);
+    let sanitized = sanitize_all_lines(&view.lines, SourceLanguage::Terraform);
     let mut i = 0;
 
-    while i < lines.len() {
+    while i < view.lines.len() {
         let trimmed = sanitized[i].no_comments.trim();
         if sanitized[i].no_strings.trim().is_empty() {
             i += 1;
@@ -38,7 +38,7 @@ pub(crate) fn scan_terraform(state: &mut FileExtractor, rel: &str, content: &str
                 let res_type = caps.get(2).map(|m| m.as_str()).unwrap_or("");
                 let res_name = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                 let line_no = (i + 1) as u32;
-                let (block, end_idx) = extract_brace_block(&lines, i, false);
+                let (block, end_idx) = extract_brace_block_slice(content, &view, i, false);
 
                 if res_type.starts_with("aws_iam_") || res_type.contains("iam_policy") {
                     let has_wildcard = block.contains("\"*\"")

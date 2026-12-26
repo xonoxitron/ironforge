@@ -102,6 +102,37 @@ pub fn run(args: &DoctorArgs, json_mode: bool) -> Result<i32> {
                 println!("{}", log.to_json_pretty()?);
             }
         }
+        OutputFormat::Markdown => {
+            println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
+            println!(
+                "## IRONFORGE Gate 1 Cleanroom — **{}**",
+                if report.passed { "PASS" } else { "FAIL" }
+            );
+            println!();
+            println!(
+                "- **Findings:** {} ({} ms)",
+                report.findings.len(),
+                elapsed_ms
+            );
+            if !report.findings.is_empty() {
+                println!();
+                println!("| Severity | Rule | Location | Message |");
+                println!("| --- | --- | --- | --- |");
+                for f in &report.findings {
+                    let loc = match f.line {
+                        Some(l) if l > 0 => format!("{}:{l}", f.file),
+                        _ => f.file.clone(),
+                    };
+                    println!(
+                        "| **{:?}** | `{}` | `{}` | {} |",
+                        f.severity,
+                        crate::markdown::escape_markdown_cell(&f.code),
+                        crate::markdown::escape_markdown_cell(&loc),
+                        crate::markdown::escape_markdown_cell(&f.message)
+                    );
+                }
+            }
+        }
         OutputFormat::Human => {
             render_human(&report, elapsed_ms);
         }

@@ -16,7 +16,7 @@ use ironforge_prooflock::{
 };
 use ironforge_protocol::{SarifLog, SarifRunBuilder, SarifSeverity, SbmManifestV1};
 
-/// Output format for CLI commands supporting human, JSON, and OASIS SARIF 2.1.0 rendering.
+/// Output format for CLI commands supporting human, JSON, OASIS SARIF 2.1.0, and GFM Markdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     /// Rich ANSI terminal output.
@@ -25,6 +25,8 @@ pub enum OutputFormat {
     Json,
     /// OASIS SARIF 2.1.0 JSON ready for GitHub Code Scanning.
     Sarif,
+    /// Deterministic GitHub-Flavored Markdown PR summary (`<!-- ironforge-pr-summary:v1 -->`).
+    Markdown,
 }
 
 impl OutputFormat {
@@ -390,24 +392,39 @@ pub fn scan_to_sarif(
 #[allow(clippy::too_many_arguments)]
 pub fn verify_to_sarif(
     g1: &DoctorReport,
+    unsealed_build_mutations: &[String],
     manifest_digest: &str,
     manifest: &SbmManifestV1,
     barriers_detail: &[ExtractedBarrierDetail],
     clone_drift: &[CloneDriftFinding],
     barrier_probes: &[BarrierProbeReport],
+    cumulative_delta: Option<&CumulativeDeltaReport>,
     include_passing_probes: bool,
 ) -> SarifLog {
     let mut builder = SarifRunBuilder::new("verify-gates-1-and-2")
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_manifest_digest(manifest_digest.to_string());
     append_doctor_findings(&mut builder, g1);
+    for path in unsealed_build_mutations {
+        builder.add_finding(
+            "BUILD_CONTROL_UNSEALED_MUTATION",
+            Some(SarifSeverity::Critical),
+            format!(
+                "Locked build/CI control file `{path}` mutated relative to --diff-base without an out-of-band IntentSeal/v1 (IRONFORGE_BUILD_FILE_EDIT)."
+            ),
+            sanitize_sarif_file_path(path, None),
+            None,
+            None,
+            &format!("build-control:{path}"),
+        );
+    }
     append_ledger_findings(
         &mut builder,
         manifest,
         barriers_detail,
         clone_drift,
         barrier_probes,
-        None,
+        cumulative_delta,
         include_passing_probes,
     );
     builder.build_log()
