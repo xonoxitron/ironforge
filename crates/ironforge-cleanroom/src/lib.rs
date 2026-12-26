@@ -14,6 +14,8 @@
 //! - [`pkggate`] — Per-version 14-day release-age quarantine, maintainer ownership-drift alerts,
 //!   Damerau-Levenshtein typosquatting & AI slopsquatting heuristics, and `postinstall` / `setup.py` /
 //!   `build.rs` lifecycle-hook inspection (*s1ngularity/Nx* defense).
+//! - [`repo_index`] — Unified single-walk [`CleanroomRepoIndex`] indexing rules, build-control,
+//!   CI, package, and MCP files in one bounded traversal.
 //! - [`doctor`] — Unified `run_doctor(repo_path, options)` entry point producing a structured
 //!   [`DoctorReport`] ready for `ironforge doctor`.
 
@@ -24,38 +26,43 @@ pub mod doctor;
 pub mod error;
 pub mod pkggate;
 pub mod quarantine;
+pub mod repo_index;
 pub mod tr39;
 
 pub use crate::context_lock::{
-    compile_glob_set, compute_build_control_tree, compute_mcp_tools_list_root,
-    discover_repo_mcp_pins, extract_changed_paths_from_unified_diff, generate_context_lock,
-    load_context_lock, verify_build_file_mutations, verify_context_lock,
+    compile_glob_set, compute_build_control_tree, compute_build_control_tree_with_index,
+    compute_mcp_tools_list_root, discover_repo_mcp_pins, discover_repo_mcp_pins_with_index,
+    extract_changed_paths_from_unified_diff, generate_context_lock, load_context_lock,
+    verify_build_file_mutations, verify_context_lock, verify_context_lock_with_index,
     verify_mcp_server_manifest, write_context_lock, BuildMutationVerdict, ContextDrift,
     ContextDriftKind, ContextDriftReport, ContextLockOptions, GeneratedContextLock, McpDriftResult,
     McpServerManifestInput, RulesFileDigestRecord, CONTEXT_LOCK_FILENAME,
     EXTENDED_BUILD_CONTROL_GLOBS,
 };
 pub use crate::doctor::{
-    run_doctor, DoctorFinding, DoctorGrade, DoctorModule, DoctorOptions, DoctorReport,
-    SeveritySummary, DOCTOR_REPORT_SCHEMA_V1,
+    run_doctor, run_doctor_with_index, DoctorFinding, DoctorGrade, DoctorModule, DoctorOptions,
+    DoctorReport, SeveritySummary, DOCTOR_REPORT_SCHEMA_V1,
 };
 pub use crate::error::{CleanroomError, Severity};
 pub use crate::pkggate::{
-    audit_repo_packages, check_package_name, damerau_levenshtein, evaluate_release_metadata,
-    inspect_build_rs, inspect_cargo_lock, inspect_cargo_toml, inspect_package_json,
-    inspect_package_lock_json, inspect_pyproject_toml, inspect_requirements_txt, inspect_setup_py,
-    PackageEcosystem, PackageReleaseMetadata, ParsedDependency, PkgGateFinding, PkgGateFindingKind,
-    PkgGateOptions, PkgGateReport, DEFAULT_PKGGATE_METADATA_PATH,
+    audit_repo_packages, audit_repo_packages_with_index, check_package_name, damerau_levenshtein,
+    evaluate_release_metadata, inspect_build_rs, inspect_cargo_lock, inspect_cargo_toml,
+    inspect_package_json, inspect_package_lock_json, inspect_pyproject_toml,
+    inspect_requirements_txt, inspect_setup_py, load_pkggate_metadata_file, PackageEcosystem,
+    PackageReleaseMetadata, ParsedDependency, PkgGateFinding, PkgGateFindingKind, PkgGateOptions,
+    PkgGateReport, DEFAULT_PKGGATE_METADATA_PATH,
 };
 pub use crate::quarantine::{
-    audit_dockerfile, audit_makefile_or_script, audit_repo_ci, audit_workflow_yaml,
-    QuarantineFinding, QuarantineReport, QuarantineRuleId,
+    audit_dockerfile, audit_makefile_or_script, audit_repo_ci, audit_repo_ci_with_index,
+    audit_workflow_yaml, QuarantineFinding, QuarantineReport, QuarantineRuleId,
 };
+pub use crate::repo_index::{CleanroomRepoIndex, IndexedFile};
 pub use crate::tr39::{
     confusable_ascii_skeleton, format_codepoint, is_agent_rules_path, is_bidi_control,
     is_math_or_fullwidth_confusable, is_unicode_tag, is_variation_selector,
-    is_zero_width_or_invisible, sanitize_text, scan_file, scan_repo_rules, scan_text, Tr39Category,
-    Tr39Finding, Tr39RepoReport, Tr39SanitizeResult,
+    is_zero_width_or_invisible, sanitize_text, scan_file, scan_repo_rules,
+    scan_repo_rules_with_index, scan_text, Tr39Category, Tr39Finding, Tr39RepoReport,
+    Tr39SanitizeResult,
 };
 
 /// Default minimum per-version dependency quarantine window in days (`PkgGate`).

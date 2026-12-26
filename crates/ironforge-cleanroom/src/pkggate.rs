@@ -1,22 +1,22 @@
 //! Per-Version `PkgGate` Anti-Slopsquatting, Release-Age Quarantine, Maintainer-Drift,
 //! and Lifecycle-Hook (`postinstall` / `setup.py` / `build.rs`) Inspector for IRONFORGE Gate 1.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use ironforge_protocol::{blake3_merkle_root, PkgGatePolicy};
 use jiff::{SignedDuration, Timestamp};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use walkdir::WalkDir;
 
 use crate::error::{
-    ensure_repo_dir, normalize_rel_path, read_to_string_checked,
-    resolve_contained_in_repo_optional, should_skip_dir, CleanroomError, Severity,
-    MAX_CLEANROOM_WALK_FILES,
+    read_to_string_checked, resolve_contained_in_repo_optional, CleanroomError, Severity,
 };
+use crate::repo_index::{CleanroomRepoIndex, IndexedFile};
 
 /// Default optional repository-local path for cached `PkgGate` registry provenance metadata.
 pub const DEFAULT_PKGGATE_METADATA_PATH: &str = ".ironforge/pkggate-metadata.json";
@@ -165,6 +165,15 @@ pub struct PkgGateOptions {
     pub registry_metadata: Vec<PackageReleaseMetadata>,
     /// Explicit package names exempt from typosquat/slopsquat heuristics (internal/private packages).
     pub allowlisted_packages: BTreeSet<String>,
+}
+
+impl PkgGateOptions {
+    /// Appends explicit package names exempt from typosquatting and slopsquatting heuristics.
+    #[must_use]
+    pub fn with_allowlisted_packages(mut self, packages: impl IntoIterator<Item = String>) -> Self {
+        self.allowlisted_packages.extend(packages);
+        self
+    }
 }
 
 impl Default for PkgGateOptions {
@@ -480,10 +489,118 @@ const SLOP_SUFFIXES: &[&str] = &[
 
 const SLOP_VERSION_TAILS: &[&str] = &["v2", "v3", "v4", "plus", "pro", "ng", "ext"];
 
+/// Stack-allocated 3-row rolling OSA Damerau-Levenshtein distance for ASCII byte slices
+/// where `b.len() <= 64` (zero heap allocations).
+#[inline]
+fn damerau_levenshtein_bytes_stack(a: &[u8], b: &[u8]) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+
+    let mut buf0 = [0usize; 65];
+    let mut buf1 = [0usize; 65];
+    let mut buf2 = [0usize; 65];
+    let (mut prev2, mut prev1, mut curr) = (&mut buf0[..=n], &mut buf1[..=n], &mut buf2[..=n]);
+
+    for (j, slot) in prev1.iter_mut().enumerate() {
+        *slot = j;
+    }
+
+    for i in 1..=m {
+        curr[0] = i;
+        let ai = a[i - 1];
+        for j in 1..=n {
+            let bj = b[j - 1];
+            let cost = usize::from(ai != bj);
+            let mut best = prev1[j]
+                .saturating_add(1)
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev1[j - 1].saturating_add(cost));
+            if i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj {
+                best = best.min(prev2[j - 2].saturating_add(1));
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+
+    prev1[n]
+}
+
+/// Rolling 3-row OSA Damerau-Levenshtein distance for arbitrary `Eq + Copy` slices (used for
+/// long ASCII strings `min(m, n) > 64` or non-ASCII `Vec<char>` slices).
+fn damerau_levenshtein_slice_rolling<T: Copy + Eq>(a: &[T], b: &[T]) -> usize {
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let m = a.len();
+    let n = b.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        let ai = a[i - 1];
+        for j in 1..=n {
+            let bj = b[j - 1];
+            let cost = usize::from(ai != bj);
+            let mut best = prev1[j]
+                .saturating_add(1)
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev1[j - 1].saturating_add(cost));
+            if i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj {
+                best = best.min(prev2[j - 2].saturating_add(1));
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+
+    prev1[n]
+}
+
 /// Computes the deterministic Optimal String Alignment Damerau-Levenshtein edit distance
 /// between two strings (insertions, deletions, substitutions, and adjacent transpositions).
 #[must_use]
 pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let (a_bytes, b_bytes) = if a.len() >= b.len() {
+            (a.as_bytes(), b.as_bytes())
+        } else {
+            (b.as_bytes(), a.as_bytes())
+        };
+        if b_bytes.len() <= 64 {
+            return damerau_levenshtein_bytes_stack(a_bytes, b_bytes);
+        }
+        return damerau_levenshtein_slice_rolling(a_bytes, b_bytes);
+    }
+
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    damerau_levenshtein_slice_rolling(&a_chars, &b_chars)
+}
+
+/// Reference matrix implementation of [`damerau_levenshtein`] retained for property-based
+/// equivalence verification against the stack-buffered ASCII fast path.
+#[doc(hidden)]
+#[must_use]
+pub fn damerau_levenshtein_reference(a: &str, b: &str) -> usize {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
     let m = a_chars.len();
@@ -546,13 +663,26 @@ pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
     d.get(m * stride + n).copied().unwrap_or(m.max(n))
 }
 
-fn normalize_pkg_name(ecosystem: PackageEcosystem, name: &str) -> String {
-    let lower = name.trim().to_ascii_lowercase();
-    match ecosystem {
-        PackageEcosystem::PyPi => lower.replace(['_', '.'], "-"),
-        PackageEcosystem::Cargo => lower.replace('_', "-"),
-        PackageEcosystem::Npm => lower,
+fn normalize_pkg_name_cow(ecosystem: PackageEcosystem, name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    let needs_transform = trimmed.bytes().any(|b| match ecosystem {
+        PackageEcosystem::PyPi => b.is_ascii_uppercase() || b == b'_' || b == b'.',
+        PackageEcosystem::Cargo => b.is_ascii_uppercase() || b == b'_',
+        PackageEcosystem::Npm => b.is_ascii_uppercase(),
+    });
+    if !needs_transform {
+        return Cow::Borrowed(trimmed);
     }
+    let lower = trimmed.to_ascii_lowercase();
+    match ecosystem {
+        PackageEcosystem::PyPi => Cow::Owned(lower.replace(['_', '.'], "-")),
+        PackageEcosystem::Cargo => Cow::Owned(lower.replace('_', "-")),
+        PackageEcosystem::Npm => Cow::Owned(lower),
+    }
+}
+
+fn normalize_pkg_name(ecosystem: PackageEcosystem, name: &str) -> String {
+    normalize_pkg_name_cow(ecosystem, name).into_owned()
 }
 
 fn strip_version_prefix(version: &str) -> &str {
@@ -570,47 +700,144 @@ fn strip_version_prefix(version: &str) -> &str {
         .trim()
 }
 
-fn popular_corpus(ecosystem: PackageEcosystem) -> &'static [&'static str] {
-    match ecosystem {
-        PackageEcosystem::Npm => POPULAR_NPM,
-        PackageEcosystem::PyPi => POPULAR_PYPI,
-        PackageEcosystem::Cargo => POPULAR_CARGO,
+/// Computes a compact 64-bit ASCII character-presence bitmask for normalized package names
+/// (`a..=z`, `0..=9`, `-`, `_`, `.`, `/`, `@`). Returns `None` if any byte falls outside that
+/// 41-character alphabet so callers safely bypass the bitmask prefilter.
+#[inline]
+fn pkg_ascii_char_mask(s: &str) -> Option<u64> {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        let bit = match b {
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'0'..=b'9' => 26 + u32::from(b - b'0'),
+            b'-' => 36,
+            b'_' => 37,
+            b'.' => 38,
+            b'/' => 39,
+            b'@' => 40,
+            _ => return None,
+        };
+        mask |= 1u64 << bit;
+    }
+    Some(mask)
+}
+
+/// Single pre-normalized entry inside a length bucket of [`PopularCorpusIndex`].
+struct PopularCorpusEntry {
+    corpus_idx: usize,
+    raw: &'static str,
+    normalized: String,
+    ascii_mask: Option<u64>,
+}
+
+/// Pre-normalized popular-package index per ecosystem enabling O(1) exact lookups,
+/// O(1) character-mask lower-bound pruning, and length-bucketed edit-distance scans.
+struct PopularCorpusIndex {
+    exact_set: HashSet<String>,
+    /// Bucketed by normalized character length.
+    by_len: Vec<Vec<PopularCorpusEntry>>,
+    max_len: usize,
+}
+
+impl PopularCorpusIndex {
+    fn build(ecosystem: PackageEcosystem, corpus: &'static [&'static str]) -> Self {
+        let mut exact_set = HashSet::with_capacity(corpus.len() * 2);
+        let mut entries: Vec<(usize, PopularCorpusEntry)> = Vec::with_capacity(corpus.len());
+        let mut max_len = 0usize;
+
+        for (corpus_idx, &raw) in corpus.iter().enumerate() {
+            let normalized = normalize_pkg_name(ecosystem, raw);
+            let char_len = if normalized.is_ascii() {
+                normalized.len()
+            } else {
+                normalized.chars().count()
+            };
+            let ascii_mask = pkg_ascii_char_mask(&normalized);
+            exact_set.insert(normalized.clone());
+            if char_len >= 4 {
+                max_len = max_len.max(char_len);
+                entries.push((
+                    char_len,
+                    PopularCorpusEntry {
+                        corpus_idx,
+                        raw,
+                        normalized,
+                        ascii_mask,
+                    },
+                ));
+            }
+        }
+
+        let mut by_len: Vec<Vec<PopularCorpusEntry>> = (0..=max_len).map(|_| Vec::new()).collect();
+        for (char_len, entry) in entries {
+            if let Some(bucket) = by_len.get_mut(char_len) {
+                bucket.push(entry);
+            }
+        }
+
+        Self {
+            exact_set,
+            by_len,
+            max_len,
+        }
     }
 }
 
-fn is_in_popular_corpus(ecosystem: PackageEcosystem, normalized: &str) -> bool {
-    popular_corpus(ecosystem)
-        .iter()
-        .any(|p| normalize_pkg_name(ecosystem, p) == normalized)
+fn popular_corpus_index(ecosystem: PackageEcosystem) -> &'static PopularCorpusIndex {
+    match ecosystem {
+        PackageEcosystem::Npm => {
+            static NPM_IDX: OnceLock<PopularCorpusIndex> = OnceLock::new();
+            NPM_IDX.get_or_init(|| PopularCorpusIndex::build(PackageEcosystem::Npm, POPULAR_NPM))
+        }
+        PackageEcosystem::PyPi => {
+            static PYPI_IDX: OnceLock<PopularCorpusIndex> = OnceLock::new();
+            PYPI_IDX.get_or_init(|| PopularCorpusIndex::build(PackageEcosystem::PyPi, POPULAR_PYPI))
+        }
+        PackageEcosystem::Cargo => {
+            static CARGO_IDX: OnceLock<PopularCorpusIndex> = OnceLock::new();
+            CARGO_IDX
+                .get_or_init(|| PopularCorpusIndex::build(PackageEcosystem::Cargo, POPULAR_CARGO))
+        }
+    }
 }
 
-fn looks_like_structural_slopsquat(ecosystem: PackageEcosystem, normalized: &str) -> bool {
+fn known_slopsquat_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| KNOWN_SLOPSQUAT_NAMES.iter().copied().collect())
+}
+
+fn looks_like_structural_slopsquat(index: &PopularCorpusIndex, normalized: &str) -> bool {
     let unscoped = normalized
         .strip_prefix('@')
         .and_then(|s| s.split_once('/').map(|(_, pkg)| pkg))
         .unwrap_or(normalized);
-    let parts: Vec<&str> = unscoped.split('-').filter(|s| !s.is_empty()).collect();
-    if parts.len() < 3 {
+
+    let mut count = 0usize;
+    let mut first = "";
+    let mut prev = "";
+    let mut last = "";
+    for part in unscoped.split('-').filter(|s| !s.is_empty()) {
+        if count == 0 {
+            first = part;
+        }
+        prev = last;
+        last = part;
+        count += 1;
+    }
+    if count < 3 {
         return false;
     }
 
-    let first = parts.first().copied().unwrap_or("");
-    let last = parts.last().copied().unwrap_or("");
-    let prev = parts
-        .get(parts.len().saturating_sub(2))
-        .copied()
-        .unwrap_or("");
-
-    let has_slop_prefix = SLOP_PREFIXES.contains(&first)
-        || popular_corpus(ecosystem)
-            .iter()
-            .any(|p| normalize_pkg_name(ecosystem, p) == first);
+    let has_slop_prefix = SLOP_PREFIXES.contains(&first) || index.exact_set.contains(first);
+    if !has_slop_prefix {
+        return false;
+    }
 
     let ends_with_slop_suffix = SLOP_SUFFIXES.contains(&last);
     let ends_with_slop_versioned =
         SLOP_VERSION_TAILS.contains(&last) && SLOP_SUFFIXES.contains(&prev);
 
-    has_slop_prefix && (ends_with_slop_suffix || ends_with_slop_versioned)
+    ends_with_slop_suffix || ends_with_slop_versioned
 }
 
 /// Evaluates a single package name against curated popular-package corpora for typosquatting
@@ -623,13 +850,15 @@ pub fn check_package_name(
     line: usize,
 ) -> Vec<PkgGateFinding> {
     let mut findings = Vec::new();
-    let normalized = normalize_pkg_name(ecosystem, name);
-    if normalized.is_empty() || is_in_popular_corpus(ecosystem, &normalized) {
+    let normalized_cow = normalize_pkg_name_cow(ecosystem, name);
+    let normalized: &str = normalized_cow.as_ref();
+    let index = popular_corpus_index(ecosystem);
+    if normalized.is_empty() || index.exact_set.contains(normalized) {
         return findings;
     }
 
     // 1. Known AI-hallucinated slopsquat names.
-    if KNOWN_SLOPSQUAT_NAMES.contains(&normalized.as_str()) {
+    if known_slopsquat_set().contains(normalized) {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::SlopsquatSuspected,
             severity: Severity::Critical,
@@ -650,7 +879,7 @@ pub fn check_package_name(
     }
 
     // 2. Structural AI-hallucinated slopsquatting signature (e.g., `react-auth-utils-v2`, `py-crypto-helper`).
-    if looks_like_structural_slopsquat(ecosystem, &normalized) {
+    if looks_like_structural_slopsquat(index, normalized) {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::SlopsquatSuspected,
             severity: Severity::High,
@@ -685,7 +914,7 @@ pub fn check_package_name(
             .strip_prefix(pre)
             .and_then(|s| s.strip_suffix(suf))
         {
-            if inner.len() >= 4 && inner != normalized && is_in_popular_corpus(ecosystem, inner) {
+            if inner.len() >= 4 && inner != normalized && index.exact_set.contains(inner) {
                 findings.push(PkgGateFinding {
                     kind: PkgGateFindingKind::TyposquatSuspected,
                     severity: Severity::High,
@@ -705,32 +934,60 @@ pub fn check_package_name(
         }
     }
 
-    // 4. Damerau-Levenshtein typosquat distance against popular packages.
-    let norm_char_len = normalized.chars().count();
-    let mut best_match: Option<(&str, usize)> = None;
-    for &popular in popular_corpus(ecosystem) {
-        let pop_norm = normalize_pkg_name(ecosystem, popular);
-        let pop_char_len = pop_norm.chars().count();
-        if pop_char_len < 4 || pop_norm == normalized {
-            continue;
-        }
-        let max_dist = if pop_char_len >= 8 { 2 } else { 1 };
-        if pop_char_len.abs_diff(norm_char_len) > max_dist {
-            continue;
-        }
-        let dist = damerau_levenshtein(&normalized, &pop_norm);
-        if dist >= 1 && dist <= max_dist {
-            let replace = match best_match {
-                None => true,
-                Some((_, best_d)) => dist < best_d,
+    // 4. Length-bucketed Damerau-Levenshtein typosquat distance against popular packages
+    //    with O(1) exact character-set bitmask lower-bound pruning (zero false negatives)
+    //    and exact tie-breaking by original corpus index.
+    let norm_char_len = if normalized.is_ascii() {
+        normalized.len()
+    } else {
+        normalized.chars().count()
+    };
+    let norm_mask = pkg_ascii_char_mask(normalized);
+    let lo = norm_char_len.saturating_sub(2).max(4);
+    let hi = norm_char_len.saturating_add(2).min(index.max_len);
+    let mut best_match: Option<(usize, &str, usize)> = None;
+
+    if lo <= hi {
+        for pop_char_len in lo..=hi {
+            let max_dist = if pop_char_len >= 8 { 2 } else { 1 };
+            if pop_char_len.abs_diff(norm_char_len) > max_dist {
+                continue;
+            }
+            let Some(bucket) = index.by_len.get(pop_char_len) else {
+                continue;
             };
-            if replace {
-                best_match = Some((popular, dist));
+            for entry in bucket {
+                if let Some((best_idx, _, best_d)) = best_match {
+                    if best_d == 1 && entry.corpus_idx >= best_idx {
+                        break;
+                    }
+                }
+                // Exact lower bound: every insert/delete/substitute changes at most 1 char
+                // in either directional set difference; transpositions change 0.
+                if let (Some(ma), Some(mb)) = (norm_mask, entry.ascii_mask) {
+                    let only_a = (ma & !mb).count_ones() as usize;
+                    let only_b = (mb & !ma).count_ones() as usize;
+                    if only_a > max_dist || only_b > max_dist {
+                        continue;
+                    }
+                }
+                let dist = damerau_levenshtein(normalized, &entry.normalized);
+                if dist >= 1 && dist <= max_dist {
+                    let replace = match best_match {
+                        None => true,
+                        Some((best_idx, _, best_d)) => {
+                            dist < best_d || (dist == best_d && entry.corpus_idx < best_idx)
+                        }
+                    };
+                    if replace {
+                        best_match = Some((entry.corpus_idx, entry.raw, dist));
+                    }
+                }
             }
         }
     }
 
-    if let Some((target, dist)) = best_match {
+    if let Some((_, target, dist)) = best_match {
         findings.push(PkgGateFinding {
             kind: PkgGateFindingKind::TyposquatSuspected,
             severity: Severity::High,
@@ -785,14 +1042,84 @@ fn build_rs_dangerous_regex() -> Option<&'static Regex> {
     .as_ref()
 }
 
-fn find_json_key_line(content: &str, key: &str) -> usize {
-    let needle = format!("\"{key}\"");
-    for (idx, line) in content.lines().enumerate() {
-        if line.contains(&needle) {
-            return idx + 1;
+/// Single-pass O(L) JSON object-key line index built via `memchr::memchr_iter`.
+struct JsonLineIndex<'a> {
+    key_lines: HashMap<&'a str, usize>,
+}
+
+impl<'a> JsonLineIndex<'a> {
+    fn build(content: &'a str) -> Self {
+        let bytes = content.as_bytes();
+        let cap = (bytes.len() / 256).clamp(16, 4096);
+        let mut key_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut line_start = 0usize;
+        let mut line_no = 1usize;
+
+        for nl_pos in memchr::memchr_iter(b'\n', bytes) {
+            if let Some(line) = content.get(line_start..nl_pos) {
+                Self::index_line(line, line_no, &mut key_lines);
+            }
+            line_start = nl_pos + 1;
+            line_no += 1;
+        }
+        if line_start < content.len() {
+            if let Some(line) = content.get(line_start..) {
+                Self::index_line(line, line_no, &mut key_lines);
+            }
+        }
+
+        Self { key_lines }
+    }
+
+    fn index_line(line: &'a str, line_no: usize, key_lines: &mut HashMap<&'a str, usize>) {
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let Some(rel_open) = memchr::memchr(b'"', &bytes[pos..]) else {
+                break;
+            };
+            let open = pos + rel_open;
+            let mut scan = open + 1;
+            let mut close = None;
+            while scan < bytes.len() {
+                let Some(rel_q) = memchr::memchr(b'"', &bytes[scan..]) else {
+                    break;
+                };
+                let q = scan + rel_q;
+                let mut bs = 0usize;
+                let mut k = q;
+                while k > open + 1 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs % 2 == 0 {
+                    close = Some(q);
+                    break;
+                }
+                scan = q + 1;
+            }
+            let Some(end) = close else {
+                break;
+            };
+            let mut after = end + 1;
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'\r') {
+                after += 1;
+            }
+            if bytes.get(after) == Some(&b':') {
+                if let Some(key) = line.get(open + 1..end) {
+                    key_lines.entry(key).or_insert(line_no);
+                }
+                pos = after + 1;
+            } else {
+                pos = end + 1;
+            }
         }
     }
-    1
+
+    #[inline]
+    fn line_of(&self, key: &str) -> usize {
+        self.key_lines.get(key).copied().unwrap_or(1)
+    }
 }
 
 /// Parses an npm `package.json`, returning declared dependencies and lifecycle-hook findings
@@ -806,6 +1133,7 @@ pub fn inspect_package_json(
             context: file.to_string(),
             source,
         })?;
+    let line_index = JsonLineIndex::build(content);
     let mut deps = Vec::new();
     let mut findings = Vec::new();
 
@@ -818,7 +1146,7 @@ pub fn inspect_package_json(
         if let Some(obj) = parsed.get(section).and_then(JsonValue::as_object) {
             for (name, ver_val) in obj {
                 let version = ver_val.as_str().unwrap_or("*").to_string();
-                let line = find_json_key_line(content, name);
+                let line = line_index.line_of(name);
                 deps.push(ParsedDependency {
                     ecosystem: PackageEcosystem::Npm,
                     name: name.clone(),
@@ -850,7 +1178,7 @@ pub fn inspect_package_json(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let line = find_json_key_line(content, hook);
+                let line = line_index.line_of(hook);
                 let is_dangerous =
                     npm_dangerous_script_regex().is_some_and(|re| re.is_match(trimmed));
                 if is_dangerous {
@@ -904,10 +1232,12 @@ pub fn inspect_package_lock_json(
             context: file.to_string(),
             source,
         })?;
+    let line_index = JsonLineIndex::build(content);
     let mut deps = Vec::new();
     let mut findings = Vec::new();
 
     if let Some(packages) = parsed.get("packages").and_then(JsonValue::as_object) {
+        deps.reserve(packages.len());
         for (pkg_path, entry) in packages {
             if pkg_path.is_empty() {
                 continue;
@@ -942,7 +1272,7 @@ pub fn inspect_package_lock_json(
                 .get("dev")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
-            let line = find_json_key_line(content, pkg_path);
+            let line = line_index.line_of(pkg_path);
 
             if entry
                 .get("hasInstallScript")
@@ -990,7 +1320,7 @@ pub fn inspect_package_lock_json(
                     .get("dev")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
-                let line = find_json_key_line(content, name);
+                let line = line_index.line_of(name);
                 deps.push(ParsedDependency {
                     ecosystem: PackageEcosystem::Npm,
                     name: name.clone(),
@@ -1217,6 +1547,7 @@ pub fn inspect_pyproject_toml(
         context: file.to_string(),
         source,
     })?;
+    let line_index = TomlLineIndex::build(content, true);
     let mut deps = Vec::new();
 
     if let Some(proj) = parsed.get("project").and_then(toml::Value::as_table) {
@@ -1224,7 +1555,7 @@ pub fn inspect_pyproject_toml(
             for item in arr {
                 if let Some(spec) = item.as_str() {
                     if let Some((name, version)) = parse_pep508_spec(spec) {
-                        let line = find_toml_line(content, &name);
+                        let line = line_index.line_of(&name);
                         deps.push(ParsedDependency {
                             ecosystem: PackageEcosystem::PyPi,
                             name,
@@ -1246,7 +1577,7 @@ pub fn inspect_pyproject_toml(
                     for item in arr {
                         if let Some(spec) = item.as_str() {
                             if let Some((name, version)) = parse_pep508_spec(spec) {
-                                let line = find_toml_line(content, &name);
+                                let line = line_index.line_of(&name);
                                 deps.push(ParsedDependency {
                                     ecosystem: PackageEcosystem::PyPi,
                                     name,
@@ -1272,7 +1603,7 @@ pub fn inspect_pyproject_toml(
                 for item in arr {
                     if let Some(spec) = item.as_str() {
                         if let Some((name, version)) = parse_pep508_spec(spec) {
-                            let line = find_toml_line(content, &name);
+                            let line = line_index.line_of(&name);
                             deps.push(ParsedDependency {
                                 ecosystem: PackageEcosystem::PyPi,
                                 name,
@@ -1313,7 +1644,7 @@ pub fn inspect_pyproject_toml(
                         continue;
                     }
                     let version = extract_poetry_version(val);
-                    let line = find_toml_line(content, name);
+                    let line = line_index.line_of(name);
                     deps.push(ParsedDependency {
                         ecosystem: PackageEcosystem::PyPi,
                         name: name.clone(),
@@ -1337,7 +1668,7 @@ pub fn inspect_pyproject_toml(
                             continue;
                         }
                         let version = extract_poetry_version(val);
-                        let line = find_toml_line(content, name);
+                        let line = line_index.line_of(name);
                         deps.push(ParsedDependency {
                             ecosystem: PackageEcosystem::PyPi,
                             name: name.clone(),
@@ -1423,6 +1754,200 @@ fn find_toml_line(content: &str, key: &str) -> usize {
     1
 }
 
+/// Strips matching surrounding single or double quotes from a TOML key/token segment.
+#[inline]
+fn unquote_toml_token(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+}
+
+/// Single-pass O(L) TOML line index for `Cargo.toml` and `pyproject.toml`, built via
+/// `memchr::memchr_iter(b'\n', ...)` with an exact fallback on miss.
+struct TomlLineIndex<'a> {
+    content: &'a str,
+    key_lines: HashMap<&'a str, usize>,
+}
+
+impl<'a> TomlLineIndex<'a> {
+    fn build(content: &'a str, index_quoted_specs: bool) -> Self {
+        let bytes = content.as_bytes();
+        let cap = (bytes.len() / 64).clamp(16, 2048);
+        let mut key_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut line_start = 0usize;
+        let mut line_no = 1usize;
+
+        for nl_pos in memchr::memchr_iter(b'\n', bytes) {
+            if let Some(line) = content.get(line_start..nl_pos) {
+                Self::index_line(line, line_no, index_quoted_specs, &mut key_lines);
+            }
+            line_start = nl_pos + 1;
+            line_no += 1;
+        }
+        if line_start < content.len() {
+            if let Some(line) = content.get(line_start..) {
+                Self::index_line(line, line_no, index_quoted_specs, &mut key_lines);
+            }
+        }
+
+        Self { content, key_lines }
+    }
+
+    fn index_line(
+        raw_line: &'a str,
+        line_no: usize,
+        index_quoted_specs: bool,
+        key_lines: &mut HashMap<&'a str, usize>,
+    ) {
+        let trimmed = raw_line.trim_end_matches('\r').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+
+        // Table headers such as `[dependencies.serde]` or `[tool.poetry.dependencies.requests]`.
+        if trimmed.starts_with('[') {
+            let header = trimmed
+                .split('#')
+                .next()
+                .unwrap_or(trimmed)
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']');
+            for seg in header.split('.') {
+                let k = unquote_toml_token(seg);
+                if !k.is_empty() {
+                    key_lines.entry(k).or_insert(line_no);
+                }
+            }
+            return;
+        }
+
+        // Key-value lines such as `serde = "1.0"` or `serde.workspace = true`.
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            let lhs = lhs.trim();
+            if !lhs.is_empty() && !lhs.starts_with('"') && !lhs.starts_with('\'') {
+                if let Some(first) = lhs.split('.').next() {
+                    let k = unquote_toml_token(first);
+                    if !k.is_empty() {
+                        key_lines.entry(k).or_insert(line_no);
+                    }
+                }
+            } else if !lhs.is_empty() {
+                let k = unquote_toml_token(lhs);
+                if !k.is_empty() {
+                    key_lines.entry(k).or_insert(line_no);
+                }
+            }
+        }
+
+        // Quoted PEP 508 dependency items inside `pyproject.toml` arrays (e.g. `"requests>=2.31"`).
+        if index_quoted_specs {
+            let bytes = trimmed.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let Some(rel_q) = memchr::memchr2(b'"', b'\'', &bytes[pos..]) else {
+                    break;
+                };
+                let open = pos + rel_q;
+                let quote = bytes[open];
+                let Some(rel_end) = memchr::memchr(quote, &bytes[open + 1..]) else {
+                    break;
+                };
+                let end = open + 1 + rel_end;
+                if let Some(spec) = trimmed.get(open + 1..end) {
+                    let s = spec.trim();
+                    let mut name_end = s.len();
+                    for (i, ch) in s.char_indices() {
+                        if ch.is_whitespace()
+                            || matches!(ch, '[' | '=' | '>' | '<' | '!' | '~' | '@' | ';')
+                        {
+                            name_end = i;
+                            break;
+                        }
+                    }
+                    if let Some(pkg) = s.get(..name_end).map(str::trim) {
+                        if !pkg.is_empty() {
+                            key_lines.entry(pkg).or_insert(line_no);
+                        }
+                    }
+                }
+                pos = end + 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn line_of(&self, key: &str) -> usize {
+        self.key_lines
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| find_toml_line(self.content, key))
+    }
+}
+
+/// Single-pass O(L) line index for `Cargo.lock` mapping `name = "<pkg>"` to its 1-indexed line.
+struct CargoLockLineIndex<'a> {
+    name_lines: HashMap<&'a str, usize>,
+}
+
+impl<'a> CargoLockLineIndex<'a> {
+    fn build(content: &'a str) -> Self {
+        let bytes = content.as_bytes();
+        let cap = (bytes.len() / 256).clamp(16, 4096);
+        let mut name_lines: HashMap<&'a str, usize> = HashMap::with_capacity(cap);
+        let mut line_start = 0usize;
+        let mut line_no = 1usize;
+
+        for nl_pos in memchr::memchr_iter(b'\n', bytes) {
+            if let Some(line) = content.get(line_start..nl_pos) {
+                Self::index_line(line, line_no, &mut name_lines);
+            }
+            line_start = nl_pos + 1;
+            line_no += 1;
+        }
+        if line_start < content.len() {
+            if let Some(line) = content.get(line_start..) {
+                Self::index_line(line, line_no, &mut name_lines);
+            }
+        }
+
+        Self { name_lines }
+    }
+
+    #[inline]
+    fn index_line(raw_line: &'a str, line_no: usize, name_lines: &mut HashMap<&'a str, usize>) {
+        let trimmed = raw_line.trim_end_matches('\r').trim();
+        let Some(after_name) = trimmed.strip_prefix("name") else {
+            return;
+        };
+        let after_ws = after_name.trim_start();
+        let Some(after_eq) = after_ws.strip_prefix('=') else {
+            return;
+        };
+        let val = after_eq.trim();
+        let pkg = val
+            .strip_prefix('"')
+            .and_then(|s| s.split('"').next())
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()));
+        if let Some(pkg) = pkg {
+            if !pkg.is_empty() {
+                name_lines.entry(pkg).or_insert(line_no);
+            }
+        }
+    }
+
+    #[inline]
+    fn line_of(&self, name: &str) -> usize {
+        self.name_lines.get(name).copied().unwrap_or(1)
+    }
+}
+
 /// Parses a Rust `Cargo.toml` extracting dependencies from `[dependencies]`,
 /// `[dev-dependencies]`, `[build-dependencies]`, and `[workspace.dependencies]`.
 pub fn inspect_cargo_toml(
@@ -1433,6 +1958,7 @@ pub fn inspect_cargo_toml(
         context: file.to_string(),
         source,
     })?;
+    let line_index = TomlLineIndex::build(content, false);
     let mut deps = Vec::new();
 
     let extract_table = |tbl: &toml::map::Map<String, toml::Value>,
@@ -1458,7 +1984,7 @@ pub fn inspect_cargo_toml(
                 .or_else(|| val.get("version").and_then(toml::Value::as_str))
                 .unwrap_or("*")
                 .to_string();
-            let line = find_toml_line(content, name);
+            let line = line_index.line_of(name);
             out.push(ParsedDependency {
                 ecosystem: PackageEcosystem::Cargo,
                 name: pkg_name,
@@ -1514,9 +2040,11 @@ pub fn inspect_cargo_lock(
         context: file.to_string(),
         source,
     })?;
+    let line_index = CargoLockLineIndex::build(content);
     let mut deps = Vec::new();
 
     if let Some(packages) = parsed.get("package").and_then(toml::Value::as_array) {
+        deps.reserve(packages.len());
         for pkg in packages {
             let Some(tbl) = pkg.as_table() else {
                 continue;
@@ -1533,7 +2061,7 @@ pub fn inspect_cargo_lock(
                 .and_then(toml::Value::as_str)
                 .unwrap_or("*")
                 .to_string();
-            let line = find_toml_line(content, &format!("name = \"{name}\""));
+            let line = line_index.line_of(name);
             deps.push(ParsedDependency {
                 ecosystem: PackageEcosystem::Cargo,
                 name: name.to_string(),
@@ -1757,130 +2285,94 @@ pub fn evaluate_release_metadata(
     findings
 }
 
-fn load_repo_metadata_file(
+/// Returns `true` if `rel_str` is a package manifest, lockfile, or build/install lifecycle
+/// hook inspected by `PkgGate`.
+pub(crate) fn is_package_manifest_file(rel_str: &str) -> bool {
+    let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+    matches!(
+        file_name,
+        "package.json"
+            | "package-lock.json"
+            | "requirements.txt"
+            | "pyproject.toml"
+            | "setup.py"
+            | "Cargo.toml"
+            | "Cargo.lock"
+            | "build.rs"
+    ) || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
+}
+
+/// Loads a repository-contained `PkgGate` registry metadata JSON file (rejecting symlinks
+/// and traversal escapes outside `repo_root`), returning an empty vector if the file does not exist.
+pub fn load_pkggate_metadata_file(
     repo_root: &Path,
+    rel_path: &Path,
 ) -> Result<Vec<PackageReleaseMetadata>, CleanroomError> {
-    let Some((path, _)) =
-        resolve_contained_in_repo_optional(repo_root, Path::new(DEFAULT_PKGGATE_METADATA_PATH))?
+    let Some((path, normalized_rel)) = resolve_contained_in_repo_optional(repo_root, rel_path)?
     else {
         return Ok(Vec::new());
     };
     let raw = read_to_string_checked(&path)?;
     serde_json::from_str(&raw).map_err(|source| CleanroomError::Json {
-        context: DEFAULT_PKGGATE_METADATA_PATH.to_string(),
+        context: normalized_rel,
         source,
     })
 }
 
-/// Walks `repo_root` and runs full `PkgGate` inspection across npm, Python, and Cargo manifests,
-/// lockfiles, lifecycle hooks (`postinstall`/`setup.py`/`build.rs`), release-age quarantine,
-/// maintainer drift, and typosquat/slopsquat heuristics.
-pub fn audit_repo_packages(
+fn load_repo_metadata_file(
+    repo_root: &Path,
+) -> Result<Vec<PackageReleaseMetadata>, CleanroomError> {
+    load_pkggate_metadata_file(repo_root, Path::new(DEFAULT_PKGGATE_METADATA_PATH))
+}
+
+fn inspect_indexed_package_file(
+    entry: &IndexedFile,
+) -> Result<(Vec<ParsedDependency>, Vec<PkgGateFinding>), CleanroomError> {
+    let content = read_to_string_checked(&entry.abs_path)?;
+    let rel_str = entry.rel_path.as_str();
+    let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+    match file_name {
+        "package.json" => inspect_package_json(rel_str, &content),
+        "package-lock.json" => inspect_package_lock_json(rel_str, &content),
+        "pyproject.toml" => Ok((inspect_pyproject_toml(rel_str, &content)?, Vec::new())),
+        "setup.py" => Ok((Vec::new(), inspect_setup_py(rel_str, &content))),
+        "Cargo.toml" => Ok((inspect_cargo_toml(rel_str, &content)?, Vec::new())),
+        "Cargo.lock" => Ok((inspect_cargo_lock(rel_str, &content)?, Vec::new())),
+        "build.rs" => Ok((Vec::new(), inspect_build_rs(rel_str, &content))),
+        other if other.starts_with("requirements") && other.ends_with(".txt") => {
+            Ok((inspect_requirements_txt(rel_str, &content), Vec::new()))
+        }
+        _ => Ok((Vec::new(), Vec::new())),
+    }
+}
+
+/// Runs full `PkgGate` inspection across all package manifests, lockfiles, and lifecycle hooks
+/// previously classified by [`CleanroomRepoIndex`], parsing files in parallel while preserving
+/// 100% deterministic output ordering.
+pub fn audit_repo_packages_with_index(
     repo_root: &Path,
     options: &PkgGateOptions,
+    index: &CleanroomRepoIndex,
 ) -> Result<PkgGateReport, CleanroomError> {
-    ensure_repo_dir(repo_root)?;
-
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    let mut visited_files: usize = 0;
-    for entry in WalkDir::new(repo_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_symlink() {
-                return false;
-            }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !should_skip_dir(&name);
-            }
-            true
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let path = err.path().unwrap_or(repo_root).to_path_buf();
-                if let Some(io_err) = err.into_io_error() {
-                    return Err(CleanroomError::Io {
-                        path,
-                        source: io_err,
-                    });
-                }
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
+    let files = index.package_files();
+    let per_file: Vec<(Vec<ParsedDependency>, Vec<PkgGateFinding>)> = if files.len() <= 1 {
+        let mut out = Vec::with_capacity(files.len());
+        for entry in files {
+            out.push(inspect_indexed_package_file(entry)?);
         }
-        visited_files += 1;
-        if visited_files > MAX_CLEANROOM_WALK_FILES {
-            return Err(CleanroomError::InvalidPath(format!(
-                "repository walk exceeded cleanroom file cap ({MAX_CLEANROOM_WALK_FILES})"
-            )));
-        }
-        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
-            let rel_str = normalize_rel_path(rel);
-            let file_name = rel_str.rsplit('/').next().unwrap_or(&rel_str);
-            if matches!(
-                file_name,
-                "package.json"
-                    | "package-lock.json"
-                    | "requirements.txt"
-                    | "pyproject.toml"
-                    | "setup.py"
-                    | "Cargo.toml"
-                    | "Cargo.lock"
-                    | "build.rs"
-            ) || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
-            {
-                files.push((rel_str, entry.path().to_path_buf()));
-            }
-        }
-    }
-
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    } else {
+        files
+            .par_iter()
+            .map(inspect_indexed_package_file)
+            .collect::<Result<Vec<_>, CleanroomError>>()?
+    };
 
     let mut dependencies = Vec::new();
     let mut findings = Vec::new();
-
-    for (rel_str, full_path) in files {
-        let content = read_to_string_checked(&full_path)?;
-        let file_name = rel_str.rsplit('/').next().unwrap_or(&rel_str);
-        match file_name {
-            "package.json" => {
-                let (d, f) = inspect_package_json(&rel_str, &content)?;
-                dependencies.extend(d);
-                findings.extend(f);
-            }
-            "package-lock.json" => {
-                let (d, f) = inspect_package_lock_json(&rel_str, &content)?;
-                dependencies.extend(d);
-                findings.extend(f);
-            }
-            "pyproject.toml" => {
-                dependencies.extend(inspect_pyproject_toml(&rel_str, &content)?);
-            }
-            "setup.py" => {
-                findings.extend(inspect_setup_py(&rel_str, &content));
-            }
-            "Cargo.toml" => {
-                dependencies.extend(inspect_cargo_toml(&rel_str, &content)?);
-            }
-            "Cargo.lock" => {
-                dependencies.extend(inspect_cargo_lock(&rel_str, &content)?);
-            }
-            "build.rs" => {
-                findings.extend(inspect_build_rs(&rel_str, &content));
-            }
-            other if other.starts_with("requirements") && other.ends_with(".txt") => {
-                dependencies.extend(inspect_requirements_txt(&rel_str, &content));
-            }
-            _ => {}
-        }
+    for (d, f) in per_file {
+        dependencies.extend(d);
+        findings.extend(f);
     }
 
     // Build deterministic registry metadata lookup map (repo file + in-memory overrides).
@@ -1958,4 +2450,15 @@ pub fn audit_repo_packages(
         findings,
         pkggate_lock_digest,
     })
+}
+
+/// Walks `repo_root` and runs full `PkgGate` inspection across npm, Python, and Cargo manifests,
+/// lockfiles, lifecycle hooks (`postinstall`/`setup.py`/`build.rs`), release-age quarantine,
+/// maintainer drift, and typosquat/slopsquat heuristics.
+pub fn audit_repo_packages(
+    repo_root: &Path,
+    options: &PkgGateOptions,
+) -> Result<PkgGateReport, CleanroomError> {
+    let index = CleanroomRepoIndex::walk(repo_root, &[], &[])?;
+    audit_repo_packages_with_index(repo_root, options, &index)
 }

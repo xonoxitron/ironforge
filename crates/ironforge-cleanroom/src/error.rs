@@ -401,7 +401,8 @@ pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>,
         path: path.to_path_buf(),
         source,
     })?;
-    let mut buf = Vec::new();
+    let initial_cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
     let limit = max_bytes.saturating_add(1);
     file.take(limit)
         .read_to_end(&mut buf)

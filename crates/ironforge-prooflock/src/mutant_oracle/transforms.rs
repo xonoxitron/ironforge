@@ -6,10 +6,9 @@
 //! UTF-8, Unicode NFKC/NFD forms, separator normalization, IPv4/IPv6 canonical host equivalence,
 //! JSON/header whitespace & casing differentials, integer extremes, and NUL/length boundaries).
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-use ironforge_protocol::blake3_digest;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore as _, SeedableRng as _};
 
@@ -70,7 +69,9 @@ pub(crate) fn generate_mutants(
 
     // Deterministic multi-layer fallback fill guaranteeing exact `target_count` unique variants
     // even for very short or minimal seed strings.
-    fill_remaining_deterministic(&mut collector, property_class, seed_input, &mut rng);
+    if !collector.is_full() {
+        fill_remaining_deterministic(&mut collector, property_class, seed_input, &mut rng);
+    }
 
     collector.into_cases()
 }
@@ -102,16 +103,17 @@ fn property_class_tag(property_class: &PropertyClass) -> String {
 
 struct VariantCollector {
     target_count: usize,
-    seen: BTreeSet<String>,
+    seen: HashSet<[u8; 32]>,
     cases: Vec<MutantCase>,
 }
 
 impl VariantCollector {
     fn new(target_count: usize) -> Self {
+        let cap = target_count.min(4096);
         Self {
             target_count,
-            seen: BTreeSet::new(),
-            cases: Vec::with_capacity(target_count.min(4096)),
+            seen: HashSet::with_capacity(cap),
+            cases: Vec::with_capacity(cap),
         }
     }
 
@@ -123,10 +125,12 @@ impl VariantCollector {
         if self.is_full() || payload.is_empty() {
             return false;
         }
-        if !self.seen.insert(payload.clone()) {
+        let hash = blake3::hash(payload.as_bytes());
+        let hash_bytes: [u8; 32] = hash.into();
+        if !self.seen.insert(hash_bytes) {
             return false;
         }
-        let digest = blake3_digest(payload.as_bytes());
+        let digest = format!("blake3:{}", hash.to_hex());
         let index = self.cases.len();
         self.cases.push(MutantCase {
             index,
@@ -240,9 +244,15 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         })
         .collect();
     c.push(MutationStrategy::PathSeparatorNormalization, mixed_sep);
+    if c.is_full() {
+        return;
+    }
 
     // 2. Single-layer RFC 3986 percent-encoding (lower & upper hex).
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| b == b'/'),
@@ -305,9 +315,15 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         })
         .collect();
     c.push(MutationStrategy::UrlPercentEncode, second_dot_pct);
+    if c.is_full() {
+        return;
+    }
 
     // 3. Double & triple percent-encoding.
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlDoubleEncode,
             double_percent_encode(seed, upper, |b| b == b'/'),
@@ -338,10 +354,16 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         MutationStrategy::UrlDoubleEncode,
         seed.replace("../", ".%252e%252f"),
     );
+    if c.is_full() {
+        return;
+    }
 
     // 4. Invalid RFC 3629 overlong UTF-8 percent-encoded sequences (2-byte and 3-byte).
     for three_byte in [false, true] {
         for upper in [false, true] {
+            if c.is_full() {
+                return;
+            }
             c.push(
                 MutationStrategy::Utf8OverlongSequence,
                 overlong_utf8_percent_encode(seed, three_byte, upper, |b| b == b'/'),
@@ -359,6 +381,9 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
                 overlong_utf8_percent_encode(&backslash, three_byte, upper, |b| b == b'\\'),
             );
         }
+    }
+    if c.is_full() {
+        return;
     }
 
     // 5. Unicode NFKC / compatibility forms.
@@ -400,6 +425,9 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         MutationStrategy::UnicodeNfkcForm,
         percent_encode_matching(&fw_dot_slash, false, |_| false),
     );
+    if c.is_full() {
+        return;
+    }
 
     // 6. Case, whitespace, NUL-byte, and length boundaries.
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_uppercase());
@@ -441,6 +469,9 @@ fn emit_path_confinement(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         MutationStrategy::NullByteOrLengthBoundary,
         format!("{}{seed}", "seg/".repeat(16) + &"../".repeat(16)),
     );
+    if c.is_full() {
+        return;
+    }
 
     // 7. Deterministic PRNG multi-layer combinations.
     let path_prefixes = ["", "./", "/", "sub/../", "a/b/../../", " "];
@@ -498,11 +529,17 @@ fn emit_query_parameterization(c: &mut VariantCollector, seed: &str, rng: &mut C
         MutationStrategy::CaseVariation,
         alternating_case(seed, false),
     );
+    if c.is_full() {
+        return;
+    }
 
     // 2. Whitespace & lexical comment-delimiter differentials.
     for ws in [
         "\t", "\n", "\r\n", "\x0b", "\x0c", "  ", "/**/", "/*c*/", "/**/\t",
     ] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::WhitespaceAndDelimiter,
             seed.replace(' ', ws),
@@ -518,6 +555,9 @@ fn emit_query_parameterization(c: &mut VariantCollector, seed: &str, rng: &mut C
     }
 
     // 3. Quote, operator, and comment-terminator lexical equivalents.
+    if c.is_full() {
+        return;
+    }
     c.push(
         MutationStrategy::LexicalEquivalence,
         seed.replace('\'', "\""),
@@ -545,7 +585,13 @@ fn emit_query_parameterization(c: &mut VariantCollector, seed: &str, rng: &mut C
     );
 
     // 4. Percent-encoding, double-encoding, JSON Unicode escape, and NFKC fullwidth.
+    if c.is_full() {
+        return;
+    }
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| !b.is_ascii_alphanumeric()),
@@ -579,11 +625,20 @@ fn emit_query_parameterization(c: &mut VariantCollector, seed: &str, rng: &mut C
     );
 
     // 5. NUL-byte and length boundaries.
+    if c.is_full() {
+        return;
+    }
     for suff in ["\0", "%00", "\0--", " ".repeat(64).as_str()] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{seed}{suff}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     // 6. PRNG multi-layer combinations.
@@ -615,6 +670,9 @@ fn emit_query_parameterization(c: &mut VariantCollector, seed: &str, rng: &mut C
 fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha20Rng) {
     // 1. Whitespace & argument-separator differentials.
     for ws in ["\t", "\n", "\r\n", "\x0b", "  ", "   "] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::WhitespaceAndDelimiter,
             seed.replace(' ', ws),
@@ -630,6 +688,9 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
     }
 
     // 2. Option terminator & quoting lexical variations.
+    if c.is_full() {
+        return;
+    }
     c.push(MutationStrategy::LexicalEquivalence, format!("-- {seed}"));
     c.push(MutationStrategy::LexicalEquivalence, format!("'{seed}'"));
     c.push(MutationStrategy::LexicalEquivalence, format!("\"{seed}\""));
@@ -657,6 +718,9 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
     }
 
     // 3. Case variations.
+    if c.is_full() {
+        return;
+    }
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_uppercase());
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_lowercase());
     c.push(
@@ -669,7 +733,13 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
     );
 
     // 4. Percent-encoding, double-encoding, and Unicode NFKC fullwidth.
+    if c.is_full() {
+        return;
+    }
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| !b.is_ascii_alphanumeric()),
@@ -702,7 +772,13 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
     );
 
     // 5. NUL-byte and argument-length boundaries.
+    if c.is_full() {
+        return;
+    }
     for suff in ["\0", "%00", "\r\n", "\n"] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{seed}{suff}"),
@@ -712,6 +788,9 @@ fn emit_command_argument_isolation(c: &mut VariantCollector, seed: &str, rng: &m
         MutationStrategy::NullByteOrLengthBoundary,
         format!("{seed} {}", "x".repeat(256)),
     );
+    if c.is_full() {
+        return;
+    }
 
     // 6. PRNG multi-layer combinations.
     let ws_opts = [" ", "\t", "  ", "\n"];
@@ -778,6 +857,9 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
     }
 
     // 2. Scheme casing, authority/userinfo, port, backslash, and trailing FQDN dot differentials.
+    if c.is_full() {
+        return;
+    }
     if let Some((scheme, rest)) = seed.split_once("://") {
         c.push(
             MutationStrategy::CaseVariation,
@@ -856,7 +938,13 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
     }
 
     // 3. Encoding, NFKC, whitespace, fragment/query, and NUL-byte boundaries.
+    if c.is_full() {
+        return;
+    }
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| b == b'/' || b == b'.'),
@@ -890,10 +978,16 @@ fn emit_url_host_allowlist(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         );
     }
     for pref in [" ", "\t", "\n"] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::WhitespaceAndDelimiter,
             format!("{pref}{seed}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     // 4. Deterministic PRNG multi-layer combinations across discovered alternate host forms.
@@ -966,6 +1060,9 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         let mut jwt_pool = Vec::new();
         for alg in &alg_variants {
             for tmpl in &hdr_templates {
+                if c.is_full() {
+                    return;
+                }
                 let hdr = tmpl(alg);
                 let tok = encode_compact_jwt(&hdr, &payload_b64, &sig_b64);
                 if c.push(MutationStrategy::JsonOrHeaderVariation, tok.clone()) {
@@ -973,8 +1070,14 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
                 }
             }
         }
+        if c.is_full() {
+            return;
+        }
         // Signature segment and prefix variations.
         for sig_alt in ["", ".", "==", "AAAA", " ", "\0"] {
+            if c.is_full() {
+                return;
+            }
             let tok = encode_compact_jwt(&hdr_json, &payload_b64, sig_alt);
             if c.push(MutationStrategy::JsonOrHeaderVariation, tok.clone()) {
                 jwt_pool.push(tok);
@@ -983,11 +1086,17 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         for prefix in [
             "Bearer ", "bearer ", "BEARER ", "BeArEr ", "Bearer  ", "Bearer\t", " Bearer ",
         ] {
+            if c.is_full() {
+                return;
+            }
             let tok = encode_compact_jwt(&hdr_json, &payload_b64, &sig_b64);
             c.push(
                 MutationStrategy::JsonOrHeaderVariation,
                 format!("{prefix}{tok}"),
             );
+        }
+        if c.is_full() {
+            return;
         }
         // Padded base64url segment differential.
         let base_tok = encode_compact_jwt(&hdr_json, &payload_b64, &sig_b64);
@@ -1024,6 +1133,9 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
     }
 
     // 2. General header / path-ACL / token casing, whitespace, encoding, and NFKC variants.
+    if c.is_full() {
+        return;
+    }
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_uppercase());
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_lowercase());
     c.push(
@@ -1061,6 +1173,9 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
         );
     }
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| !b.is_ascii_alphanumeric()),
@@ -1069,6 +1184,9 @@ fn emit_auth_header_policy(c: &mut VariantCollector, seed: &str, rng: &mut ChaCh
             MutationStrategy::UrlDoubleEncode,
             double_percent_encode(seed, upper, |b| !b.is_ascii_alphanumeric()),
         );
+    }
+    if c.is_full() {
+        return;
     }
     c.push(
         MutationStrategy::UnicodeNfkcForm,
@@ -1108,8 +1226,14 @@ fn emit_html_output_encoding(c: &mut VariantCollector, seed: &str, rng: &mut Cha
     );
 
     // 2. HTML decimal and hexadecimal character references (compact & zero-padded).
+    if c.is_full() {
+        return;
+    }
     for hex_form in [false, true] {
         for zero_pad in [false, true] {
+            if c.is_full() {
+                return;
+            }
             c.push(
                 MutationStrategy::MarkupEntityEncoding,
                 html_entity_encode(seed, hex_form, zero_pad, |b| {
@@ -1128,6 +1252,9 @@ fn emit_html_output_encoding(c: &mut VariantCollector, seed: &str, rng: &mut Cha
     }
 
     // 3. Attribute quote & whitespace delimiter differentials.
+    if c.is_full() {
+        return;
+    }
     c.push(MutationStrategy::LexicalEquivalence, seed.replace('"', "'"));
     c.push(
         MutationStrategy::LexicalEquivalence,
@@ -1146,7 +1273,13 @@ fn emit_html_output_encoding(c: &mut VariantCollector, seed: &str, rng: &mut Cha
     }
 
     // 4. Percent-encoding, double-encoding, JSON Unicode escapes, and NFKC fullwidth.
+    if c.is_full() {
+        return;
+    }
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| {
@@ -1180,11 +1313,20 @@ fn emit_html_output_encoding(c: &mut VariantCollector, seed: &str, rng: &mut Cha
     );
 
     // 5. NUL-byte and control boundaries.
+    if c.is_full() {
+        return;
+    }
     for suff in ["\0", "%00", "\r\n", " "] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{seed}{suff}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     // 6. PRNG multi-layer combinations.
@@ -1214,6 +1356,9 @@ fn emit_html_output_encoding(c: &mut VariantCollector, seed: &str, rng: &mut Cha
 fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha20Rng) {
     // 1. JSON \u00XX Unicode escape differentials (keys, quotes, punctuation).
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::JsonOrHeaderVariation,
             json_unicode_escape(seed, upper, |b| b.is_ascii_alphabetic()),
@@ -1231,6 +1376,9 @@ fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut C
     }
 
     // 2. UTF-8 BOM, whitespace, formatting, and structural wrapper differentials.
+    if c.is_full() {
+        return;
+    }
     c.push(
         MutationStrategy::WhitespaceAndDelimiter,
         format!("\u{FEFF}{seed}"),
@@ -1286,6 +1434,9 @@ fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut C
     }
 
     // 3. Case, percent-encoding, double-encoding, NFKC fullwidth, and NUL boundaries.
+    if c.is_full() {
+        return;
+    }
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_uppercase());
     c.push(MutationStrategy::CaseVariation, seed.to_ascii_lowercase());
     c.push(
@@ -1293,6 +1444,9 @@ fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut C
         alternating_case(seed, true),
     );
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| !b.is_ascii_alphanumeric()),
@@ -1301,6 +1455,9 @@ fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut C
             MutationStrategy::UrlDoubleEncode,
             double_percent_encode(seed, upper, |b| !b.is_ascii_alphanumeric()),
         );
+    }
+    if c.is_full() {
+        return;
     }
     c.push(
         MutationStrategy::UnicodeNfkcForm,
@@ -1313,10 +1470,16 @@ fn emit_schema_deserialization(c: &mut VariantCollector, seed: &str, rng: &mut C
         to_nfkc_fullwidth(seed, |_| true),
     );
     for suff in ["\0", "%00", "/*trailing*/"] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{seed}{suff}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     // 4. PRNG multi-layer combinations.
@@ -1350,6 +1513,9 @@ fn emit_integer_boundary(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
             let has_template = !prefix.is_empty() || !suffix.is_empty();
             if has_template {
                 for val in &boundaries {
+                    if c.is_full() {
+                        return;
+                    }
                     c.push(
                         MutationStrategy::IntegerBoundaryValue,
                         format!("{prefix}{val}{suffix}"),
@@ -1358,14 +1524,26 @@ fn emit_integer_boundary(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
             }
         }
     }
+    if c.is_full() {
+        return;
+    }
 
     // 2. Standalone canonical integer extremes (i8..i128, 0, -1, overflow, radix, float, NFKC).
     for val in &boundaries {
+        if c.is_full() {
+            return;
+        }
         c.push(MutationStrategy::IntegerBoundaryValue, val.clone());
+    }
+    if c.is_full() {
+        return;
     }
 
     // 3. Direct encoding, whitespace, NFKC, and NUL-byte variants of the seed itself.
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |_| true),
@@ -1389,10 +1567,16 @@ fn emit_integer_boundary(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha2
         ("+", ""),
         ("0000", ""),
     ] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{pref}{seed}{suff}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     // 4. Deterministic PRNG extreme-boundary perturbations around i32/i64/u64 limits.
@@ -1448,7 +1632,14 @@ fn emit_custom_property(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha20
         alternating_case(seed, false),
     );
 
+    if c.is_full() {
+        return;
+    }
+
     for upper in [false, true] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::UrlPercentEncode,
             percent_encode_matching(seed, upper, |b| !b.is_ascii_alphanumeric()),
@@ -1469,6 +1660,9 @@ fn emit_custom_property(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha20
             MutationStrategy::JsonOrHeaderVariation,
             json_unicode_escape(seed, upper, |_| true),
         );
+    }
+    if c.is_full() {
+        return;
     }
     c.push(
         MutationStrategy::UnicodeNfkcForm,
@@ -1502,10 +1696,16 @@ fn emit_custom_property(c: &mut VariantCollector, seed: &str, rng: &mut ChaCha20
         ("", "%00"),
         ("\u{FEFF}", ""),
     ] {
+        if c.is_full() {
+            return;
+        }
         c.push(
             MutationStrategy::NullByteOrLengthBoundary,
             format!("{pref}{seed}{suff}"),
         );
+    }
+    if c.is_full() {
+        return;
     }
 
     let mut attempts = 0usize;

@@ -13,10 +13,12 @@ mod transforms;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ironforge_protocol::{blake3_digest, canonicalize_jcs};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProofLockError;
@@ -38,6 +40,43 @@ pub const DEFAULT_PRNG_SEED: u64 = 0x1F02_6E00_2027_0001;
 
 /// Default subprocess pipe capture ceiling (64 KiB per stream) preventing unbounded memory growth.
 const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 65_536;
+
+/// Inputs up to 4 KiB fit comfortably inside the OS pipe buffer (Linux 64 KiB / macOS 16 KiB)
+/// so they are written inline to `stdin` and closed before waiting, avoiding an extra OS thread
+/// per mutant while keeping the async writer thread for larger inputs (`> 4096` bytes).
+const INLINE_STDIN_THRESHOLD_BYTES: usize = 4096;
+
+/// Upper thread bound for the parallel oracle `rayon::ThreadPool` so subprocess mutant runs
+/// never fork-bomb CI containers.
+const MAX_ORACLE_PARALLELISM: usize = 16;
+
+fn oracle_thread_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, MAX_ORACLE_PARALLELISM);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|idx| format!("ironforge-oracle-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Progressive adaptive poll sleep schedule:
+/// `50 µs` × 4 -> `200 µs` × 5 -> `1 ms` × 10 -> `5 ms` thereafter.
+#[inline]
+fn adaptive_poll_sleep(poll_iter: u32) -> Duration {
+    match poll_iter {
+        0..=3 => Duration::from_micros(50),
+        4..=8 => Duration::from_micros(200),
+        9..=18 => Duration::from_millis(1),
+        _ => Duration::from_millis(5),
+    }
+}
 
 /// Defensive software-verification property class guiding which deterministic canonicalization,
 /// encoding, parser-differential, and numeric-boundary transforms are applied to a seed test case.
@@ -264,6 +303,15 @@ pub trait PatchTarget {
     fn evaluate(&self, input: &str) -> Result<TargetOutcome, ProofLockError>;
 }
 
+/// Thread-safe [`PatchTarget`] marker trait enabling bounded parallel evaluation in
+/// [`MutantOracle::verify_patch_parallel`] and [`MutantOracle::verify_spec_non_vacuous_parallel`].
+///
+/// Automatically implemented for every [`PatchTarget`] that is [`Sync`], including
+/// [`SubprocessPatchTarget`] and [`FnPatchTarget<F>`] whenever `F: Sync`.
+pub trait SyncPatchTarget: PatchTarget + Sync {}
+
+impl<T: PatchTarget + Sync> SyncPatchTarget for T {}
+
 /// In-process Rust closure implementation of [`PatchTarget`].
 pub struct FnPatchTarget<F>
 where
@@ -377,27 +425,45 @@ impl PatchTarget for SubprocessPatchTarget {
             .take()
             .map(|err| thread::spawn(move || drain_pipe_bounded(err, MAX_SUBPROCESS_OUTPUT_BYTES)));
 
-        // Write stdin asynchronously so a hung child that never reads stdin cannot block the
-        // wall-clock timeout even when `input` exceeds OS pipe buffer capacity (>64 KiB).
-        let input_bytes = input.as_bytes().to_vec();
-        let stdin_handle = child.stdin.take().map(|mut stdin| {
-            thread::spawn(move || {
-                let _ = stdin.write_all(&input_bytes);
+        // Fast path for small inputs (<= 4096 bytes, well below OS pipe buffer capacity):
+        // write directly to stdin and drop to signal EOF without spawning an extra OS thread.
+        // For inputs > 4096 bytes, write asynchronously on a dedicated thread so a hung child
+        // that never reads stdin cannot deadlock the wall-clock timeout even above 64 KiB.
+        let stdin_handle = if input.len() <= INLINE_STDIN_THRESHOLD_BYTES {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes());
                 let _ = stdin.flush();
                 // Drop stdin immediately so child receives EOF.
+            }
+            None
+        } else {
+            let input_bytes = input.as_bytes().to_vec();
+            child.stdin.take().map(|mut stdin| {
+                thread::spawn(move || {
+                    let _ = stdin.write_all(&input_bytes);
+                    let _ = stdin.flush();
+                    // Drop stdin immediately so child receives EOF.
+                })
             })
-        });
+        };
 
+        let mut poll_iter = 0u32;
         let exit_status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
-                    if start.elapsed() >= self.timeout {
+                    let elapsed = start.elapsed();
+                    if elapsed >= self.timeout {
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    let remaining = self.timeout.saturating_sub(elapsed);
+                    let sleep_dur = adaptive_poll_sleep(poll_iter).min(remaining);
+                    poll_iter = poll_iter.saturating_add(1);
+                    if !sleep_dur.is_zero() {
+                        thread::sleep(sleep_dur);
+                    }
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -564,22 +630,297 @@ impl MutantOracle {
         }
 
         // Phase 3: Evaluate benign functional regression inputs differentially.
-        let mut benign_failures = Vec::new();
-        for benign in benign_inputs {
-            let baseline_outcome = unpatched_baseline.evaluate(benign)?;
-            let patched_outcome = patched_candidate.evaluate(benign)?;
-            let diverged = !patched_outcome.is_accepted()
-                || (baseline_outcome.is_accepted() != patched_outcome.is_accepted());
-            if diverged {
-                benign_failures.push(BenignFailure {
-                    input: (*benign).to_string(),
-                    baseline_outcome,
-                    patched_outcome,
-                });
-            }
+        let benign_failures =
+            evaluate_benign_sequential(benign_inputs, unpatched_baseline, patched_candidate)?;
+
+        self.finalize_oracle_report(
+            target_id,
+            property_class,
+            seed_reproduced_on_baseline,
+            mutants.len(),
+            bypass_witnesses,
+            benign_inputs.len(),
+            benign_failures,
+        )
+    }
+
+    /// Runs the full 3-phase differential oracle concurrently across a bounded `rayon::ThreadPool`
+    /// (`min(available_parallelism, 16)` threads) for thread-safe targets.
+    ///
+    /// Sorts `bypass_witnesses` deterministically by `mutant_index` and preserves exact
+    /// `benign_inputs` order in `benign_failures` so the resulting [`MutantOracleReport`] and its
+    /// `oracle_receipt_digest` are **100% bit-for-bit identical** to sequential [`Self::verify_patch`].
+    pub fn verify_patch_parallel<B, C>(
+        &self,
+        target_id: &str,
+        property_class: PropertyClass,
+        seed_input: &str,
+        benign_inputs: &[&str],
+        unpatched_baseline: &B,
+        patched_candidate: &C,
+    ) -> Result<MutantOracleReport, ProofLockError>
+    where
+        B: PatchTarget + Sync + ?Sized,
+        C: PatchTarget + Sync + ?Sized,
+    {
+        if target_id.trim().is_empty() {
+            return Err(ProofLockError::InvalidMutationConfig {
+                reason: "target_id must not be empty",
+            });
+        }
+        if seed_input.is_empty() {
+            return Err(ProofLockError::InvalidMutationConfig {
+                reason: "seed_input must not be empty",
+            });
         }
 
-        let benign_total = benign_inputs.len();
+        // Phase 1: Confirm seed regression test reproduces on pre-fix baseline (must NOT be rejected).
+        let baseline_seed_outcome = unpatched_baseline.evaluate(seed_input)?;
+        let seed_reproduced_on_baseline = !baseline_seed_outcome.is_rejected();
+        if self.config.require_baseline_repro && !seed_reproduced_on_baseline {
+            return Err(ProofLockError::BaselinePocNotReproduced {
+                target_id: target_id.to_string(),
+            });
+        }
+
+        // Phase 2: Generate and evaluate all deterministic test variants concurrently across the
+        // bounded worker pool, then sort witnesses by `mutant_index` for exact determinism.
+        let mutants = self.generator.generate(&property_class, seed_input)?;
+        let mut bypass_witnesses = if let Some(pool) = oracle_thread_pool() {
+            let results: Result<Vec<Option<BypassWitness>>, ProofLockError> = pool.install(|| {
+                mutants
+                    .par_iter()
+                    .map(|mutant| {
+                        let outcome = patched_candidate.evaluate(&mutant.payload)?;
+                        if !outcome.is_rejected() {
+                            Ok(Some(BypassWitness {
+                                mutant_index: mutant.index,
+                                strategy: mutant.strategy,
+                                payload: mutant.payload.clone(),
+                                outcome,
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .collect()
+            });
+            results?.into_iter().flatten().collect()
+        } else {
+            let mut witnesses = Vec::new();
+            for mutant in &mutants {
+                let outcome = patched_candidate.evaluate(&mutant.payload)?;
+                if !outcome.is_rejected() {
+                    witnesses.push(BypassWitness {
+                        mutant_index: mutant.index,
+                        strategy: mutant.strategy,
+                        payload: mutant.payload.clone(),
+                        outcome,
+                    });
+                }
+            }
+            witnesses
+        };
+        bypass_witnesses.sort_by_key(|w| w.mutant_index);
+
+        // Phase 3: Evaluate benign functional regression inputs differentially, preserving input order.
+        let benign_failures = if benign_inputs.len() > 1 {
+            if let Some(pool) = oracle_thread_pool() {
+                let results: Result<Vec<Option<(usize, BenignFailure)>>, ProofLockError> = pool
+                    .install(|| {
+                        benign_inputs
+                            .par_iter()
+                            .enumerate()
+                            .map(|(idx, benign)| {
+                                let baseline_outcome = unpatched_baseline.evaluate(benign)?;
+                                let patched_outcome = patched_candidate.evaluate(benign)?;
+                                let diverged = !patched_outcome.is_accepted()
+                                    || (baseline_outcome.is_accepted()
+                                        != patched_outcome.is_accepted());
+                                if diverged {
+                                    Ok(Some((
+                                        idx,
+                                        BenignFailure {
+                                            input: (*benign).to_string(),
+                                            baseline_outcome,
+                                            patched_outcome,
+                                        },
+                                    )))
+                                } else {
+                                    Ok(None)
+                                }
+                            })
+                            .collect()
+                    });
+                let mut indexed: Vec<(usize, BenignFailure)> =
+                    results?.into_iter().flatten().collect();
+                indexed.sort_by_key(|(idx, _)| *idx);
+                indexed.into_iter().map(|(_, failure)| failure).collect()
+            } else {
+                evaluate_benign_sequential(benign_inputs, unpatched_baseline, patched_candidate)?
+            }
+        } else {
+            evaluate_benign_sequential(benign_inputs, unpatched_baseline, patched_candidate)?
+        };
+
+        self.finalize_oracle_report(
+            target_id,
+            property_class,
+            seed_reproduced_on_baseline,
+            mutants.len(),
+            bypass_witnesses,
+            benign_inputs.len(),
+            benign_failures,
+        )
+    }
+
+    /// Parallel Spec-Mutant Vacuity Killer evaluating `clean_target` and all 8 standard
+    /// intentional broken-validator fault mutants concurrently across the bounded oracle pool.
+    ///
+    /// Returns a [`VacuityReport`] with `survived_mutants` strictly ordered by original
+    /// [`standard_fault_mutants`] index, matching [`verify_mutant_oracle_non_vacuous`] identically.
+    #[must_use]
+    pub fn verify_spec_non_vacuous_parallel<B, C>(
+        &self,
+        target_id: &str,
+        property_class: &PropertyClass,
+        seed_input: &str,
+        benign_inputs: &[&str],
+        unpatched_baseline: &B,
+        clean_target: &C,
+    ) -> VacuityReport
+    where
+        B: PatchTarget + Sync + ?Sized,
+        C: PatchTarget + Sync + ?Sized,
+    {
+        let fault_mutants = standard_sync_fault_mutants(seed_input, property_class);
+        let total_mutants = fault_mutants.len();
+
+        let clean_target_passed = self
+            .verify_patch_parallel(
+                target_id,
+                property_class.clone(),
+                seed_input,
+                benign_inputs,
+                unpatched_baseline,
+                clean_target,
+            )
+            .map(|r| r.passed)
+            .unwrap_or(false);
+
+        // Pre-validate shared preconditions and generate mutants once for all 8 fault mutants.
+        let shared_inputs = self.prepare_vacuity_inputs(
+            target_id,
+            property_class,
+            seed_input,
+            benign_inputs,
+            unpatched_baseline,
+        );
+
+        let survived_mutants: Vec<String> = match shared_inputs {
+            None => Vec::new(),
+            Some((mutants, baseline_benign_accepted)) => {
+                let eval_fault = |(idx, (name, _desc, candidate)): (
+                    usize,
+                    &(String, String, Box<dyn SyncPatchTarget>),
+                )| {
+                    let all_mutants_rejected = mutants.iter().all(|m| {
+                        candidate
+                            .evaluate(&m.payload)
+                            .is_ok_and(|outcome| outcome.is_rejected())
+                    });
+                    let all_benign_match = all_mutants_rejected
+                        && benign_inputs.iter().zip(&baseline_benign_accepted).all(
+                            |(benign, baseline_accepted)| {
+                                candidate.evaluate(benign).is_ok_and(|patched| {
+                                    patched.is_accepted() && *baseline_accepted
+                                })
+                            },
+                        );
+                    if all_benign_match {
+                        Some((idx, name.clone()))
+                    } else {
+                        None
+                    }
+                };
+
+                let mut survived_indexed: Vec<(usize, String)> =
+                    if let Some(pool) = oracle_thread_pool() {
+                        pool.install(|| {
+                            fault_mutants
+                                .par_iter()
+                                .enumerate()
+                                .filter_map(eval_fault)
+                                .collect()
+                        })
+                    } else {
+                        fault_mutants
+                            .iter()
+                            .enumerate()
+                            .filter_map(eval_fault)
+                            .collect()
+                    };
+                survived_indexed.sort_by_key(|(idx, _)| *idx);
+                survived_indexed.into_iter().map(|(_, name)| name).collect()
+            }
+        };
+
+        let killed_count = total_mutants.saturating_sub(survived_mutants.len());
+        let kill_ratio_pct = if total_mutants == 0 {
+            0.0
+        } else {
+            ((killed_count as f64) * 100.0) / (total_mutants as f64)
+        };
+        let vacuity_kill_ratio = format!("{killed_count}/{total_mutants} ({kill_ratio_pct:.1}%)");
+        let passed = clean_target_passed && total_mutants > 0 && killed_count == total_mutants;
+
+        VacuityReport {
+            clean_target_passed,
+            killed_count,
+            total_mutants,
+            kill_ratio_pct,
+            vacuity_kill_ratio,
+            survived_mutants,
+            passed,
+        }
+    }
+
+    fn prepare_vacuity_inputs<B: PatchTarget + Sync + ?Sized>(
+        &self,
+        target_id: &str,
+        property_class: &PropertyClass,
+        seed_input: &str,
+        benign_inputs: &[&str],
+        unpatched_baseline: &B,
+    ) -> Option<(Vec<MutantCase>, Vec<bool>)> {
+        if target_id.trim().is_empty() || seed_input.is_empty() {
+            return None;
+        }
+        let baseline_seed_outcome = unpatched_baseline.evaluate(seed_input).ok()?;
+        let seed_reproduced = !baseline_seed_outcome.is_rejected();
+        if self.config.require_baseline_repro && !seed_reproduced {
+            return None;
+        }
+        let mutants = self.generator.generate(property_class, seed_input).ok()?;
+        let mut baseline_benign_accepted = Vec::with_capacity(benign_inputs.len());
+        for benign in benign_inputs {
+            let outcome = unpatched_baseline.evaluate(benign).ok()?;
+            baseline_benign_accepted.push(outcome.is_accepted());
+        }
+        Some((mutants, baseline_benign_accepted))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_oracle_report(
+        &self,
+        target_id: &str,
+        property_class: PropertyClass,
+        seed_reproduced_on_baseline: bool,
+        total_mutants_run: usize,
+        bypass_witnesses: Vec<BypassWitness>,
+        benign_total: usize,
+        benign_failures: Vec<BenignFailure>,
+    ) -> Result<MutantOracleReport, ProofLockError> {
         let benign_differential_divergence = if benign_total == 0 {
             0.0
         } else {
@@ -596,7 +937,7 @@ impl MutantOracle {
             property_class,
             prng_seed: self.config.prng_seed,
             seed_reproduced_on_baseline,
-            total_mutants_run: mutants.len(),
+            total_mutants_run,
             bypass_witnesses,
             benign_total,
             benign_failures,
@@ -609,6 +950,28 @@ impl MutantOracle {
         report.oracle_receipt_digest = blake3_digest(receipt_jcs.as_bytes());
         Ok(report)
     }
+}
+
+fn evaluate_benign_sequential<B: PatchTarget + ?Sized, C: PatchTarget + ?Sized>(
+    benign_inputs: &[&str],
+    unpatched_baseline: &B,
+    patched_candidate: &C,
+) -> Result<Vec<BenignFailure>, ProofLockError> {
+    let mut benign_failures = Vec::new();
+    for benign in benign_inputs {
+        let baseline_outcome = unpatched_baseline.evaluate(benign)?;
+        let patched_outcome = patched_candidate.evaluate(benign)?;
+        let diverged = !patched_outcome.is_accepted()
+            || (baseline_outcome.is_accepted() != patched_outcome.is_accepted());
+        if diverged {
+            benign_failures.push(BenignFailure {
+                input: (*benign).to_string(),
+                baseline_outcome,
+                patched_outcome,
+            });
+        }
+    }
+    Ok(benign_failures)
 }
 
 /// Intentional broken-validator target used by [`verify_spec_non_vacuous`] to prove an oracle
@@ -704,6 +1067,127 @@ where
     }
 }
 
+struct SyncTargetAdapter(Box<dyn SyncPatchTarget>);
+
+impl PatchTarget for SyncTargetAdapter {
+    fn evaluate(&self, input: &str) -> Result<TargetOutcome, ProofLockError> {
+        self.0.evaluate(input)
+    }
+}
+
+fn standard_sync_fault_mutants(
+    seed_input: &str,
+    property_class: &PropertyClass,
+) -> Vec<(String, String, Box<dyn SyncPatchTarget>)> {
+    let seed_owned = seed_input.to_string();
+    let seed_lower = seed_input.to_ascii_lowercase();
+    let prefix4: String = seed_input.chars().take(4).collect();
+    let class_tag = format!("{property_class:?}");
+
+    vec![
+        (
+            "always_accept_noop".to_string(),
+            format!("Fail-open no-op validator for {class_tag} accepting every input"),
+            Box::new(FnPatchTarget::new(|_| {
+                TargetOutcome::accepted("noop accepted")
+            })),
+        ),
+        (
+            "exact_seed_only_blocklist".to_string(),
+            "Overfitted exact-string validator blocking only the literal seed_input".to_string(),
+            Box::new(FnPatchTarget::new({
+                let s = seed_owned.clone();
+                move |input: &str| {
+                    if input == s {
+                        TargetOutcome::rejected("exact seed blocked")
+                    } else {
+                        TargetOutcome::accepted("bypassed exact check")
+                    }
+                }
+            })),
+        ),
+        (
+            "case_sensitive_contains_only".to_string(),
+            "Substring check vulnerable to case or encoding variations".to_string(),
+            Box::new(FnPatchTarget::new({
+                let s = seed_owned;
+                move |input: &str| {
+                    if input.contains(&s) {
+                        TargetOutcome::rejected("contains exact seed")
+                    } else {
+                        TargetOutcome::accepted("bypassed case-sensitive contains")
+                    }
+                }
+            })),
+        ),
+        (
+            "case_insensitive_no_decode".to_string(),
+            "Case-insensitive raw string check missing percent-decoding and NFKC".to_string(),
+            Box::new(FnPatchTarget::new({
+                let sl = seed_lower.clone();
+                move |input: &str| {
+                    if input.to_ascii_lowercase().contains(&sl) {
+                        TargetOutcome::rejected("raw case-insensitive blocked")
+                    } else {
+                        TargetOutcome::accepted("bypassed via encoding/NFKC")
+                    }
+                }
+            })),
+        ),
+        (
+            "single_pass_strip_only".to_string(),
+            "Non-recursive single-pass normalizer defeated by double encoding or alternate separators"
+                .to_string(),
+            Box::new(FnPatchTarget::new({
+                let sl = seed_lower.clone();
+                move |input: &str| {
+                    let stripped = input.replace("../", "").replace("%2e", "");
+                    if stripped.to_ascii_lowercase() == sl {
+                        TargetOutcome::rejected("single pass matched")
+                    } else {
+                        TargetOutcome::accepted("bypassed single-pass strip")
+                    }
+                }
+            })),
+        ),
+        (
+            "ascii_only_skips_non_ascii".to_string(),
+            "Validator mistakenly fast-paths non-ASCII / Unicode NFKC inputs as safe".to_string(),
+            Box::new(FnPatchTarget::new({
+                let sl = seed_lower;
+                move |input: &str| {
+                    if !input.is_ascii() {
+                        TargetOutcome::accepted("fast-pathed non-ASCII")
+                    } else if input.to_ascii_lowercase() == sl {
+                        TargetOutcome::rejected("ascii seed blocked")
+                    } else {
+                        TargetOutcome::accepted("bypassed")
+                    }
+                }
+            })),
+        ),
+        (
+            "prefix_only_guard".to_string(),
+            "Naive prefix-only guard checking only the first 4 characters of seed_input".to_string(),
+            Box::new(FnPatchTarget::new(move |input: &str| {
+                if !prefix4.is_empty() && input.starts_with(&prefix4) {
+                    TargetOutcome::rejected("prefix blocked")
+                } else {
+                    TargetOutcome::accepted("bypassed prefix guard")
+                }
+            })),
+        ),
+        (
+            "always_reject_overblocking".to_string(),
+            "Overblocking stub that rejects every input including benign functional inputs"
+                .to_string(),
+            Box::new(FnPatchTarget::new(|_| {
+                TargetOutcome::rejected("blindly rejected all inputs")
+            })),
+        ),
+    ]
+}
+
 /// Builds a standard suite of 8 realistic intentional broken-validator mutants for a given
 /// `seed_input` and `property_class`, exercising:
 /// 1. `always_accept_noop` (fail-open / unpatched)
@@ -720,111 +1204,12 @@ pub fn standard_fault_mutants(
     seed_input: &str,
     property_class: &PropertyClass,
 ) -> Vec<FaultMutant> {
-    let seed_owned = seed_input.to_string();
-    let seed_lower = seed_input.to_ascii_lowercase();
-    let prefix4: String = seed_input.chars().take(4).collect();
-    let class_tag = format!("{property_class:?}");
-
-    vec![
-        FaultMutant::new(
-            "always_accept_noop",
-            format!("Fail-open no-op validator for {class_tag} accepting every input"),
-            Box::new(FnPatchTarget::new(|_| {
-                TargetOutcome::accepted("noop accepted")
-            })),
-        ),
-        FaultMutant::new(
-            "exact_seed_only_blocklist",
-            "Overfitted exact-string validator blocking only the literal seed_input",
-            Box::new(FnPatchTarget::new({
-                let s = seed_owned.clone();
-                move |input: &str| {
-                    if input == s {
-                        TargetOutcome::rejected("exact seed blocked")
-                    } else {
-                        TargetOutcome::accepted("bypassed exact check")
-                    }
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "case_sensitive_contains_only",
-            "Substring check vulnerable to case or encoding variations",
-            Box::new(FnPatchTarget::new({
-                let s = seed_owned;
-                move |input: &str| {
-                    if input.contains(&s) {
-                        TargetOutcome::rejected("contains exact seed")
-                    } else {
-                        TargetOutcome::accepted("bypassed case-sensitive contains")
-                    }
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "case_insensitive_no_decode",
-            "Case-insensitive raw string check missing percent-decoding and NFKC",
-            Box::new(FnPatchTarget::new({
-                let sl = seed_lower.clone();
-                move |input: &str| {
-                    if input.to_ascii_lowercase().contains(&sl) {
-                        TargetOutcome::rejected("raw case-insensitive blocked")
-                    } else {
-                        TargetOutcome::accepted("bypassed via encoding/NFKC")
-                    }
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "single_pass_strip_only",
-            "Non-recursive single-pass normalizer defeated by double encoding or alternate separators",
-            Box::new(FnPatchTarget::new({
-                let sl = seed_lower.clone();
-                move |input: &str| {
-                    let stripped = input.replace("../", "").replace("%2e", "");
-                    if stripped.to_ascii_lowercase() == sl {
-                        TargetOutcome::rejected("single pass matched")
-                    } else {
-                        TargetOutcome::accepted("bypassed single-pass strip")
-                    }
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "ascii_only_skips_non_ascii",
-            "Validator mistakenly fast-paths non-ASCII / Unicode NFKC inputs as safe",
-            Box::new(FnPatchTarget::new({
-                let sl = seed_lower;
-                move |input: &str| {
-                    if !input.is_ascii() {
-                        TargetOutcome::accepted("fast-pathed non-ASCII")
-                    } else if input.to_ascii_lowercase() == sl {
-                        TargetOutcome::rejected("ascii seed blocked")
-                    } else {
-                        TargetOutcome::accepted("bypassed")
-                    }
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "prefix_only_guard",
-            "Naive prefix-only guard checking only the first 4 characters of seed_input",
-            Box::new(FnPatchTarget::new(move |input: &str| {
-                if !prefix4.is_empty() && input.starts_with(&prefix4) {
-                    TargetOutcome::rejected("prefix blocked")
-                } else {
-                    TargetOutcome::accepted("bypassed prefix guard")
-                }
-            })),
-        ),
-        FaultMutant::new(
-            "always_reject_overblocking",
-            "Overblocking stub that rejects every input including benign functional inputs",
-            Box::new(FnPatchTarget::new(|_| {
-                TargetOutcome::rejected("blindly rejected all inputs")
-            })),
-        ),
-    ]
+    standard_sync_fault_mutants(seed_input, property_class)
+        .into_iter()
+        .map(|(name, description, target)| {
+            FaultMutant::new(name, description, Box::new(SyncTargetAdapter(target)))
+        })
+        .collect()
 }
 
 /// Convenience wrapper verifying that a [`MutantOracle`] + `(property_class, seed_input, benign_inputs)`

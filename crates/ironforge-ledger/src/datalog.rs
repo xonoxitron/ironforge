@@ -24,8 +24,9 @@
 //! Also exports the exact equivalent Soufflé `.dl` program and `.facts` tables via
 //! [`DatalogEngine::export_souffle_program`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 
 use ironforge_protocol::{
@@ -661,298 +662,769 @@ impl DatalogEngine {
         sink_id
     }
 
-    /// Executes the stratified bottom-up semi-naive fixed-point Datalog evaluation.
+    /// Executes the stratified bottom-up semi-naive fixed-point Datalog evaluation using an
+    /// interned `u32` symbol table, flat adjacency tables, compact `Copy` tuples, and
+    /// double-buffered delta frontiers for high throughput with 100% deterministic output.
     #[must_use]
     pub fn evaluate(&self) -> DatalogResult {
-        // Precompute adjacency maps for fast O(|E|) semi-naive evaluation.
-        let mut static_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (u, v) in &self.call_edges {
-            static_adj.entry(u.as_str()).or_default().push(v.as_str());
+        self.evaluate_with_dense_threshold(16_384)
+    }
+
+    fn evaluate_with_dense_threshold(&self, dense_threshold: usize) -> DatalogResult {
+        const SRC_STATIC: u8 = 0;
+        const SRC_OTEL: u8 = 1;
+
+        let mut sym = SymbolTable::with_capacity(
+            self.entries
+                .len()
+                .saturating_add(self.barriers.len())
+                .saturating_add(self.sinks.len())
+                .saturating_add(self.call_edges.len()),
+        );
+
+        // Intern all symbols referenced by EDB relations.
+        for id in self.entries.keys() {
+            sym.intern(id.as_str());
         }
-        let mut runtime_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (u, v) in &self.observed_call_edges {
-            runtime_adj.entry(u.as_str()).or_default().push(v.as_str());
+        for id in self.barriers.keys() {
+            sym.intern(id.as_str());
         }
-
-        // Intact barriers = all barriers minus compromised barriers.
-        let intact_barriers: BTreeSet<&str> = self
-            .barriers
-            .keys()
-            .map(String::as_str)
-            .filter(|b| !self.compromised_barriers.contains(*b))
-            .collect();
-
-        let mut entry_intact_barriers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (e, b) in &self.entry_barriers {
-            if intact_barriers.contains(b.as_str()) {
-                entry_intact_barriers
-                    .entry(e.as_str())
-                    .or_default()
-                    .push(b.as_str());
-            }
+        for id in self.sinks.keys() {
+            sym.intern(id.as_str());
         }
-
-        let mut node_intact_barriers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (n, b) in &self.node_barriers {
-            if intact_barriers.contains(b.as_str()) {
-                node_intact_barriers
-                    .entry(n.as_str())
-                    .or_default()
-                    .push(b.as_str());
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // Stratum 1: Semi-naive fixpoint over reach_any, reach_unguarded, reach_via_barrier
-        // ---------------------------------------------------------------------
-        let mut reach_any: BTreeSet<(String, String, SourceTag)> = BTreeSet::new();
-        let mut delta_any: Vec<(String, String, SourceTag)> = Vec::new();
-
-        let mut reach_unguarded: BTreeSet<(String, String, SourceTag)> = BTreeSet::new();
-        let mut delta_unguarded: Vec<(String, String, SourceTag)> = Vec::new();
-
-        let mut reach_via_barrier: BTreeSet<(String, String, String, SourceTag)> = BTreeSet::new();
-        let mut delta_via_barrier: Vec<(String, String, String, SourceTag)> = Vec::new();
-
-        // Seed base cases from `entry_handler(e, n)`
         for (e, n) in &self.entry_handlers {
-            let tup_any = (e.clone(), n.clone(), SourceTag::Static);
-            if reach_any.insert(tup_any.clone()) {
-                delta_any.push(tup_any);
-            }
-
-            let e_barriers = entry_intact_barriers.get(e.as_str());
-            let n_barriers = node_intact_barriers.get(n.as_str());
-            let e_has = e_barriers.is_some_and(|v| !v.is_empty());
-            let n_has = n_barriers.is_some_and(|v| !v.is_empty());
-
-            if !e_has && !n_has {
-                let tup_u = (e.clone(), n.clone(), SourceTag::Static);
-                if reach_unguarded.insert(tup_u.clone()) {
-                    delta_unguarded.push(tup_u);
-                }
-            }
-            if let Some(bs) = e_barriers {
-                for &b in bs {
-                    let tup_b = (e.clone(), b.to_string(), n.clone(), SourceTag::Static);
-                    if reach_via_barrier.insert(tup_b.clone()) {
-                        delta_via_barrier.push(tup_b);
-                    }
-                }
-            }
-            if let Some(bs) = n_barriers {
-                for &b in bs {
-                    let tup_b = (e.clone(), b.to_string(), n.clone(), SourceTag::Static);
-                    if reach_via_barrier.insert(tup_b.clone()) {
-                        delta_via_barrier.push(tup_b);
-                    }
-                }
-            }
+            sym.intern(e.as_str());
+            sym.intern(n.as_str());
         }
-
-        let mut iterations = 0usize;
-        while !delta_any.is_empty() || !delta_unguarded.is_empty() || !delta_via_barrier.is_empty()
-        {
-            iterations += 1;
-            let mut next_any = Vec::new();
-            let mut next_unguarded = Vec::new();
-            let mut next_via_barrier = Vec::new();
-
-            // Expand reach_any
-            for (e, u, src) in delta_any {
-                if let Some(neighbors) = static_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        let cand = (e.clone(), v.to_string(), src);
-                        if reach_any.insert(cand.clone()) {
-                            next_any.push(cand);
-                        }
-                    }
-                }
-                if let Some(neighbors) = runtime_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        let cand = (e.clone(), v.to_string(), SourceTag::OtelRuntime);
-                        if reach_any.insert(cand.clone()) {
-                            next_any.push(cand);
-                        }
-                    }
-                }
-            }
-
-            // Expand reach_unguarded (either stays unguarded or crosses an intact barrier into reach_via_barrier)
-            for (e, u, src) in delta_unguarded {
-                if let Some(neighbors) = static_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        if let Some(bs) = node_intact_barriers.get(v) {
-                            for &b in bs {
-                                let cand = (e.clone(), b.to_string(), v.to_string(), src);
-                                if reach_via_barrier.insert(cand.clone()) {
-                                    next_via_barrier.push(cand);
-                                }
-                            }
-                        } else {
-                            let cand = (e.clone(), v.to_string(), src);
-                            if reach_unguarded.insert(cand.clone()) {
-                                next_unguarded.push(cand);
-                            }
-                        }
-                    }
-                }
-                if let Some(neighbors) = runtime_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        if let Some(bs) = node_intact_barriers.get(v) {
-                            for &b in bs {
-                                let cand = (
-                                    e.clone(),
-                                    b.to_string(),
-                                    v.to_string(),
-                                    SourceTag::OtelRuntime,
-                                );
-                                if reach_via_barrier.insert(cand.clone()) {
-                                    next_via_barrier.push(cand);
-                                }
-                            }
-                        } else {
-                            let cand = (e.clone(), v.to_string(), SourceTag::OtelRuntime);
-                            if reach_unguarded.insert(cand.clone()) {
-                                next_unguarded.push(cand);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Expand reach_via_barrier
-            for (e, b, u, src) in delta_via_barrier {
-                if let Some(neighbors) = static_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        let cand = (e.clone(), b.clone(), v.to_string(), src);
-                        if reach_via_barrier.insert(cand.clone()) {
-                            next_via_barrier.push(cand);
-                        }
-                    }
-                }
-                if let Some(neighbors) = runtime_adj.get(u.as_str()) {
-                    for &v in neighbors {
-                        let cand = (e.clone(), b.clone(), v.to_string(), SourceTag::OtelRuntime);
-                        if reach_via_barrier.insert(cand.clone()) {
-                            next_via_barrier.push(cand);
-                        }
-                    }
-                }
-            }
-
-            delta_any = next_any;
-            delta_unguarded = next_unguarded;
-            delta_via_barrier = next_via_barrier;
+        for (e, b) in &self.entry_barriers {
+            sym.intern(e.as_str());
+            sym.intern(b.as_str());
         }
-
-        // Index node -> sinks and node -> opaque_escapes
-        let mut sinks_by_node: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (n, b) in &self.node_barriers {
+            sym.intern(n.as_str());
+            sym.intern(b.as_str());
+        }
         for (n, s) in &self.node_sinks {
-            sinks_by_node
-                .entry(n.as_str())
-                .or_default()
-                .push(s.as_str());
+            sym.intern(n.as_str());
+            sym.intern(s.as_str());
         }
-        let mut escapes_by_node: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (n, site) in &self.node_opaque_escapes {
-            escapes_by_node
-                .entry(n.as_str())
-                .or_default()
-                .push(site.as_str());
+            sym.intern(n.as_str());
+            sym.intern(site.as_str());
         }
-
-        // Derive `reachable(entry, sink, src)`
-        let mut reachable_set: BTreeSet<(String, String, SourceTag)> = BTreeSet::new();
-        for (e, n, src) in &reach_any {
-            if let Some(sinks) = sinks_by_node.get(n.as_str()) {
-                for &s in sinks {
-                    reachable_set.insert((e.clone(), s.to_string(), *src));
-                }
-            }
+        for (u, v) in &self.call_edges {
+            sym.intern(u.as_str());
+            sym.intern(v.as_str());
+        }
+        for (u, v) in &self.observed_call_edges {
+            sym.intern(u.as_str());
+            sym.intern(v.as_str());
         }
         for (e, s, _) in &self.observed_direct_edges {
-            reachable_set.insert((e.clone(), s.clone(), SourceTag::OtelRuntime));
+            sym.intern(e.as_str());
+            sym.intern(s.as_str());
         }
 
-        // Derive `unguarded_flow(entry, sink, src)`
-        let mut unguarded_set: BTreeSet<(String, String, SourceTag)> = BTreeSet::new();
-        for (e, n, src) in &reach_unguarded {
-            if let Some(sinks) = sinks_by_node.get(n.as_str()) {
-                for &s in sinks {
-                    unguarded_set.insert((e.clone(), s.to_string(), *src));
+        // Canonicalize symbol IDs in UTF-8 lexicographic order so `u32` ID order matches `&str`
+        // order verbatim (enabling pure integer `sort_unstable()` on output relations with zero
+        // string dereferences!).
+        sym.sort_lexicographically();
+
+        let num_syms = sym.len();
+
+        // Build flat CSR-style `Vec<Vec<u32>>` adjacency and lookup tables indexed by `symbol_id`.
+        let mut static_adj: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (u, v) in &self.call_edges {
+            if let (Some(uid), Some(vid)) = (sym.get(u.as_str()), sym.get(v.as_str())) {
+                if let Some(slot) = static_adj.get_mut(uid as usize) {
+                    slot.push(vid);
                 }
             }
         }
-        for (e, s, untrusted_bypass) in &self.observed_direct_edges {
-            let entry_has_barrier = entry_intact_barriers
-                .get(e.as_str())
-                .is_some_and(|v| !v.is_empty());
-            if *untrusted_bypass || !entry_has_barrier {
-                unguarded_set.insert((e.clone(), s.clone(), SourceTag::OtelRuntime));
-            }
-        }
 
-        // Stratified negation helper: pairs `(entry, sink)` having ANY unguarded path
-        let has_unguarded_pair: BTreeSet<(String, String)> = unguarded_set
-            .iter()
-            .map(|(e, s, _)| (e.clone(), s.clone()))
-            .collect();
-
-        // ---------------------------------------------------------------------
-        // Stratum 2: Stratified negation (`guarded_flow`) + aggregates (`clone_authz_drift`)
-        // ---------------------------------------------------------------------
-        let mut guarded_set: BTreeSet<(String, String, String, SourceTag)> = BTreeSet::new();
-        for (e, b, n, src) in &reach_via_barrier {
-            if let Some(sinks) = sinks_by_node.get(n.as_str()) {
-                for &s in sinks {
-                    if !has_unguarded_pair.contains(&(e.clone(), s.to_string())) {
-                        guarded_set.insert((e.clone(), b.clone(), s.to_string(), *src));
-                    }
+        let mut runtime_adj: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (u, v) in &self.observed_call_edges {
+            if let (Some(uid), Some(vid)) = (sym.get(u.as_str()), sym.get(v.as_str())) {
+                if let Some(slot) = runtime_adj.get_mut(uid as usize) {
+                    slot.push(vid);
                 }
             }
         }
-        for (e, s, untrusted_bypass) in &self.observed_direct_edges {
-            if !*untrusted_bypass && !has_unguarded_pair.contains(&(e.clone(), s.clone())) {
-                if let Some(bs) = entry_intact_barriers.get(e.as_str()) {
-                    for &b in bs {
-                        guarded_set.insert((
-                            e.clone(),
-                            b.to_string(),
-                            s.clone(),
-                            SourceTag::OtelRuntime,
-                        ));
+
+        // Intact barriers = all declared barriers minus compromised barriers.
+        let mut is_intact_barrier: Vec<bool> = vec![false; num_syms];
+        for b in self.barriers.keys() {
+            if !self.compromised_barriers.contains(b.as_str()) {
+                if let Some(bid) = sym.get(b.as_str()) {
+                    if let Some(flag) = is_intact_barrier.get_mut(bid as usize) {
+                        *flag = true;
                     }
                 }
             }
         }
 
-        // Derive `opaque_escape(entry, site, src)`
-        let mut escape_set: BTreeSet<(String, String, SourceTag)> = BTreeSet::new();
-        for (e, n, src) in &reach_any {
-            if let Some(sites) = escapes_by_node.get(n.as_str()) {
-                for &site in sites {
-                    escape_set.insert((e.clone(), site.to_string(), *src));
+        let mut entry_intact_barriers: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (e, b) in &self.entry_barriers {
+            if let (Some(eid), Some(bid)) = (sym.get(e.as_str()), sym.get(b.as_str())) {
+                if is_intact_barrier
+                    .get(bid as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    if let Some(slot) = entry_intact_barriers.get_mut(eid as usize) {
+                        slot.push(bid);
+                    }
+                }
+            }
+        }
+
+        let mut node_intact_barriers: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (n, b) in &self.node_barriers {
+            if let (Some(nid), Some(bid)) = (sym.get(n.as_str()), sym.get(b.as_str())) {
+                if is_intact_barrier
+                    .get(bid as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    if let Some(slot) = node_intact_barriers.get_mut(nid as usize) {
+                        slot.push(bid);
+                    }
+                }
+            }
+        }
+
+        let mut sinks_by_node: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (n, s) in &self.node_sinks {
+            if let (Some(nid), Some(sid)) = (sym.get(n.as_str()), sym.get(s.as_str())) {
+                if let Some(slot) = sinks_by_node.get_mut(nid as usize) {
+                    slot.push(sid);
+                }
+            }
+        }
+
+        let mut escapes_by_node: Vec<Vec<u32>> = vec![Vec::new(); num_syms];
+        for (n, site) in &self.node_opaque_escapes {
+            if let (Some(nid), Some(site_id)) = (sym.get(n.as_str()), sym.get(site.as_str())) {
+                if let Some(slot) = escapes_by_node.get_mut(nid as usize) {
+                    slot.push(site_id);
+                }
+            }
+        }
+
+        let mut is_external_entry: Vec<bool> = vec![false; num_syms];
+        for (id, entry) in &self.entries {
+            if entry.trust_zone == TRUST_ZONE_EXTERNAL_OR_MCP {
+                if let Some(eid) = sym.get(id.as_str()) {
+                    if let Some(flag) = is_external_entry.get_mut(eid as usize) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+
+        let mut sink_tier_by_id: Vec<Option<SinkTier>> = vec![None; num_syms];
+        for (id, sink) in &self.sinks {
+            if let Some(sid) = sym.get(id.as_str()) {
+                if let Some(slot) = sink_tier_by_id.get_mut(sid as usize) {
+                    *slot = Some(sink.tier);
+                }
+            }
+        }
+
+        let mut observed_direct_ids: Vec<(u32, u32, bool)> =
+            Vec::with_capacity(self.observed_direct_edges.len());
+        for (e, s, untrusted_bypass) in &self.observed_direct_edges {
+            if let (Some(eid), Some(sid)) = (sym.get(e.as_str()), sym.get(s.as_str())) {
+                observed_direct_ids.push((eid, sid, *untrusted_bypass));
+            }
+        }
+
+        #[inline]
+        fn pack_pair(a: u32, b: u32) -> u64 {
+            ((a as u64) << 32) | (b as u64)
+        }
+        #[inline]
+        fn pack_triple(e: u32, n: u32, src: u8) -> u64 {
+            ((e as u64) << 33) | ((n as u64) << 1) | (src as u64)
+        }
+        #[inline]
+        fn unpack_triple(packed: u64) -> (u32, u32, u8) {
+            let e = (packed >> 33) as u32;
+            let n = ((packed >> 1) & 0xFFFF_FFFF) as u32;
+            let src = (packed & 1) as u8;
+            (e, n, src)
+        }
+        #[inline]
+        fn pack_quad(e: u32, b: u32, n: u32, src: u8) -> (u64, u64) {
+            (
+                ((e as u64) << 32) | (b as u64),
+                ((n as u64) << 1) | (src as u64),
+            )
+        }
+        #[inline]
+        fn unpack_quad(packed: (u64, u64)) -> (u32, u32, u32, u8) {
+            let e = (packed.0 >> 32) as u32;
+            let b = (packed.0 & 0xFFFF_FFFF) as u32;
+            let n = (packed.1 >> 1) as u32;
+            let src = (packed.1 & 1) as u8;
+            (e, b, n, src)
+        }
+
+        // ---------------------------------------------------------------------
+        // Stratum 1: Semi-naive fixpoint (zero-hash dense bitsets for <= 16,384 symbols,
+        //            packed FxHashSet fallback for ultra-large sparse symbol spaces)
+        // ---------------------------------------------------------------------
+        let mut reachable_set: HashSet<u64, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
+        let mut unguarded_set: HashSet<u64, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
+        let mut guarded_set: HashSet<(u64, u64), FxBuildHasher> =
+            HashSet::with_hasher(FxBuildHasher);
+        let mut escape_set: HashSet<u64, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
+        let mut iterations = 0usize;
+
+        if num_syms <= dense_threshold {
+            let bitset_words = (num_syms.saturating_mul(2)).div_ceil(64).max(1);
+
+            let mut active_entries: Vec<u32> = Vec::new();
+            let mut entry_to_idx: HashMap<u32, u32, FxBuildHasher> =
+                HashMap::with_hasher(FxBuildHasher);
+            for (e, _) in &self.entry_handlers {
+                if let Some(eid) = sym.get(e.as_str()) {
+                    entry_to_idx.entry(eid).or_insert_with(|| {
+                        let idx = active_entries.len() as u32;
+                        active_entries.push(eid);
+                        idx
+                    });
+                }
+            }
+            let num_active_entries = active_entries.len();
+
+            let mut reach_any_bits: Vec<Vec<u64>> =
+                vec![vec![0u64; bitset_words]; num_active_entries];
+            let mut reach_unguarded_bits: Vec<Vec<u64>> =
+                vec![vec![0u64; bitset_words]; num_active_entries];
+
+            let mut eb_keys: Vec<(u32, u32)> = Vec::new();
+            let mut eb_to_idx: HashMap<u64, u32, FxBuildHasher> =
+                HashMap::with_hasher(FxBuildHasher);
+            let mut reach_via_bits: Vec<Vec<u64>> = Vec::new();
+
+            let mut delta_any: Vec<(u32, u32, u8)> = Vec::with_capacity(self.entry_handlers.len());
+            let mut next_any: Vec<(u32, u32, u8)> = Vec::new();
+            let mut delta_unguarded: Vec<(u32, u32, u8)> =
+                Vec::with_capacity(self.entry_handlers.len());
+            let mut next_unguarded: Vec<(u32, u32, u8)> = Vec::new();
+            let mut delta_via: Vec<(u32, u32, u8)> = Vec::new();
+            let mut next_via: Vec<(u32, u32, u8)> = Vec::new();
+
+            #[inline]
+            fn bit_test_and_set(bits: &mut [u64], node_id: u32, src: u8) -> bool {
+                let bit = ((node_id as usize) << 1) | (src as usize);
+                let w = bit >> 6;
+                let m = 1u64 << (bit & 63);
+                if let Some(word) = bits.get_mut(w) {
+                    if (*word & m) == 0 {
+                        *word |= m;
+                        return true;
+                    }
+                }
+                false
+            }
+
+            // Seed base cases from `entry_handler(e, n)`.
+            for (e, n) in &self.entry_handlers {
+                let (Some(eid), Some(nid)) = (sym.get(e.as_str()), sym.get(n.as_str())) else {
+                    continue;
+                };
+                let Some(&e_idx) = entry_to_idx.get(&eid) else {
+                    continue;
+                };
+                if bit_test_and_set(&mut reach_any_bits[e_idx as usize], nid, SRC_STATIC) {
+                    delta_any.push((e_idx, nid, SRC_STATIC));
+                }
+
+                let e_barriers = entry_intact_barriers
+                    .get(eid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let n_barriers = node_intact_barriers
+                    .get(nid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                if e_barriers.is_empty()
+                    && n_barriers.is_empty()
+                    && bit_test_and_set(&mut reach_unguarded_bits[e_idx as usize], nid, SRC_STATIC)
+                {
+                    delta_unguarded.push((e_idx, nid, SRC_STATIC));
+                }
+
+                for &bid in e_barriers.iter().chain(n_barriers.iter()) {
+                    let key = pack_pair(eid, bid);
+                    let eb_idx = match eb_to_idx.get(&key) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = eb_keys.len() as u32;
+                            eb_to_idx.insert(key, idx);
+                            eb_keys.push((eid, bid));
+                            reach_via_bits.push(vec![0u64; bitset_words]);
+                            idx
+                        }
+                    };
+                    if bit_test_and_set(&mut reach_via_bits[eb_idx as usize], nid, SRC_STATIC) {
+                        delta_via.push((eb_idx, nid, SRC_STATIC));
+                    }
+                }
+            }
+
+            while !delta_any.is_empty() || !delta_unguarded.is_empty() || !delta_via.is_empty() {
+                iterations += 1;
+
+                // Expand reach_any (zero hashing!)
+                for &(e_idx, u, src) in &delta_any {
+                    let bits = &mut reach_any_bits[e_idx as usize];
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if bit_test_and_set(bits, v, src) {
+                                next_any.push((e_idx, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if bit_test_and_set(bits, v, SRC_OTEL) {
+                                next_any.push((e_idx, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+
+                // Expand reach_unguarded
+                for &(e_idx, u, src) in &delta_unguarded {
+                    let eid = active_entries[e_idx as usize];
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            let bs = node_intact_barriers
+                                .get(v as usize)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !bs.is_empty() {
+                                for &b in bs {
+                                    let key = pack_pair(eid, b);
+                                    let eb_idx = match eb_to_idx.get(&key) {
+                                        Some(&idx) => idx,
+                                        None => {
+                                            let idx = eb_keys.len() as u32;
+                                            eb_to_idx.insert(key, idx);
+                                            eb_keys.push((eid, b));
+                                            reach_via_bits.push(vec![0u64; bitset_words]);
+                                            idx
+                                        }
+                                    };
+                                    if bit_test_and_set(
+                                        &mut reach_via_bits[eb_idx as usize],
+                                        v,
+                                        src,
+                                    ) {
+                                        next_via.push((eb_idx, v, src));
+                                    }
+                                }
+                            } else if bit_test_and_set(
+                                &mut reach_unguarded_bits[e_idx as usize],
+                                v,
+                                src,
+                            ) {
+                                next_unguarded.push((e_idx, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            let bs = node_intact_barriers
+                                .get(v as usize)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !bs.is_empty() {
+                                for &b in bs {
+                                    let key = pack_pair(eid, b);
+                                    let eb_idx = match eb_to_idx.get(&key) {
+                                        Some(&idx) => idx,
+                                        None => {
+                                            let idx = eb_keys.len() as u32;
+                                            eb_to_idx.insert(key, idx);
+                                            eb_keys.push((eid, b));
+                                            reach_via_bits.push(vec![0u64; bitset_words]);
+                                            idx
+                                        }
+                                    };
+                                    if bit_test_and_set(
+                                        &mut reach_via_bits[eb_idx as usize],
+                                        v,
+                                        SRC_OTEL,
+                                    ) {
+                                        next_via.push((eb_idx, v, SRC_OTEL));
+                                    }
+                                }
+                            } else if bit_test_and_set(
+                                &mut reach_unguarded_bits[e_idx as usize],
+                                v,
+                                SRC_OTEL,
+                            ) {
+                                next_unguarded.push((e_idx, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+
+                // Expand reach_via_barrier (zero hashing!)
+                for &(eb_idx, u, src) in &delta_via {
+                    let bits = &mut reach_via_bits[eb_idx as usize];
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if bit_test_and_set(bits, v, src) {
+                                next_via.push((eb_idx, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if bit_test_and_set(bits, v, SRC_OTEL) {
+                                next_via.push((eb_idx, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+
+                std::mem::swap(&mut delta_any, &mut next_any);
+                next_any.clear();
+                std::mem::swap(&mut delta_unguarded, &mut next_unguarded);
+                next_unguarded.clear();
+                std::mem::swap(&mut delta_via, &mut next_via);
+                next_via.clear();
+            }
+
+            // Collect only nodes that actually carry sinks or opaque escapes for fast Stratum 2 projection!
+            let sink_nodes: Vec<u32> = sinks_by_node
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_empty())
+                .map(|(n, _)| n as u32)
+                .collect();
+            let escape_nodes: Vec<u32> = escapes_by_node
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_empty())
+                .map(|(n, _)| n as u32)
+                .collect();
+
+            #[inline]
+            fn bit_is_set(bits: &[u64], node_id: u32, src: u8) -> bool {
+                let bit = ((node_id as usize) << 1) | (src as usize);
+                bits.get(bit >> 6)
+                    .is_some_and(|w| (*w & (1u64 << (bit & 63))) != 0)
+            }
+
+            // Derive `reachable(e, s, src)` & `opaque_escape(e, site, src)`
+            for (e_idx, &eid) in active_entries.iter().enumerate() {
+                let any_bits = &reach_any_bits[e_idx];
+                let ung_bits = &reach_unguarded_bits[e_idx];
+
+                for &nid in &sink_nodes {
+                    let any_static = bit_is_set(any_bits, nid, SRC_STATIC);
+                    let any_otel = bit_is_set(any_bits, nid, SRC_OTEL);
+                    if any_static || any_otel {
+                        for &sid in &sinks_by_node[nid as usize] {
+                            if any_static {
+                                reachable_set.insert(pack_triple(eid, sid, SRC_STATIC));
+                            }
+                            if any_otel {
+                                reachable_set.insert(pack_triple(eid, sid, SRC_OTEL));
+                            }
+                        }
+                    }
+
+                    let ung_static = bit_is_set(ung_bits, nid, SRC_STATIC);
+                    let ung_otel = bit_is_set(ung_bits, nid, SRC_OTEL);
+                    if ung_static || ung_otel {
+                        for &sid in &sinks_by_node[nid as usize] {
+                            if ung_static {
+                                unguarded_set.insert(pack_triple(eid, sid, SRC_STATIC));
+                            }
+                            if ung_otel {
+                                unguarded_set.insert(pack_triple(eid, sid, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+
+                for &nid in &escape_nodes {
+                    let any_static = bit_is_set(any_bits, nid, SRC_STATIC);
+                    let any_otel = bit_is_set(any_bits, nid, SRC_OTEL);
+                    if any_static || any_otel {
+                        for &site_id in &escapes_by_node[nid as usize] {
+                            if any_static {
+                                escape_set.insert(pack_triple(eid, site_id, SRC_STATIC));
+                            }
+                            if any_otel {
+                                escape_set.insert(pack_triple(eid, site_id, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &(e, s, untrusted_bypass) in &observed_direct_ids {
+                reachable_set.insert(pack_triple(e, s, SRC_OTEL));
+                let entry_has_barrier = entry_intact_barriers
+                    .get(e as usize)
+                    .is_some_and(|v| !v.is_empty());
+                if untrusted_bypass || !entry_has_barrier {
+                    unguarded_set.insert(pack_triple(e, s, SRC_OTEL));
+                }
+            }
+
+            let mut has_unguarded_pair: HashSet<u64, FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(unguarded_set.len(), FxBuildHasher);
+            for &packed in &unguarded_set {
+                let (e, s, _) = unpack_triple(packed);
+                has_unguarded_pair.insert(pack_pair(e, s));
+            }
+
+            // Stratum 2: Stratified negation (`guarded_flow`)
+            for (eb_idx, &(eid, bid)) in eb_keys.iter().enumerate() {
+                let via_bits = &reach_via_bits[eb_idx];
+                for &nid in &sink_nodes {
+                    let via_static = bit_is_set(via_bits, nid, SRC_STATIC);
+                    let via_otel = bit_is_set(via_bits, nid, SRC_OTEL);
+                    if via_static || via_otel {
+                        for &sid in &sinks_by_node[nid as usize] {
+                            if !has_unguarded_pair.contains(&pack_pair(eid, sid)) {
+                                if via_static {
+                                    guarded_set.insert(pack_quad(eid, bid, sid, SRC_STATIC));
+                                }
+                                if via_otel {
+                                    guarded_set.insert(pack_quad(eid, bid, sid, SRC_OTEL));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for &(e, s, untrusted_bypass) in &observed_direct_ids {
+                if !untrusted_bypass && !has_unguarded_pair.contains(&pack_pair(e, s)) {
+                    if let Some(bs) = entry_intact_barriers.get(e as usize) {
+                        for &b in bs {
+                            guarded_set.insert(pack_quad(e, b, s, SRC_OTEL));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Ultra-large sparse symbol space fallback (> 16,384 symbols)
+            let est_cap = self.entry_handlers.len().saturating_mul(4);
+            let mut reach_any: HashSet<u64, FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(est_cap, FxBuildHasher);
+            let mut delta_any: Vec<(u32, u32, u8)> = Vec::with_capacity(self.entry_handlers.len());
+            let mut next_any: Vec<(u32, u32, u8)> = Vec::new();
+
+            let mut reach_unguarded: HashSet<u64, FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(est_cap, FxBuildHasher);
+            let mut delta_unguarded: Vec<(u32, u32, u8)> =
+                Vec::with_capacity(self.entry_handlers.len());
+            let mut next_unguarded: Vec<(u32, u32, u8)> = Vec::new();
+
+            let mut reach_via_barrier: HashSet<(u64, u64), FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(est_cap, FxBuildHasher);
+            let mut delta_via_barrier: Vec<(u32, u32, u32, u8)> = Vec::new();
+            let mut next_via_barrier: Vec<(u32, u32, u32, u8)> = Vec::new();
+
+            for (e, n) in &self.entry_handlers {
+                let (Some(eid), Some(nid)) = (sym.get(e.as_str()), sym.get(n.as_str())) else {
+                    continue;
+                };
+                if reach_any.insert(pack_triple(eid, nid, SRC_STATIC)) {
+                    delta_any.push((eid, nid, SRC_STATIC));
+                }
+                let e_barriers = entry_intact_barriers
+                    .get(eid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let n_barriers = node_intact_barriers
+                    .get(nid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if e_barriers.is_empty()
+                    && n_barriers.is_empty()
+                    && reach_unguarded.insert(pack_triple(eid, nid, SRC_STATIC))
+                {
+                    delta_unguarded.push((eid, nid, SRC_STATIC));
+                }
+                for &bid in e_barriers.iter().chain(n_barriers.iter()) {
+                    if reach_via_barrier.insert(pack_quad(eid, bid, nid, SRC_STATIC)) {
+                        delta_via_barrier.push((eid, bid, nid, SRC_STATIC));
+                    }
+                }
+            }
+
+            while !delta_any.is_empty()
+                || !delta_unguarded.is_empty()
+                || !delta_via_barrier.is_empty()
+            {
+                iterations += 1;
+                for &(e, u, src) in &delta_any {
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if reach_any.insert(pack_triple(e, v, src)) {
+                                next_any.push((e, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if reach_any.insert(pack_triple(e, v, SRC_OTEL)) {
+                                next_any.push((e, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+                for &(e, u, src) in &delta_unguarded {
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            let bs = node_intact_barriers
+                                .get(v as usize)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !bs.is_empty() {
+                                for &b in bs {
+                                    if reach_via_barrier.insert(pack_quad(e, b, v, src)) {
+                                        next_via_barrier.push((e, b, v, src));
+                                    }
+                                }
+                            } else if reach_unguarded.insert(pack_triple(e, v, src)) {
+                                next_unguarded.push((e, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            let bs = node_intact_barriers
+                                .get(v as usize)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !bs.is_empty() {
+                                for &b in bs {
+                                    if reach_via_barrier.insert(pack_quad(e, b, v, SRC_OTEL)) {
+                                        next_via_barrier.push((e, b, v, SRC_OTEL));
+                                    }
+                                }
+                            } else if reach_unguarded.insert(pack_triple(e, v, SRC_OTEL)) {
+                                next_unguarded.push((e, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+                for &(e, b, u, src) in &delta_via_barrier {
+                    if let Some(neighbors) = static_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if reach_via_barrier.insert(pack_quad(e, b, v, src)) {
+                                next_via_barrier.push((e, b, v, src));
+                            }
+                        }
+                    }
+                    if let Some(neighbors) = runtime_adj.get(u as usize) {
+                        for &v in neighbors {
+                            if reach_via_barrier.insert(pack_quad(e, b, v, SRC_OTEL)) {
+                                next_via_barrier.push((e, b, v, SRC_OTEL));
+                            }
+                        }
+                    }
+                }
+                std::mem::swap(&mut delta_any, &mut next_any);
+                next_any.clear();
+                std::mem::swap(&mut delta_unguarded, &mut next_unguarded);
+                next_unguarded.clear();
+                std::mem::swap(&mut delta_via_barrier, &mut next_via_barrier);
+                next_via_barrier.clear();
+            }
+
+            for &packed in &reach_any {
+                let (e, n, src) = unpack_triple(packed);
+                if let Some(sinks) = sinks_by_node.get(n as usize) {
+                    for &s in sinks {
+                        reachable_set.insert(pack_triple(e, s, src));
+                    }
+                }
+                if let Some(sites) = escapes_by_node.get(n as usize) {
+                    for &site in sites {
+                        escape_set.insert(pack_triple(e, site, src));
+                    }
+                }
+            }
+            for &packed in &reach_unguarded {
+                let (e, n, src) = unpack_triple(packed);
+                if let Some(sinks) = sinks_by_node.get(n as usize) {
+                    for &s in sinks {
+                        unguarded_set.insert(pack_triple(e, s, src));
+                    }
+                }
+            }
+            for &(e, s, untrusted_bypass) in &observed_direct_ids {
+                reachable_set.insert(pack_triple(e, s, SRC_OTEL));
+                let entry_has_barrier = entry_intact_barriers
+                    .get(e as usize)
+                    .is_some_and(|v| !v.is_empty());
+                if untrusted_bypass || !entry_has_barrier {
+                    unguarded_set.insert(pack_triple(e, s, SRC_OTEL));
+                }
+            }
+            let mut has_unguarded_pair: HashSet<u64, FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(unguarded_set.len(), FxBuildHasher);
+            for &packed in &unguarded_set {
+                let (e, s, _) = unpack_triple(packed);
+                has_unguarded_pair.insert(pack_pair(e, s));
+            }
+            for &packed in &reach_via_barrier {
+                let (e, b, n, src) = unpack_quad(packed);
+                if let Some(sinks) = sinks_by_node.get(n as usize) {
+                    for &s in sinks {
+                        if !has_unguarded_pair.contains(&pack_pair(e, s)) {
+                            guarded_set.insert(pack_quad(e, b, s, src));
+                        }
+                    }
+                }
+            }
+            for &(e, s, untrusted_bypass) in &observed_direct_ids {
+                if !untrusted_bypass && !has_unguarded_pair.contains(&pack_pair(e, s)) {
+                    if let Some(bs) = entry_intact_barriers.get(e as usize) {
+                        for &b in bs {
+                            guarded_set.insert(pack_quad(e, b, s, SRC_OTEL));
+                        }
+                    }
                 }
             }
         }
 
         // Derive `boundary_expansion(entry, sink, tier)`
-        let mut expansions: BTreeMap<(String, String), SinkTier> = BTreeMap::new();
-        for (e, s, _) in &unguarded_set {
-            let is_external = self
-                .entries
-                .get(e)
-                .is_some_and(|entry| entry.trust_zone == TRUST_ZONE_EXTERNAL_OR_MCP);
-            if !is_external {
+        let mut anchor_unguarded_ids: HashSet<u64, FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(self.anchor_unguarded.len(), FxBuildHasher);
+        for (e, s) in &self.anchor_unguarded {
+            if let (Some(eid), Some(sid)) = (sym.get(e.as_str()), sym.get(s.as_str())) {
+                anchor_unguarded_ids.insert(pack_pair(eid, sid));
+            }
+        }
+
+        let mut expansions_map: HashMap<(u32, u32), SinkTier, FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        for &packed in &unguarded_set {
+            let (e, s, _) = unpack_triple(packed);
+            if !is_external_entry.get(e as usize).copied().unwrap_or(false) {
                 continue;
             }
-            if self.anchor_unguarded.contains(&(e.clone(), s.clone())) {
+            if anchor_unguarded_ids.contains(&pack_pair(e, s)) {
                 continue;
             }
-            if let Some(sink) = self.sinks.get(s) {
-                if sink.tier.is_tier0() {
-                    expansions.insert((e.clone(), s.clone()), sink.tier);
+            if let Some(tier) = sink_tier_by_id.get(s as usize).copied().flatten() {
+                if tier.is_tier0() {
+                    expansions_map.insert((e, s), tier);
                 }
             }
         }
@@ -1001,46 +1473,84 @@ impl DatalogEngine {
         }
         barrier_mutations.sort();
 
+        // Because `sym` IDs are sorted in UTF-8 lexicographic order, sorting packed integers
+        // directly yields the exact same deterministic order as `BTreeSet` iteration (`v0.1.0`)
+        // with zero string comparisons!
+        let mut reachable_packed: Vec<u64> = reachable_set.into_iter().collect();
+        reachable_packed.sort_unstable();
+
+        let mut guarded_packed: Vec<(u64, u64)> = guarded_set.into_iter().collect();
+        guarded_packed.sort_unstable();
+
+        let mut unguarded_packed: Vec<u64> = unguarded_set.into_iter().collect();
+        unguarded_packed.sort_unstable();
+
+        let mut escape_packed: Vec<u64> = escape_set.into_iter().collect();
+        escape_packed.sort_unstable();
+
+        let mut expansions_vec: Vec<((u32, u32), SinkTier)> = expansions_map.into_iter().collect();
+        expansions_vec.sort_unstable_by_key(|&(pair, _)| pair);
+
+        let tag_to_flow = |src: u8| -> FlowSourceKind {
+            if src == SRC_STATIC {
+                FlowSourceKind::Static
+            } else {
+                FlowSourceKind::OtelRuntime
+            }
+        };
+
         DatalogResult {
             fixpoint_iterations: iterations,
-            reachable: reachable_set
+            reachable: reachable_packed
                 .into_iter()
-                .map(|(entry_id, sink_id, src)| ReachableFact {
-                    entry_id,
-                    sink_id,
-                    source_kind: src.into(),
+                .map(|p| {
+                    let (e, s, src) = unpack_triple(p);
+                    ReachableFact {
+                        entry_id: sym.resolve(e).to_string(),
+                        sink_id: sym.resolve(s).to_string(),
+                        source_kind: tag_to_flow(src),
+                    }
                 })
                 .collect(),
-            guarded_flows: guarded_set
+            guarded_flows: guarded_packed
                 .into_iter()
-                .map(|(entry_id, barrier_id, sink_id, src)| SbmGuardedFlow {
-                    entry_id,
-                    barrier_id,
-                    sink_id,
-                    source_kind: src.into(),
+                .map(|p| {
+                    let (e, b, s, src) = unpack_quad(p);
+                    SbmGuardedFlow {
+                        entry_id: sym.resolve(e).to_string(),
+                        barrier_id: sym.resolve(b).to_string(),
+                        sink_id: sym.resolve(s).to_string(),
+                        source_kind: tag_to_flow(src),
+                    }
                 })
                 .collect(),
-            unguarded_flows: unguarded_set
+            unguarded_flows: unguarded_packed
                 .into_iter()
-                .map(|(entry_id, sink_id, src)| SbmUnguardedFlow {
-                    entry_id,
-                    sink_id,
-                    source_kind: src.into(),
+                .map(|p| {
+                    let (e, s, src) = unpack_triple(p);
+                    SbmUnguardedFlow {
+                        entry_id: sym.resolve(e).to_string(),
+                        sink_id: sym.resolve(s).to_string(),
+                        source_kind: tag_to_flow(src),
+                    }
                 })
                 .collect(),
-            opaque_escapes: escape_set
+            opaque_escapes: escape_packed
                 .into_iter()
-                .map(|(entry_id, site_id, src)| OpaqueEscapeFact {
-                    entry_id,
-                    site_id,
-                    source_kind: src.into(),
+                .map(|p| {
+                    let (e, site, src) = unpack_triple(p);
+                    OpaqueEscapeFact {
+                        entry_id: sym.resolve(e).to_string(),
+                        site_id: sym.resolve(site).to_string(),
+                        source_kind: tag_to_flow(src),
+                    }
                 })
                 .collect(),
-            boundary_expansions: expansions
+            boundary_expansions: expansions_vec
                 .into_iter()
-                .map(|((entry_id, sink_id), tier)| BoundaryExpansionFact {
-                    entry_id,
-                    sink_id,
+                .map(|((e, s), tier)| BoundaryExpansionFact {
+                    entry_id: sym.resolve(e).to_string(),
+                    sink_id: sym.resolve(s).to_string(),
                     tier,
                 })
                 .collect(),
@@ -1216,17 +1726,128 @@ impl DatalogEngine {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SourceTag {
-    Static,
-    OtelRuntime,
+#[derive(Debug, Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
 }
 
-impl From<SourceTag> for FlowSourceKind {
-    fn from(value: SourceTag) -> Self {
-        match value {
-            SourceTag::Static => Self::Static,
-            SourceTag::OtelRuntime => Self::OtelRuntime,
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let mut chunk = [0u8; 8];
+            chunk.copy_from_slice(&bytes[..8]);
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let mut chunk = [0u8; 4];
+            chunk.copy_from_slice(&bytes[..4]);
+            self.add_to_hash(u64::from(u32::from_ne_bytes(chunk)));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let mut chunk = [0u8; 2];
+            chunk.copy_from_slice(&bytes[..2]);
+            self.add_to_hash(u64::from(u16::from_ne_bytes(chunk)));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher::default()
+    }
+}
+
+struct SymbolTable<'a> {
+    to_id: HashMap<&'a str, u32, FxBuildHasher>,
+    from_id: Vec<&'a str>,
+}
+
+impl<'a> SymbolTable<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            to_id: HashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+            from_id: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, s: &'a str) -> u32 {
+        if let Some(&id) = self.to_id.get(s) {
+            return id;
+        }
+        let id = self.from_id.len() as u32;
+        self.from_id.push(s);
+        self.to_id.insert(s, id);
+        id
+    }
+
+    #[inline]
+    fn get(&self, s: &str) -> Option<u32> {
+        self.to_id.get(s).copied()
+    }
+
+    #[inline]
+    fn resolve(&self, id: u32) -> &'a str {
+        self.from_id.get(id as usize).copied().unwrap_or("")
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.from_id.len()
+    }
+
+    fn sort_lexicographically(&mut self) {
+        self.from_id.sort_unstable();
+        self.to_id.clear();
+        for (idx, &s) in self.from_id.iter().enumerate() {
+            self.to_id.insert(s, idx as u32);
         }
     }
 }
@@ -1286,36 +1907,213 @@ fn infer_sink_tier_from_observed_edge(edge: &ObservedEdgeV1) -> SinkTier {
     }
 }
 
-fn format_tsv<'a>(rows: impl Iterator<Item = Vec<&'a str>>) -> String {
+/// Escapes a single Soufflé `.facts` TSV column value injectively (no raw `\t`, `\n`, `\r`, `\0`,
+/// or Unicode control characters).
+#[must_use]
+pub fn escape_souffle_tsv(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    write_escaped_tsv(&mut out, value);
+    out
+}
+
+fn write_escaped_tsv(out: &mut String, col: &str) {
     use std::fmt::Write as _;
 
+    for ch in col.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFF {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:x}}}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn format_tsv<'a>(rows: impl Iterator<Item = Vec<&'a str>>) -> String {
     let mut out = String::new();
     for cols in rows {
         for (idx, col) in cols.iter().enumerate() {
             if idx > 0 {
                 out.push('\t');
             }
-            for ch in col.chars() {
-                match ch {
-                    '\\' => out.push_str("\\\\"),
-                    '"' => out.push_str("\\\""),
-                    '\t' => out.push_str("\\t"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\0' => out.push_str("\\0"),
-                    c if c.is_control() => {
-                        let code = c as u32;
-                        if code <= 0xFF {
-                            let _ = write!(out, "\\x{code:02x}");
-                        } else {
-                            let _ = write!(out, "\\u{{{code:x}}}");
-                        }
-                    }
-                    c => out.push(c),
-                }
-            }
+            write_escaped_tsv(&mut out, col);
         }
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod sparse_parity_tests {
+    use super::*;
+
+    fn mk_entry(id: &str) -> SbmEntry {
+        SbmEntry {
+            id: id.to_string(),
+            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+            route: format!("POST /{id}"),
+            file: "src/api.rs".to_string(),
+        }
+    }
+
+    fn mk_barrier(id: &str, dig: &str) -> SbmBarrier {
+        SbmBarrier {
+            id: id.to_string(),
+            kind: "AUTHZ_MIDDLEWARE".to_string(),
+            ast_digest: format!("blake3:{dig:0<64}"),
+            policy_digest: format!("blake3:{dig:0<64}"),
+        }
+    }
+
+    fn mk_sink(id: &str, tier: SinkTier) -> SbmSink {
+        SbmSink {
+            id: id.to_string(),
+            tier,
+            resource: format!("res::{id}"),
+            iac_arn: String::new(),
+        }
+    }
+
+    #[test]
+    fn dense_and_sparse_solvers_produce_bit_identical_results_on_complex_cyclic_graph() {
+        let mut engine = DatalogEngine::new();
+        engine.add_entry(mk_entry("e_guarded"));
+        engine.add_entry(mk_entry("e_compromised"));
+        engine.add_entry(mk_entry("e_bypass_dual"));
+        engine.add_entry(mk_entry("e_direct_guarded"));
+        engine.add_entry(mk_entry("e_direct_untrusted"));
+
+        engine.add_barrier(mk_barrier("b_intact", "11"));
+        engine.add_barrier(mk_barrier("b_entry", "22"));
+        engine.add_barrier(mk_barrier("b_broken", "33"));
+        engine.mark_barrier_compromised("b_broken");
+
+        engine.add_sink(mk_sink("s_iam", SinkTier::Tier0Iam));
+        engine.add_sink(mk_sink("s_sec", SinkTier::Tier0Secret));
+        engine.add_sink(mk_sink("s_std", SinkTier::Tier1Standard));
+
+        // 1. Guarded cyclic chain: e_guarded -> n0 -> n1(b_intact) -> n2 -> n1 (cycle) & n2 -> s_iam
+        engine.add_entry_handler("e_guarded", "n0");
+        engine.add_call_edge("n0", "n1");
+        engine.add_node_barrier("n1", "b_intact");
+        engine.add_call_edge("n1", "n2");
+        engine.add_call_edge("n2", "n1");
+        engine.add_observed_call_edge("n2", "n3");
+        engine.add_node_sink("n2", "s_iam");
+        engine.add_node_sink("n3", "s_sec");
+        engine.add_node_opaque_escape("n3", "esc::eval_1");
+
+        // 2. Compromised barrier path: e_compromised -> c0(b_broken) -> c1 -> s_iam (must be UNGUARDED)
+        engine.add_entry_handler("e_compromised", "c0");
+        engine.add_node_barrier("c0", "b_broken");
+        engine.add_call_edge("c0", "c1");
+        engine.add_call_edge("c1", "c0");
+        engine.add_node_sink("c1", "s_iam");
+
+        // 3. Stratified negation: e_bypass_dual has BOTH guarded path (via b_intact) AND unguarded path to s_iam
+        //    -> must appear ONLY in unguarded_flows, NEVER in guarded_flows!
+        engine.add_entry_handler("e_bypass_dual", "d0");
+        engine.add_call_edge("d0", "n1"); // guarded route
+        engine.add_call_edge("d0", "d_raw");
+        engine.add_node_sink("d_raw", "s_iam");
+
+        // 4. Direct observed edges: guarded (untrusted_bypass=false) vs bypass (untrusted_bypass=true)
+        engine.add_entry_barrier("e_direct_guarded", "b_entry");
+        engine.add_entry_barrier("e_direct_untrusted", "b_entry");
+        engine.observed_direct_edges.insert((
+            "e_direct_guarded".to_string(),
+            "s_std".to_string(),
+            false,
+        ));
+        engine.observed_direct_edges.insert((
+            "e_direct_untrusted".to_string(),
+            "s_sec".to_string(),
+            true,
+        ));
+
+        let dense = engine.evaluate_with_dense_threshold(16_384);
+        let sparse = engine.evaluate_with_dense_threshold(0);
+
+        assert_eq!(dense, sparse, "dense and sparse Datalog solvers diverged");
+        // Sanity check stratified negation & compromised barrier semantics
+        assert!(sparse
+            .guarded_flows
+            .iter()
+            .any(|g| g.entry_id == "e_guarded" && g.sink_id == "s_iam"));
+        assert!(sparse
+            .unguarded_flows
+            .iter()
+            .any(|u| u.entry_id == "e_compromised" && u.sink_id == "s_iam"));
+        assert!(sparse
+            .unguarded_flows
+            .iter()
+            .any(|u| u.entry_id == "e_bypass_dual" && u.sink_id == "s_iam"));
+        assert!(!sparse
+            .guarded_flows
+            .iter()
+            .any(|g| g.entry_id == "e_bypass_dual" && g.sink_id == "s_iam"));
+        assert!(sparse
+            .guarded_flows
+            .iter()
+            .any(|g| g.entry_id == "e_direct_guarded" && g.sink_id == "s_std"));
+        assert!(sparse
+            .unguarded_flows
+            .iter()
+            .any(|u| u.entry_id == "e_direct_untrusted" && u.sink_id == "s_sec"));
+    }
+
+    #[test]
+    fn sparse_fallback_triggers_and_converges_above_16384_symbols() {
+        let mut engine = DatalogEngine::new();
+        engine.add_entry(mk_entry("e_large_g"));
+        engine.add_entry(mk_entry("e_large_u"));
+        engine.add_barrier(mk_barrier("b_large", "aa"));
+        engine.add_sink(mk_sink("s_large", SinkTier::Tier0Iam));
+
+        // Guarded chain of 5 hops + cycle
+        engine.add_entry_handler("e_large_g", "g_0");
+        engine.add_node_barrier("g_1", "b_large");
+        for i in 0..4 {
+            engine.add_call_edge(format!("g_{i}"), format!("g_{}", i + 1));
+        }
+        engine.add_call_edge("g_4", "g_1");
+        engine.add_node_sink("g_4", "s_large");
+
+        // Unguarded chain of 4 hops
+        engine.add_entry_handler("e_large_u", "u_0");
+        for i in 0..3 {
+            engine.add_call_edge(format!("u_{i}"), format!("u_{}", i + 1));
+        }
+        engine.add_node_sink("u_3", "s_large");
+
+        // Populate > 16,500 symbols so public `evaluate()` enters the sparse (> 16,384) branch!
+        for i in 0..16_600u32 {
+            engine.add_call_edge(format!("pad_a_{i}"), format!("pad_b_{i}"));
+        }
+
+        let res = engine.evaluate();
+        assert!(res
+            .guarded_flows
+            .iter()
+            .any(|g| g.entry_id == "e_large_g" && g.sink_id == "s_large"));
+        assert!(res
+            .unguarded_flows
+            .iter()
+            .any(|u| u.entry_id == "e_large_u" && u.sink_id == "s_large"));
+        assert!(!res
+            .unguarded_flows
+            .iter()
+            .any(|u| u.entry_id == "e_large_g" && u.sink_id == "s_large"));
+    }
 }

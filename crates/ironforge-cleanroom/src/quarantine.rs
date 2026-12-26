@@ -15,15 +15,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value as YamlValue;
-use walkdir::WalkDir;
 
-use crate::error::{
-    ensure_repo_dir, normalize_rel_path, read_to_string_checked, should_skip_dir, CleanroomError,
-    Severity, MAX_CLEANROOM_FILE_BYTES, MAX_CLEANROOM_WALK_FILES,
-};
+use crate::error::{read_to_string_checked, CleanroomError, Severity, MAX_CLEANROOM_FILE_BYTES};
+use crate::repo_index::{CleanroomRepoIndex, IndexedCiFile};
 
 /// Specific Two-Plane CI Quarantine audit rule identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -216,15 +215,41 @@ fn untrusted_env_var_regex() -> Option<&'static Regex> {
     .as_ref()
 }
 
-fn find_line_containing(lines: &[&str], needle: &str, start_line: usize) -> usize {
+fn sensitive_secret_markers_ac() -> Option<&'static AhoCorasick> {
+    static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(SENSITIVE_SECRET_MARKERS)
+            .ok()
+    })
+    .as_ref()
+}
+
+fn untrusted_gha_expr_ac() -> Option<&'static AhoCorasick> {
+    static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(UNTRUSTED_GHA_EXPRESSIONS)
+            .ok()
+    })
+    .as_ref()
+}
+
+fn find_line_containing(lower_lines: &[String], needle: &str, start_line: usize) -> usize {
     let needle_lower = needle.to_ascii_lowercase();
-    for (idx, line) in lines.iter().enumerate().skip(start_line.saturating_sub(1)) {
-        if line.to_ascii_lowercase().contains(&needle_lower) {
+    for (idx, line) in lower_lines
+        .iter()
+        .enumerate()
+        .skip(start_line.saturating_sub(1))
+    {
+        if line.contains(&needle_lower) {
             return idx + 1;
         }
     }
-    for (idx, line) in lines.iter().enumerate() {
-        if line.to_ascii_lowercase().contains(&needle_lower) {
+    for (idx, line) in lower_lines.iter().enumerate() {
+        if line.contains(&needle_lower) {
             return idx + 1;
         }
     }
@@ -299,11 +324,15 @@ fn find_untrusted_expressions(text: &str) -> Vec<String> {
         for caps in re.captures_iter(text) {
             if let Some(expr_m) = caps.get(1) {
                 let expr = expr_m.as_str().trim();
-                let lower = expr.to_ascii_lowercase();
-                if UNTRUSTED_GHA_EXPRESSIONS
-                    .iter()
-                    .any(|pat| lower.contains(pat))
-                {
+                let is_untrusted = if let Some(ac) = untrusted_gha_expr_ac() {
+                    ac.is_match(expr)
+                } else {
+                    let lower = expr.to_ascii_lowercase();
+                    UNTRUSTED_GHA_EXPRESSIONS
+                        .iter()
+                        .any(|pat| lower.contains(pat))
+                };
+                if is_untrusted {
                     matches.push(expr.to_string());
                 }
             }
@@ -378,11 +407,11 @@ fn check_broad_permissions(perm_val: &YamlValue) -> Option<String> {
     None
 }
 
-fn collect_yaml_strings(root: &YamlValue, out: &mut Vec<String>) {
+fn collect_yaml_strings<'a>(root: &'a YamlValue, out: &mut Vec<&'a str>) {
     let mut stack = vec![root];
     while let Some(val) = stack.pop() {
         match val {
-            YamlValue::String(s) => out.push(s.clone()),
+            YamlValue::String(s) => out.push(s.as_str()),
             YamlValue::Sequence(seq) => {
                 for item in seq.iter().rev() {
                     stack.push(item);
@@ -391,7 +420,7 @@ fn collect_yaml_strings(root: &YamlValue, out: &mut Vec<String>) {
             YamlValue::Mapping(map) => {
                 for (k, v) in map {
                     if let Some(ks) = k.as_str() {
-                        out.push(ks.to_string());
+                        out.push(ks);
                     }
                     stack.push(v);
                 }
@@ -428,6 +457,7 @@ pub fn audit_workflow_yaml(
         source,
     })?;
     let lines: Vec<&str> = content.lines().collect();
+    let lower_lines: Vec<String> = lines.iter().map(|l| l.to_ascii_lowercase()).collect();
     let mut findings = Vec::new();
 
     let triggers = extract_workflow_triggers(&doc);
@@ -439,7 +469,7 @@ pub fn audit_workflow_yaml(
 
     let root_map = doc.as_mapping();
     let mut wf_tainted_env: BTreeSet<String> = BTreeSet::new();
-    let mut wf_env_strings: Vec<String> = Vec::new();
+    let mut wf_env_strings: Vec<&str> = Vec::new();
     if let Some(wf_env) = root_map.and_then(|m| m.get(YamlValue::String("env".to_string()))) {
         collect_yaml_strings(wf_env, &mut wf_env_strings);
         if let Some(env_map) = wf_env.as_mapping() {
@@ -458,7 +488,7 @@ pub fn audit_workflow_yaml(
 
     if let Some(ref perm_desc) = wf_broad_perms {
         if has_untrusted_trigger {
-            let line = find_line_containing(&lines, "permissions", 1);
+            let line = find_line_containing(&lower_lines, "permissions", 1);
             findings.push(QuarantineFinding {
                 rule_id: QuarantineRuleId::WriteAllPermissionsInUntrustedWorkflow,
                 severity: if perm_desc.contains("write-all") || has_pr_target {
@@ -483,6 +513,7 @@ pub fn audit_workflow_yaml(
         .and_then(YamlValue::as_mapping);
 
     if let Some(jobs) = jobs_map {
+        let mut all_job_strings: Vec<&str> = Vec::new();
         for (job_key, job_val) in jobs {
             let job_name = job_key.as_str().unwrap_or("<unnamed>").to_string();
             let job_line = find_job_line(&lines, &job_name);
@@ -490,10 +521,10 @@ pub fn audit_workflow_yaml(
                 continue;
             };
 
-            let mut all_job_strings = Vec::new();
+            all_job_strings.clear();
             collect_yaml_strings(job_val, &mut all_job_strings);
             let job_is_ai =
-                is_ai_agent_text(&job_name) || all_job_strings.iter().any(|s| is_ai_agent_text(s));
+                is_ai_agent_text(&job_name) || all_job_strings.iter().any(|&s| is_ai_agent_text(s));
             let is_plane_a_untrusted = has_untrusted_trigger || job_is_ai;
 
             // Track env vars bound to untrusted GitHub event expressions (workflow + job scope).
@@ -517,7 +548,7 @@ pub fn audit_workflow_yaml(
                 .and_then(check_broad_permissions);
             if let Some(ref perm_desc) = job_broad_perms {
                 if is_plane_a_untrusted {
-                    let line = find_line_containing(&lines, "permissions", job_line);
+                    let line = find_line_containing(&lower_lines, "permissions", job_line);
                     findings.push(QuarantineFinding {
                         rule_id: QuarantineRuleId::WriteAllPermissionsInUntrustedWorkflow,
                         severity: if perm_desc.contains("write-all") || job_is_ai || has_pr_target {
@@ -547,7 +578,7 @@ pub fn audit_workflow_yaml(
                     .and_then(YamlValue::as_str)
                     .is_some_and(|s| s.eq_ignore_ascii_case("inherit"))
                 {
-                    let line = find_line_containing(&lines, "secrets:", job_line);
+                    let line = find_line_containing(&lower_lines, "secrets:", job_line);
                     findings.push(QuarantineFinding {
                         rule_id: QuarantineRuleId::SecretsInPlaneAJob,
                         severity: Severity::Critical,
@@ -563,7 +594,7 @@ pub fn audit_workflow_yaml(
                 }
 
                 let mut seen_secrets = BTreeSet::new();
-                for s in wf_env_strings.iter().chain(all_job_strings.iter()) {
+                for &s in wf_env_strings.iter().chain(all_job_strings.iter()) {
                     if let Some(re) = secrets_expr_regex() {
                         for caps in re.captures_iter(s) {
                             if let Some(sec_name) = caps.get(1).map(|m| m.as_str()) {
@@ -573,7 +604,8 @@ pub fn audit_workflow_yaml(
                                     && seen_secrets.insert(sec_name.to_ascii_uppercase())
                                 {
                                     let needle = format!("secrets.{sec_name}");
-                                    let line = find_line_containing(&lines, &needle, job_line);
+                                    let line =
+                                        find_line_containing(&lower_lines, &needle, job_line);
                                     findings.push(QuarantineFinding {
                                         rule_id: QuarantineRuleId::SecretsInPlaneAJob,
                                         severity: Severity::Critical,
@@ -591,21 +623,27 @@ pub fn audit_workflow_yaml(
                         }
                     }
                     // Also check explicit sensitive secret env variable references (`NPM_TOKEN`, `AWS_*`).
-                    for marker in SENSITIVE_SECRET_MARKERS {
-                        if s.contains(marker) && seen_secrets.insert((*marker).to_string()) {
-                            let line = find_line_containing(&lines, marker, job_line);
-                            findings.push(QuarantineFinding {
-                                rule_id: QuarantineRuleId::SecretsInPlaneAJob,
-                                severity: Severity::Critical,
-                                file: file.to_string(),
-                                line,
-                                job_name: Some(job_name.clone()),
-                                message: format!(
-                                    "Sensitive credential `{marker}` referenced inside Plane-A untrusted/cognitive job `{job_name}`"
-                                ),
-                                evidence: (*marker).to_string(),
-                                remediation: "Strip release/cloud credentials from Plane-A jobs and broker LLM access via keyless SPIFFE proxy".to_string(),
-                            });
+                    if let Some(ac) = sensitive_secret_markers_ac() {
+                        for m in ac.find_overlapping_iter(s) {
+                            if let Some(&marker) =
+                                SENSITIVE_SECRET_MARKERS.get(m.pattern().as_usize())
+                            {
+                                if seen_secrets.insert(marker.to_string()) {
+                                    let line = find_line_containing(&lower_lines, marker, job_line);
+                                    findings.push(QuarantineFinding {
+                                        rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                                        severity: Severity::Critical,
+                                        file: file.to_string(),
+                                        line,
+                                        job_name: Some(job_name.clone()),
+                                        message: format!(
+                                            "Sensitive credential `{marker}` referenced inside Plane-A untrusted/cognitive job `{job_name}`"
+                                        ),
+                                        evidence: marker.to_string(),
+                                        remediation: "Strip release/cloud credentials from Plane-A jobs and broker LLM access via keyless SPIFFE proxy".to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -669,7 +707,7 @@ pub fn audit_workflow_yaml(
                             || ref_lower.contains("github.event.pull_request.number")
                             || ref_lower.contains("github.event.issue.number")
                         {
-                            let line = find_line_containing(&lines, ref_val, job_line);
+                            let line = find_line_containing(&lower_lines, ref_val, job_line);
                             findings.push(QuarantineFinding {
                                 rule_id: QuarantineRuleId::PullRequestTargetUntrustedCheckout,
                                 severity: Severity::Critical,
@@ -714,7 +752,7 @@ pub fn audit_workflow_yaml(
                     });
                     if is_cache_write_action || has_setup_cache {
                         let needle = if !uses.is_empty() { uses } else { "cache" };
-                        let line = find_line_containing(&lines, needle, job_line);
+                        let line = find_line_containing(&lower_lines, needle, job_line);
                         findings.push(QuarantineFinding {
                             rule_id: QuarantineRuleId::SharedCachePoisoning,
                             severity: if has_pr_target || job_is_ai {
@@ -740,7 +778,7 @@ pub fn audit_workflow_yaml(
                     untrusted_exprs
                         .extend(find_tainted_env_expressions(run_cmd, &step_tainted_env));
                     for expr in &untrusted_exprs {
-                        let line = find_line_containing(&lines, expr, job_line);
+                        let line = find_line_containing(&lower_lines, expr, job_line);
                         if step_is_ai || job_is_ai {
                             findings.push(QuarantineFinding {
                                 rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
@@ -776,7 +814,7 @@ pub fn audit_workflow_yaml(
                             let dollar_var = format!("${var}");
                             let braced_var = format!("${{{var}}}");
                             if run_cmd.contains(&dollar_var) || run_cmd.contains(&braced_var) {
-                                let line = find_line_containing(&lines, var, job_line);
+                                let line = find_line_containing(&lower_lines, var, job_line);
                                 findings.push(QuarantineFinding {
                                     rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
                                     severity: Severity::Critical,
@@ -796,7 +834,7 @@ pub fn audit_workflow_yaml(
                     // Remote pipe-to-shell inside CI `run:`.
                     if let Some(re) = pipe_to_shell_regex() {
                         for m in re.find_iter(run_cmd) {
-                            let line = find_line_containing(&lines, m.as_str(), job_line);
+                            let line = find_line_containing(&lower_lines, m.as_str(), job_line);
                             findings.push(QuarantineFinding {
                                 rule_id: QuarantineRuleId::RemoteScriptPipeExecution,
                                 severity: Severity::Critical,
@@ -822,7 +860,7 @@ pub fn audit_workflow_yaml(
                         untrusted_exprs
                             .extend(find_tainted_env_expressions(val, &step_tainted_env));
                         for expr in untrusted_exprs {
-                            let line = find_line_containing(&lines, &expr, job_line);
+                            let line = find_line_containing(&lower_lines, &expr, job_line);
                             if step_is_ai || key_lower.contains("prompt") {
                                 findings.push(QuarantineFinding {
                                     rule_id: QuarantineRuleId::UntrustedExpressionInAiAgent,
@@ -978,21 +1016,22 @@ pub fn audit_makefile_or_script(file: &str, content: &str) -> Vec<QuarantineFind
         }
 
         if file_uses_ai_agent {
-            for marker in SENSITIVE_SECRET_MARKERS {
-                if trimmed.contains(marker) {
-                    findings.push(QuarantineFinding {
-                        rule_id: QuarantineRuleId::SecretsInPlaneAJob,
-                        severity: Severity::Critical,
-                        file: file.to_string(),
-                        line: line_no,
-                        job_name: None,
-                        message: format!(
-                            "Sensitive credential `{marker}` present in CI/build script that invokes an AI coding agent"
-                        ),
-                        evidence: trimmed.chars().take(100).collect(),
-                        remediation: "Separate Plane-A AI execution from Plane-B secret-bearing build/publish scripts".to_string(),
-                    });
-                    break;
+            if let Some(ac) = sensitive_secret_markers_ac() {
+                if let Some(m) = ac.find(trimmed) {
+                    if let Some(&marker) = SENSITIVE_SECRET_MARKERS.get(m.pattern().as_usize()) {
+                        findings.push(QuarantineFinding {
+                            rule_id: QuarantineRuleId::SecretsInPlaneAJob,
+                            severity: Severity::Critical,
+                            file: file.to_string(),
+                            line: line_no,
+                            job_name: None,
+                            message: format!(
+                                "Sensitive credential `{marker}` present in CI/build script that invokes an AI coding agent"
+                            ),
+                            evidence: trimmed.chars().take(100).collect(),
+                            remediation: "Separate Plane-A AI execution from Plane-B secret-bearing build/publish scripts".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1002,7 +1041,7 @@ pub fn audit_makefile_or_script(file: &str, content: &str) -> Vec<QuarantineFind
     findings
 }
 
-fn classify_ci_file(rel_path: &str) -> Option<CiFileKind> {
+pub(crate) fn classify_ci_file(rel_path: &str) -> Option<CiFileKind> {
     let lower = rel_path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
@@ -1031,7 +1070,7 @@ fn classify_ci_file(rel_path: &str) -> Option<CiFileKind> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CiFileKind {
+pub(crate) enum CiFileKind {
     GithubWorkflow,
     Dockerfile,
     MakefileOrScript,
@@ -1048,81 +1087,45 @@ fn sort_findings(findings: &mut [QuarantineFinding]) {
     });
 }
 
-/// Walks `repo_root` and audits all GitHub Actions workflows, Dockerfiles, Makefiles,
-/// and CI shell scripts for Two-Plane Quarantine violations.
-pub fn audit_repo_ci(repo_root: &Path) -> Result<QuarantineReport, CleanroomError> {
-    ensure_repo_dir(repo_root)?;
+fn audit_indexed_ci_file(
+    entry: &IndexedCiFile,
+) -> Result<(String, Vec<QuarantineFinding>), CleanroomError> {
+    let content = read_to_string_checked(&entry.abs_path)?;
+    let findings = match entry.kind {
+        CiFileKind::GithubWorkflow => audit_workflow_yaml(&entry.rel_path, &content)?,
+        CiFileKind::Dockerfile => audit_dockerfile(&entry.rel_path, &content),
+        CiFileKind::MakefileOrScript => audit_makefile_or_script(&entry.rel_path, &content),
+    };
+    Ok((entry.rel_path.clone(), findings))
+}
 
-    let mut targets: Vec<(String, PathBuf, CiFileKind)> = Vec::new();
-    let mut visited_files: usize = 0;
-    for entry in WalkDir::new(repo_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_symlink() {
-                return false;
-            }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !should_skip_dir(&name);
-            }
-            true
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let path = err.path().unwrap_or(repo_root).to_path_buf();
-                if let Some(io_err) = err.into_io_error() {
-                    return Err(CleanroomError::Io {
-                        path,
-                        source: io_err,
-                    });
-                }
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
+/// Audits all CI/build files previously classified by [`CleanroomRepoIndex`] in parallel,
+/// returning a deterministic [`QuarantineReport`].
+pub fn audit_repo_ci_with_index(
+    index: &CleanroomRepoIndex,
+) -> Result<QuarantineReport, CleanroomError> {
+    let targets = index.ci_files();
+    let per_file: Vec<(String, Vec<QuarantineFinding>)> = if targets.len() <= 1 {
+        let mut out = Vec::with_capacity(targets.len());
+        for entry in targets {
+            out.push(audit_indexed_ci_file(entry)?);
         }
-        visited_files += 1;
-        if visited_files > MAX_CLEANROOM_WALK_FILES {
-            return Err(CleanroomError::InvalidPath(format!(
-                "repository walk exceeded cleanroom file cap ({MAX_CLEANROOM_WALK_FILES})"
-            )));
-        }
-        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
-            let rel_str = normalize_rel_path(rel);
-            if let Some(kind) = classify_ci_file(&rel_str) {
-                targets.push((rel_str, entry.path().to_path_buf(), kind));
-            }
-        }
-    }
+        out
+    } else {
+        targets
+            .par_iter()
+            .map(audit_indexed_ci_file)
+            .collect::<Result<Vec<_>, CleanroomError>>()?
+    };
 
-    targets.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut scanned_files = Vec::with_capacity(targets.len());
+    let mut scanned_files = Vec::with_capacity(per_file.len());
     let mut findings = Vec::new();
-
-    for (rel_str, full_path, kind) in targets {
-        let content = read_to_string_checked(&full_path)?;
-        scanned_files.push(rel_str.clone());
-        match kind {
-            CiFileKind::GithubWorkflow => {
-                findings.extend(audit_workflow_yaml(&rel_str, &content)?);
-            }
-            CiFileKind::Dockerfile => {
-                findings.extend(audit_dockerfile(&rel_str, &content));
-            }
-            CiFileKind::MakefileOrScript => {
-                findings.extend(audit_makefile_or_script(&rel_str, &content));
-            }
-        }
+    for (rel_str, file_findings) in per_file {
+        scanned_files.push(rel_str);
+        findings.extend(file_findings);
     }
 
+    scanned_files.sort();
     sort_findings(&mut findings);
 
     Ok(QuarantineReport {
@@ -1130,4 +1133,11 @@ pub fn audit_repo_ci(repo_root: &Path) -> Result<QuarantineReport, CleanroomErro
         clean: findings.is_empty(),
         findings,
     })
+}
+
+/// Walks `repo_root` and audits all GitHub Actions workflows, Dockerfiles, Makefiles,
+/// and CI shell scripts for Two-Plane Quarantine violations.
+pub fn audit_repo_ci(repo_root: &Path) -> Result<QuarantineReport, CleanroomError> {
+    let index = CleanroomRepoIndex::walk(repo_root, &[], &[])?;
+    audit_repo_ci_with_index(&index)
 }

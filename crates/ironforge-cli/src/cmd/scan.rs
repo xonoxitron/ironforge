@@ -1,4 +1,9 @@
 //! `ironforge scan` — Gate 2 Brownfield Polyglot `SBM/v1` + Cumulative N-PR Datalog Ledger.
+//!
+//! Supports direct repository scanning, explicit `--anchor` / `--anchor-repo` delta checks,
+//! live Git-history multi-commit window reconstruction (`--git-window <base>..HEAD`,
+//! `--git-anchor-days <days>`, `--git-blame-commits`), declarative `ironforge.toml`, and
+//! OASIS SARIF 2.1.0 export (`--format sarif` / `--sarif <path>`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,14 +15,18 @@ use clap::Args;
 use intentseal_verify::IntentSealV1;
 use ironforge_ledger::{
     apply_waiver_and_advance_anchor, auto_probe_mutated_barriers, evaluate_cumulative_delta,
-    extract_predicate_from_barrier_source, extract_repository, run_boundary_probes,
-    scan_repository, AnchorState, BarrierProbeReport, CumulativeDeltaReport, DeltaPolicy,
-    DeltaVerdict, ExtractOptions, LedgerScanOptions, RouteProbeSpec, WaiverVerifyOptions,
+    extract_predicate_from_barrier_source, extract_repository, probe_all_extracted_barriers,
+    reevaluate_with_compromised_barriers, resolve_git_anchor_days, run_boundary_probes,
+    scan_git_window, scan_git_window_with_waiver, scan_repository, AnchorState, BarrierProbeReport,
+    CommitBlameAttribution, CumulativeDeltaReport, DeltaVerdict, GitWindowOptions, RouteProbeSpec,
+    WaiverVerifyOptions,
 };
 use ironforge_protocol::{parse_observed_edges, SbmManifestV1};
 use serde::Serialize;
 
+use crate::config::load_ironforge_config;
 use crate::keys;
+use crate::sarif::{scan_to_sarif, write_sarif_file, OutputFormat};
 use crate::theme;
 
 /// CLI arguments for `ironforge scan`.
@@ -34,6 +43,29 @@ pub struct ScanArgs {
     /// Optional anchor repository checkout enabling differential anchor-vs-candidate barrier probes.
     #[arg(long)]
     pub anchor_repo: Option<PathBuf>,
+
+    /// Live Git commit range `<base_ref>..<head_ref>` (e.g. `main..HEAD`, `HEAD~5..HEAD`) reconstructing
+    /// $C_{\text{anchor}}$ in memory via `git ls-tree` + `cat-file --batch` (zero temp files).
+    #[arg(long, conflicts_with_all = ["anchor", "anchor_repo", "git_anchor_days"])]
+    pub git_window: Option<String>,
+
+    /// Convenience lookback window in days resolving `base_ref = git rev-list -n 1 --before="<N> days ago" HEAD`.
+    #[arg(long, conflicts_with_all = ["anchor", "anchor_repo", "git_window"])]
+    pub git_anchor_days: Option<u32>,
+
+    /// When scanning `--git-window <base>..HEAD` (or `--git-anchor-days`), scan the live working tree
+    /// instead of the committed `HEAD` snapshot.
+    #[arg(long)]
+    pub git_window_worktree: bool,
+
+    /// When a cumulative violation is detected in `--git-window` / `--git-anchor-days`, walk up to 64
+    /// commits to attribute which commit introduced dormant Tier-0 sinks vs stitched the final flow.
+    #[arg(long)]
+    pub git_blame_commits: bool,
+
+    /// Optional explicit path to `ironforge.toml` declarative configuration.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
 
     /// Path to `BULKHEAD` `ObservedEdgeV1` NDJSON (or JSON array) telemetry to stitch into Datalog.
     #[arg(long)]
@@ -74,6 +106,14 @@ pub struct ScanArgs {
     /// Rolling lookback label for diagnostic reporting.
     #[arg(long, default_value = "30d")]
     pub window: String,
+
+    /// Output format on stdout (`human`, `json`, or `sarif`).
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// Write OASIS SARIF 2.1.0 JSON report to this file path (in addition to stdout rendering).
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +124,17 @@ struct WaiverSummaryJson {
     previous_anchor_sha: String,
     new_anchor_sha: String,
     signing_payload_digest: String,
+}
+
+#[derive(Debug, Serialize)]
+struct GitWindowSummaryJson {
+    range_spec: String,
+    base_commit_sha: String,
+    head_commit_sha: String,
+    scanned_worktree: bool,
+    blame_commits_inspected: usize,
+    blame_truncated: bool,
+    commit_attributions: Vec<CommitBlameAttribution>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +160,8 @@ struct ScanOutputJson {
     souffle_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     out_sbm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_window: Option<GitWindowSummaryJson>,
     barrier_probes: Vec<BarrierProbeReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cumulative_delta: Option<CumulativeDeltaReport>,
@@ -121,7 +174,14 @@ struct ScanOutputJson {
 /// Executes `ironforge scan` and returns exit code (`0` on pass/waived, `1` on violation).
 pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
     let start = Instant::now();
-    let commit_sha = keys::resolve_commit_sha(&args.path, args.commit_sha.as_deref());
+    let out_fmt = OutputFormat::resolve(args.format, json_mode);
+    let loaded_cfg = load_ironforge_config(&args.path, args.config.as_deref())?;
+    let effective_repo_uri = args
+        .repo_uri
+        .clone()
+        .or_else(|| loaded_cfg.config.repo.uri.clone());
+    let delta_policy = loaded_cfg.to_delta_policy();
+    let include_passing_probes = loaded_cfg.config.sarif.include_passing_probes;
 
     // 1. Optional BULKHEAD ObservedEdgeV1 NDJSON / JSON array ingestion (bounded read).
     let observed_edges = if let Some(ref edge_path) = args.observed_edges {
@@ -141,95 +201,41 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         Vec::new()
     };
     let observed_count = observed_edges.len();
+    let scan_opts = loaded_cfg.to_ledger_scan_options(observed_edges);
 
-    // 2. Run Gate 2 polyglot extraction + clone fingerprinting + fixed-point Datalog evaluation.
-    let scan_opts = LedgerScanOptions {
-        observed_edges,
-        ..LedgerScanOptions::default()
-    };
-    let mut report = scan_repository(&args.path, &commit_sha, &scan_opts)
-        .with_context(|| format!("Gate 2 SBM/v1 scan failed on `{}`", args.path.display()))?;
-
-    // 3. Run behavioral boundary probes (differential against anchor or standalone on barriers).
-    let anchor_state = if let Some(ref anchor_path) = args.anchor {
-        Some(load_anchor_state(anchor_path, args.repo_uri.clone())?)
+    // 2. Branch: Live Git-History Multi-Commit Window Scanner vs standard disk scan.
+    let git_range_spec = if let Some(ref spec) = args.git_window {
+        Some(spec.clone())
+    } else if let Some(days) = args.git_anchor_days {
+        let base_sha = resolve_git_anchor_days(&args.path, days).with_context(|| {
+            format!(
+                "failed to resolve --git-anchor-days {days} in `{}`",
+                args.path.display()
+            )
+        })?;
+        Some(format!("{base_sha}..HEAD"))
     } else {
         None
     };
 
-    let probe_reports = if let Some(ref anchor) = anchor_state {
-        if let Some(ref anchor_repo) = args.anchor_repo {
-            let anchor_graph = extract_repository(
-                anchor_repo,
-                anchor.anchor_commit_sha.clone(),
-                &ExtractOptions::default(),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract anchor repository `{}` for differential probes",
-                    anchor_repo.display()
-                )
-            })?;
-            auto_probe_mutated_barriers(&anchor_graph, &report.graph)
-        } else {
-            probe_mutated_barriers_vs_anchor(anchor, &report.graph)
-        }
-    } else {
-        probe_all_extracted_barriers(&report.graph)
-    };
+    let (
+        commit_sha,
+        window_label,
+        report,
+        probe_reports,
+        delta_report,
+        waiver_summary,
+        git_window_summary,
+    ) = if let Some(range_spec) = git_range_spec {
+        let gw_opts = GitWindowOptions {
+            scan: scan_opts,
+            delta_policy,
+            repo_uri: effective_repo_uri.clone(),
+            use_worktree: args.git_window_worktree,
+            blame_commits: args.git_blame_commits,
+        };
 
-    // If any probed barrier failed with privilege-escalation regression, mark it compromised
-    // and re-run Datalog if needed so unguarded flows accurately reflect the broken barrier.
-    let compromised: Vec<String> = probe_reports
-        .iter()
-        .filter(|p| !p.passed && p.privilege_escalation_count > 0)
-        .map(|p| p.barrier_id.clone())
-        .collect();
-    if !compromised.is_empty() {
-        let mut rerun_opts = scan_opts;
-        rerun_opts.compromised_barriers = compromised;
-        report = scan_repository(&args.path, &commit_sha, &rerun_opts)
-            .context("Gate 2 re-evaluation with compromised barriers failed")?;
-    }
-
-    // 4. Optional Soufflé .dl + .facts export and SBM/v1 JSON output.
-    if let Some(ref souffle_dir) = args.export_souffle {
-        report
-            .souffle_export
-            .write_to_dir(souffle_dir)
-            .with_context(|| {
-                format!(
-                    "failed to export Soufflé program & facts to `{}`",
-                    souffle_dir.display()
-                )
-            })?;
-    }
-    if let Some(ref out_sbm) = args.out_sbm {
-        if let Some(parent) = out_sbm.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let sbm_json = serde_json::to_string_pretty(&report.manifest)?;
-        fs::write(out_sbm, format!("{sbm_json}\n")).with_context(|| {
-            format!("failed to write SBM/v1 manifest to `{}`", out_sbm.display())
-        })?;
-    }
-
-    // 5. Optional cumulative N-PR delta evaluation + IntentSeal/v1 FROST waiver advancement.
-    let mut delta_report: Option<CumulativeDeltaReport> = None;
-    let mut waiver_summary: Option<WaiverSummaryJson> = None;
-
-    if let Some(ref anchor) = anchor_state {
-        let delta = evaluate_cumulative_delta(
-            anchor,
-            &report.manifest,
-            &DeltaPolicy::default(),
-            &probe_reports,
-        )
-        .context("cumulative N-PR delta evaluation failed")?;
-
-        if let Some(ref waiver_path) = args.waiver {
+        let gw_report = if let Some(ref waiver_path) = args.waiver {
             let pubkey_spec = args.waiver_pubkey.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "`--waiver` requires `--waiver-pubkey <hex|path>` to cryptographically verify the IntentSeal/v1 quorum"
@@ -256,33 +262,206 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
             let verify_opts = WaiverVerifyOptions {
                 now_unix_sec,
                 expected_relying_party_origin: args.waiver_origin.clone(),
-                expected_repo_uri: args.repo_uri.clone(),
+                expected_repo_uri: effective_repo_uri.clone(),
                 ..WaiverVerifyOptions::default()
             };
-            let advanced = apply_waiver_and_advance_anchor(
-                anchor,
-                &report.manifest,
-                &delta,
-                &waiver_seal,
-                &resolver,
-                &verify_opts,
+            scan_git_window_with_waiver(
+                &args.path,
+                &range_spec,
+                &gw_opts,
+                Some((&waiver_seal, &resolver, &verify_opts)),
             )
-            .context("IntentSeal/v1 boundary waiver verification rejected")?;
-
-            waiver_summary = Some(WaiverSummaryJson {
-                seal_id: advanced.verified_seal.seal_id.clone(),
-                scheme: format!("{:?}", advanced.verified_seal.scheme),
-                verified_signers: advanced.verified_seal.verified_signers.clone(),
-                previous_anchor_sha: anchor.anchor_commit_sha.clone(),
-                new_anchor_sha: advanced.new_anchor.anchor_commit_sha.clone(),
-                signing_payload_digest: advanced.verified_seal.signing_payload_digest.clone(),
-            });
-            delta_report = Some(advanced.waived_report);
+            .with_context(|| {
+                format!(
+                    "Gate 2 git-window scan (`{range_spec}`) failed on `{}`",
+                    args.path.display()
+                )
+            })?
         } else {
-            delta_report = Some(delta);
+            scan_git_window(&args.path, &range_spec, &gw_opts).with_context(|| {
+                format!(
+                    "Gate 2 git-window scan (`{range_spec}`) failed on `{}`",
+                    args.path.display()
+                )
+            })?
+        };
+
+        let waiver_sum = gw_report.applied_waiver.map(|w| WaiverSummaryJson {
+            seal_id: w.seal_id,
+            scheme: format!("{:?}", w.scheme),
+            verified_signers: w.verified_signers,
+            previous_anchor_sha: w.previous_anchor_sha,
+            new_anchor_sha: w.new_anchor_sha,
+            signing_payload_digest: w.signing_payload_digest,
+        });
+        let gw_sum = GitWindowSummaryJson {
+            range_spec: gw_report.range_spec.clone(),
+            base_commit_sha: gw_report.base_commit_sha.clone(),
+            head_commit_sha: gw_report.head_commit_sha.clone(),
+            scanned_worktree: gw_report.scanned_worktree,
+            blame_commits_inspected: gw_report.blame_commits_inspected,
+            blame_truncated: gw_report.blame_truncated,
+            commit_attributions: gw_report.commit_attributions,
+        };
+        let label = if let Some(days) = args.git_anchor_days {
+            format!("{days}d ({range_spec})")
+        } else {
+            range_spec
+        };
+        (
+            gw_report.head_commit_sha,
+            label,
+            gw_report.candidate_report,
+            gw_report.barrier_probes,
+            Some(gw_report.delta),
+            waiver_sum,
+            Some(gw_sum),
+        )
+    } else {
+        let commit_sha = keys::resolve_commit_sha(&args.path, args.commit_sha.as_deref());
+        let mut report = scan_repository(&args.path, &commit_sha, &scan_opts)
+            .with_context(|| format!("Gate 2 SBM/v1 scan failed on `{}`", args.path.display()))?;
+
+        let anchor_state = if let Some(ref anchor_path) = args.anchor {
+            Some(load_anchor_state(anchor_path, effective_repo_uri.clone())?)
+        } else {
+            None
+        };
+
+        let probe_reports = if let Some(ref anchor) = anchor_state {
+            if let Some(ref anchor_repo) = args.anchor_repo {
+                let anchor_graph = extract_repository(
+                    anchor_repo,
+                    anchor.anchor_commit_sha.clone(),
+                    &scan_opts.extract,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to extract anchor repository `{}` for differential probes",
+                        anchor_repo.display()
+                    )
+                })?;
+                auto_probe_mutated_barriers(&anchor_graph, &report.graph)
+            } else {
+                probe_mutated_barriers_vs_anchor(anchor, &report.graph)
+            }
+        } else {
+            probe_all_extracted_barriers(&report.graph)
+        };
+
+        // Incremental compromised-barrier Datalog re-evaluation (no disk re-walk!).
+        let compromised: Vec<String> = probe_reports
+            .iter()
+            .filter(|p| !p.passed && p.privilege_escalation_count > 0)
+            .map(|p| p.barrier_id.clone())
+            .collect();
+        if !compromised.is_empty() {
+            let mut rerun_opts = scan_opts;
+            rerun_opts.compromised_barriers = compromised;
+            report = reevaluate_with_compromised_barriers(&report, &commit_sha, &rerun_opts)
+                .context("Gate 2 incremental re-evaluation with compromised barriers failed")?;
         }
-    } else if args.waiver.is_some() {
-        bail!("`--waiver` requires `--anchor <sbm.json>` to evaluate and advance C_anchor");
+
+        let mut delta_report: Option<CumulativeDeltaReport> = None;
+        let mut waiver_summary: Option<WaiverSummaryJson> = None;
+
+        if let Some(ref anchor) = anchor_state {
+            let delta =
+                evaluate_cumulative_delta(anchor, &report.manifest, &delta_policy, &probe_reports)
+                    .context("cumulative N-PR delta evaluation failed")?;
+
+            if let Some(ref waiver_path) = args.waiver {
+                let pubkey_spec = args.waiver_pubkey.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`--waiver` requires `--waiver-pubkey <hex|path>` to cryptographically verify the IntentSeal/v1 quorum"
+                    )
+                })?;
+                let seal_raw = keys::read_to_string_bounded(waiver_path).with_context(|| {
+                    format!(
+                        "failed to read IntentSeal waiver `{}`",
+                        waiver_path.display()
+                    )
+                })?;
+                let waiver_seal: IntentSealV1 =
+                    serde_json::from_str(&seal_raw).with_context(|| {
+                        format!(
+                            "failed to parse IntentSeal/v1 JSON `{}`",
+                            waiver_path.display()
+                        )
+                    })?;
+                let resolver = keys::build_intentseal_resolver(pubkey_spec, &waiver_seal)?;
+                let now_unix_sec = if args.ignore_expiry {
+                    None
+                } else {
+                    Some(keys::now_unix_sec()?)
+                };
+                let verify_opts = WaiverVerifyOptions {
+                    now_unix_sec,
+                    expected_relying_party_origin: args.waiver_origin.clone(),
+                    expected_repo_uri: effective_repo_uri.clone(),
+                    ..WaiverVerifyOptions::default()
+                };
+                let advanced = apply_waiver_and_advance_anchor(
+                    anchor,
+                    &report.manifest,
+                    &delta,
+                    &waiver_seal,
+                    &resolver,
+                    &verify_opts,
+                )
+                .context("IntentSeal/v1 boundary waiver verification rejected")?;
+
+                waiver_summary = Some(WaiverSummaryJson {
+                    seal_id: advanced.verified_seal.seal_id.clone(),
+                    scheme: format!("{:?}", advanced.verified_seal.scheme),
+                    verified_signers: advanced.verified_seal.verified_signers.clone(),
+                    previous_anchor_sha: anchor.anchor_commit_sha.clone(),
+                    new_anchor_sha: advanced.new_anchor.anchor_commit_sha.clone(),
+                    signing_payload_digest: advanced.verified_seal.signing_payload_digest.clone(),
+                });
+                delta_report = Some(advanced.waived_report);
+            } else {
+                delta_report = Some(delta);
+            }
+        } else if args.waiver.is_some() {
+            bail!(
+                "`--waiver` requires `--anchor <sbm.json>` or `--git-window <base>..HEAD` to evaluate and advance C_anchor"
+            );
+        }
+
+        (
+            commit_sha,
+            args.window.clone(),
+            report,
+            probe_reports,
+            delta_report,
+            waiver_summary,
+            None,
+        )
+    };
+
+    // 3. Optional Soufflé .dl + .facts export and SBM/v1 JSON output.
+    if let Some(ref souffle_dir) = args.export_souffle {
+        report
+            .souffle_export
+            .write_to_dir(souffle_dir)
+            .with_context(|| {
+                format!(
+                    "failed to export Soufflé program & facts to `{}`",
+                    souffle_dir.display()
+                )
+            })?;
+    }
+    if let Some(ref out_sbm) = args.out_sbm {
+        if let Some(parent) = out_sbm.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let sbm_json = serde_json::to_string_pretty(&report.manifest)?;
+        fs::write(out_sbm, format!("{sbm_json}\n")).with_context(|| {
+            format!("failed to write SBM/v1 manifest to `{}`", out_sbm.display())
+        })?;
     }
 
     let sink_tiers: BTreeMap<&str, ironforge_protocol::SinkTier> = report
@@ -314,10 +493,27 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
 
     let elapsed_ms = start.elapsed().as_millis();
 
+    let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+        Some(scan_to_sarif(
+            &report.manifest_digest,
+            &report.manifest,
+            &report.graph.barriers,
+            &report.clone_analysis.drift_findings,
+            &probe_reports,
+            delta_report.as_ref(),
+            include_passing_probes,
+        ))
+    } else {
+        None
+    };
+    if let (Some(ref path), Some(ref log)) = (&args.sarif, &sarif_log) {
+        write_sarif_file(path, log)?;
+    }
+
     let output_json = ScanOutputJson {
         repo_path: args.path.display().to_string(),
         commit_sha,
-        window: args.window.clone(),
+        window: window_label,
         passed,
         manifest_digest: report.manifest_digest.clone(),
         files_scanned: report.graph.files_scanned,
@@ -337,6 +533,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
             .as_ref()
             .map(|p| p.display().to_string()),
         out_sbm: args.out_sbm.as_ref().map(|p| p.display().to_string()),
+        git_window: git_window_summary,
         barrier_probes: probe_reports,
         cumulative_delta: delta_report,
         waiver_applied: waiver_summary,
@@ -344,12 +541,20 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         manifest: report.manifest,
     };
 
-    if json_mode {
-        println!("{}", serde_json::to_string_pretty(&output_json)?);
-        return Ok(i32::from(!output_json.passed));
+    match out_fmt {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&output_json)?);
+        }
+        OutputFormat::Sarif => {
+            if let Some(ref log) = sarif_log {
+                println!("{}", log.to_json_pretty()?);
+            }
+        }
+        OutputFormat::Human => {
+            render_human(&output_json);
+        }
     }
 
-    render_human(&output_json);
     Ok(i32::from(!output_json.passed))
 }
 
@@ -402,30 +607,10 @@ fn probe_mutated_barriers_vs_anchor(
     reports
 }
 
-fn probe_all_extracted_barriers(
-    graph: &ironforge_ledger::ExtractedGraph,
-) -> Vec<BarrierProbeReport> {
-    let mut reports = Vec::new();
-    for b in &graph.barriers {
-        if let Ok(pred) = extract_predicate_from_barrier_source(&b.raw_body) {
-            let spec = RouteProbeSpec::strict_tier0_admin(
-                b.barrier.id.clone(),
-                format!("barrier:{}", b.name),
-            );
-            reports.push(run_boundary_probes(
-                &spec,
-                &pred,
-                Some(pred.source().to_string()),
-            ));
-        }
-    }
-    reports
-}
-
 fn render_human(out: &ScanOutputJson) {
     theme::print_banner(
         "GATE 2 · CUMULATIVE N-PR SECURITY-BOUNDARY LEDGER",
-        "Polyglot SBM/v1 Extractor · Pure-Rust Fixed-Point Datalog · Clone AuthZ Drift · Probes",
+        "Polyglot SBM/v1 Extractor · Interned CSR Datalog · Clone AuthZ Drift · Probes",
     );
 
     let verdict_badge = match out.cumulative_delta.as_ref().map(|d| d.verdict) {
@@ -439,6 +624,17 @@ fn render_human(out: &ScanOutputJson) {
 
     theme::print_kv("Repository", &theme::white_bold(&out.repo_path));
     theme::print_kv("Commit SHA", &theme::steel_blue(&out.commit_sha));
+    if let Some(ref gw) = out.git_window {
+        theme::print_kv(
+            "Git Window",
+            &theme::amber_bold(&format!(
+                "{} ({} -> {})",
+                gw.range_spec,
+                &gw.base_commit_sha[..gw.base_commit_sha.len().min(12)],
+                &gw.head_commit_sha[..gw.head_commit_sha.len().min(12)]
+            )),
+        );
+    }
     theme::print_kv("SBM/v1 Digest", &theme::steel_blue(&out.manifest_digest));
     theme::print_kv(
         "Verdict",
@@ -594,6 +790,48 @@ fn render_human(out: &ScanOutputJson) {
             })
             .collect();
         theme::print_table(&["STATUS", "BARRIER ID", "PRINCIPALS", "PRIV-ESC"], &rows);
+    }
+
+    // Multi-commit git blame attribution
+    if let Some(ref gw) = out.git_window {
+        if !gw.commit_attributions.is_empty() {
+            println!();
+            println!(
+                "  {}",
+                theme::molten_bold("Multi-Commit Window Attribution (Split-Backdoor Timeline):")
+            );
+            let rows: Vec<Vec<(String, String)>> = gw
+                .commit_attributions
+                .iter()
+                .map(|a| {
+                    let short_sha: String = a.commit_sha.chars().take(10).collect();
+                    let subj = theme::truncate_chars(&a.commit_subject, 42);
+                    let mut events = Vec::new();
+                    if !a.introduced_tier0_sinks.is_empty() {
+                        events.push(format!("+{} T0 sink(s)", a.introduced_tier0_sinks.len()));
+                    }
+                    if !a.stitched_unguarded_tier0_flows.is_empty() {
+                        events.push(format!(
+                            "STITCHED {} T0 flow(s)",
+                            a.stitched_unguarded_tier0_flows.len()
+                        ));
+                    }
+                    if !a.mutated_or_weakened_barriers.is_empty() {
+                        events.push(format!(
+                            "mutated {} barrier(s)",
+                            a.mutated_or_weakened_barriers.len()
+                        ));
+                    }
+                    let ev = events.join(", ");
+                    vec![
+                        (short_sha.clone(), theme::steel_blue(&short_sha)),
+                        (subj.clone(), theme::white_bold(&subj)),
+                        (ev.clone(), theme::crimson_bold(&ev)),
+                    ]
+                })
+                .collect();
+            theme::print_table(&["COMMIT", "SUBJECT", "BOUNDARY EVENT"], &rows);
+        }
     }
 
     // Cumulative delta & waiver section

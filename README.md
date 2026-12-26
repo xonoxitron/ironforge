@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/xonoxitron/ironforge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/ironforge/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI Status" /></a>
-  <a href="https://github.com/xonoxitron/ironforge/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Version-v0.1.0-0D47A1?style=flat-square" alt="Version v0.1.0" /></a>
+  <a href="https://github.com/xonoxitron/ironforge/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Version-v0.2.0-0D47A1?style=flat-square" alt="Version v0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-FF5722?style=flat-square" alt="Apache-2.0 License" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20%7C%20100%25%20Safe-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2021" /></a>
   <a href="docs/EU_CRA_COMPLIANCE.md"><img src="https://img.shields.io/badge/EU%20CRA%202027-CE--Marking%20Ready-0D47A1?style=flat-square" alt="EU CRA 2027 Ready" /></a>
@@ -90,24 +90,28 @@ flowchart TB
 # Build the optimized static CLI binary (100% native Rust; no external souffle or clang required)
 cargo build --release --bin ironforge
 
-# 0. Run the self-contained end-to-end Post-Human Software Factory showcase (~32 ms!)
+# 0. Run the self-contained end-to-end Post-Human Software Factory showcase (~24 ms!)
 ./target/release/ironforge demo
 
-# 1. Instant ground-truth Gate 1 cleanroom audit on the included vulnerable & clean fixtures
-./target/release/ironforge doctor examples/vulnerable_repo
+# 1. Instant ground-truth Gate 1 cleanroom audit (+ native GitHub Code Scanning SARIF 2.1.0)
+./target/release/ironforge doctor examples/vulnerable_repo --sarif /tmp/doctor.sarif
 ./target/release/ironforge doctor examples/clean_repo
 
-# 2. Gate 2 polyglot SBM/v1 + N-PR Datalog ledger + clone AuthZ drift + 6-principal probes
+# 2. Gate 2 polyglot SBM/v1 + live Git-history multi-commit window scan + split-backdoor blame
 ./target/release/ironforge scan examples/clean_repo
-./target/release/ironforge scan examples/vulnerable_repo
+./target/release/ironforge scan examples/vulnerable_repo --format sarif
+./target/release/ironforge scan . --git-window main..HEAD --git-blame-commits --sarif /tmp/scan.sarif
 
-# 3. Generate & verify canonical RFC 8785 JCS context.lock (BLAKE3 Merkle roots)
+# 3. Generate & verify canonical RFC 8785 JCS context.lock (also seals ironforge.toml!)
 ./target/release/ironforge lock examples/clean_repo --verify
 
-# 4. Gate 3 Spec Authority (NO_AI_AUTHORED_SPECS) + 100-variant Mutant-PoC + 8/8 Vacuity -> proof.lock
+# 4. Gate 3 Spec Authority (NO_AI_AUTHORED_SPECS) + parallel 100-variant Mutant-PoC + 8/8 Vacuity
 ./target/release/ironforge verify-patch --mutations 100 --out-prooflock /tmp/proof.lock.json
 
-# 5. Mint a 2-of-3 RFC 9591 FROST IntentSeal/v1 + sign & verify a DSSE BuildTrustBundle/v1
+# 5. Built-in multi-core benchmark suite (reproduce v0.2.0 speedups locally or in CI)
+./target/release/ironforge bench --json
+
+# 6. Mint a 2-of-3 RFC 9591 FROST IntentSeal/v1 + sign & verify a DSSE BuildTrustBundle/v1
 ./target/release/ironforge seal init --scheme frost --out /tmp/frost.json --out-pubkey /tmp/frost.pub
 ./target/release/ironforge seal init --scheme ed25519 --out /tmp/plane-b.json --out-pubkey /tmp/plane-b.pub
 ./target/release/ironforge bundle create \
@@ -119,11 +123,11 @@ cargo build --release --bin ironforge
   --out /tmp/bundle.dsse.json
 ./target/release/ironforge bundle verify /tmp/bundle.dsse.json --pubkey /tmp/plane-b.pub
 
-# 6. Emit CycloneDX 1.6 SBOM + SPDX 3.0 AI-BOM + EU CRA Dec 11, 2027 Annex I readiness report
+# 7. Emit CycloneDX 1.6 SBOM + SPDX 3.0 AI-BOM + EU CRA Dec 11, 2027 Annex I readiness report
 ./target/release/ironforge cra-report --repo examples/clean_repo --bundle /tmp/bundle.dsse.json --pubkey /tmp/plane-b.pub --out /tmp/eu-cra
 ```
 
-> Every subcommand supports global `--json` for machine-readable CI/CD and cross-plane interop output.
+> Every subcommand supports global `--json`, and `doctor` / `scan` / `verify` / `verify-patch` natively emit **OASIS SARIF 2.1.0** (`--format sarif` / `--sarif <PATH>`) for drop-in GitHub Code Scanning uploads plus declarative `ironforge.toml` configuration (sealed by `context.lock`).
 
 See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for CI/CD integration, Plane-A/Plane-B container setups, and `CAPLOCK`/`BULKHEAD` wiring.
 
@@ -136,11 +140,11 @@ IRONFORGE is organized as a strict `#![forbid(unsafe_code)]` Rust workspace of *
 | Crate | Path | `no_std` | Responsibility |
 |---|---|:-:|---|
 | **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | Shared Protocol #1 verifier: RFC 8785 JCS canonicalization, `IntentSeal/v1` Ed25519 / FROST $M$-of-$N$ quorum & expiry/nonce verification. |
-| **`ironforge-protocol`** | [`crates/ironforge-protocol`](crates/ironforge-protocol) | No | Canonical schemas & JCS/BLAKE3 serialization for `context.lock`, `SBM/v1`, `proof.lock`, `BuildTrustBundle/v1`, OCSF `ObservedEdge`, and EU CRA 2027 dossiers. |
-| **`ironforge-cleanroom`** | [`crates/ironforge-cleanroom`](crates/ironforge-cleanroom) | No | Gate 1: TR39 Unicode bidi/tag-char/confusable defense, MCP `tools/list` Merkle pinning, build-control glob locks, per-version 14d `PkgGate`, Plane-A/B diff membrane. |
-| **`ironforge-ledger`** | [`crates/ironforge-ledger`](crates/ironforge-ledger) | No | Gate 2: Multi-language `SBM/v1` extraction, clone-family authz drift, pure-Rust deterministic fixed-point Datalog engine (+ `.dl` Soufflé export), barrier probes. |
-| **`ironforge-prooflock`** | [`crates/ironforge-prooflock`](crates/ironforge-prooflock) | No | Gate 3: Spec Authority Gate (bans AI-authored specs), Tier-1 Mutant-PoC differential oracle, Spec-Mutant vacuity checker, offline `proof.lock` & `BuildTrustBundle/v1` builder. |
-| **`ironforge-cli`** | [`crates/ironforge-cli`](crates/ironforge-cli) | No | Single static `ironforge` binary delivering `doctor`, `lock`, `scan`, `verify-patch`, `bundle create\|verify`, `seal init\|sign\|verify`, `cra-report`, `verify`, and `demo` (with global `--json`). |
+| **`ironforge-protocol`** | [`crates/ironforge-protocol`](crates/ironforge-protocol) | No | Canonical schemas & JCS/BLAKE3 serialization for `context.lock`, `SBM/v1`, `proof.lock`, `BuildTrustBundle/v1`, OCSF `ObservedEdge`, EU CRA 2027 dossiers, OASIS SARIF 2.1.0, and `ironforge.toml`. |
+| **`ironforge-cleanroom`** | [`crates/ironforge-cleanroom`](crates/ironforge-cleanroom) | No | Gate 1: SIMD-accelerated TR39 Unicode defense (`1.2 GB/s`), single-walk `CleanroomRepoIndex`, MCP `tools/list` Merkle pinning, build-control locks, O(L) `PkgGate`, Plane-A/B diff membrane. |
+| **`ironforge-ledger`** | [`crates/ironforge-ledger`](crates/ironforge-ledger) | No | Gate 2: Multi-core `SBM/v1` extraction, 1×-BLAKE3 MinHash + adaptive LSH clone drift, interned `u32` CSR fixed-point Datalog (+ `.dl` export), zero-tempfile `--git-window` history scanner, barrier probes. |
+| **`ironforge-prooflock`** | [`crates/ironforge-prooflock`](crates/ironforge-prooflock) | No | Gate 3: Spec Authority Gate (`NO_AI_AUTHORED_SPECS`), parallel bounded-pool Tier-1 Mutant-PoC differential oracle, Spec-Mutant vacuity checker, offline `proof.lock` & formal certificate verifier. |
+| **`ironforge-cli`** | [`crates/ironforge-cli`](crates/ironforge-cli) | No | Single static `ironforge` binary delivering `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `verify`, `demo`, and `bench` (`--json`, `--format sarif`, `--sarif`, `--git-window`, `ironforge.toml`). |
 
 ---
 
@@ -158,26 +162,37 @@ IRONFORGE is organized as a strict `#![forbid(unsafe_code)]` Rust workspace of *
 
 ---
 
-## Live Verification & Measured Benchmarks
+## Live Verification & Measured Benchmarks (`v0.1.0` → `v0.2.0`)
 
-All results below were measured live on the optimized release binary (`target/release/ironforge`, Rust 1.96, Linux x86_64, **0 runtime LLMs**, **0.00% production runtime tax**, `#![forbid(unsafe_code)]`, **0 warnings** across `fmt`, `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc`):
+All results below were measured live on the optimized release binary (`target/release/ironforge bench --json`, Rust 1.96, Linux x86_64 6c/12t, **0 runtime LLMs**, **0.00% production runtime tax**, `#![forbid(unsafe_code)]`, **0 warnings** across `fmt`, `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc`):
 
-### Workspace Test Suite (`cargo test --workspace` — **200 / 200 Passed, 0 Failed**)
+### Measured `v0.1.0` → `v0.2.0` Release Benchmark Speedups (`ironforge bench --json`)
+
+| Hot-Path Benchmark Workload | `v0.1.0` p50 | **`v0.2.0` p50** | Throughput (`v0.2.0`) | **Speedup** |
+|---|---:|---:|---:|---:|
+| **10,000-Fact Datalog Fixed-Point** (`58` iters, `40k` reachable) | `8,669.15 ms` | **`25.35 ms`** | `394,477 facts/s` | **`342.0×`** |
+| **TR39 Unicode Scanner** (`4 MiB` clean ASCII / `1 MiB` hostile) | `9.07` / `2.99 MB/s` | **`1,197.58`** / **`28.08 MB/s`** | `1.20 GB/s` (`1.38 GB/s` peak) | **`132.0×`** / **`9.4×`** |
+| **1,000-Function Clone Family Detection** (`50×5` + `750` diverse) | `1,181.44 ms` | **`10.54 ms`** | `94,877 fns/s` | **`112.1×`** |
+| **1,000-Package `PkgGate` Lockfile Audit** (parse + name checks) | `192.96 ms` (`162.58` + `30.38`) | **`1.85 ms`** (`1.53` + `0.32`) | `540,541 pkgs/s` | **`104.3×`** |
+| **200-Variant Subprocess Mutant-PoC Oracle** (`/bin/sh -c 'exit 1'`) | `1,111.46 ms` (`5.56 ms/mut`) | **`43.06 ms`** (`0.22 ms/mut`) | `4,645 mut/s` (`0.53 ms` in-proc) | **`25.8×`** |
+| **500-File Polyglot Repo Full Scan** (extract / scan / `doctor`) | `67.29` / `312.53` / `6.12 ms` | **`7.71`** / **`22.28`** / **`1.35 ms`** | `22,442 files/s` | **`8.7×`** / **`14.0×`** / **`4.5×`** |
+
+### Workspace Test Suite (`cargo test --workspace --locked` — **280 / 280 Passed, 0 Failed**)
 
 | Crate | Tests Passed | Key Verified Properties |
 |---|---:|---|
-| `intentseal-verify` (`#![no_std]` + `alloc`) | **22 / 22** | Strict RFC 8785 JCS (rejecting non-finite `f32`/`f64`, `-0.0 -> 0`, UTF-16 §3.2.3 `U+10000 < U+E000`, `MAX_JCS_DEPTH=128`), `IntentSeal/v1` golden vectors (Ed25519 single, multisig w/ duplicate pubkey rejection, real 2-of-3 RFC 9591 FROST), malleable `(R, S+L)` sig & small-order key rejection, `u64::MAX` clock-overflow safety (`19/19` under `--no-default-features`) |
-| `ironforge-protocol` | **14 / 14** | `BuildTrustBundle/v1` DSSE PAE golden vectors & multi-sig key-rotation fallback/dedup, `mcp_root`, `agent_checksum`, `ContextLockV1` path-containment & duplicate-key rejection, `ObservedEdgeV1` NDJSON/array edge cases, `ProofLockV1` (`NO_AI_AUTHORED_SPECS`), deterministic CycloneDX 1.6 & SPDX 3.0 EU CRA 2027 builders |
-| `ironforge-cleanroom` (Gate 1) | **58 / 58** | TR39 Unicode Tags/Bidi/fullwidth/confusables/binary & multi-byte UTF-8 boundary indexing, containment & symlink escape defense, MCP `tools/list` rug pulls & `.vscode/mcp.json`, case-insensitive & space/C-quote/octal/Windows R1 diff build locks + FROST seals, *Clinejection* YAML anchor/merge/block-scalar/`workflow_run` CI quarantine, per-version exact 14d/epoch-0 `PkgGate` + PEP 508/lockfile v1–v3 |
-| `ironforge-ledger` (Gate 2) | **51 / 51** | Comment/string-safe polyglot extraction (Python/TS/Rust/Go/OpenAPI/Terraform/K8s), 5-PR split backdoor, zero-new-edge barrier weakening + 6-principal probes (`MAX_PREDICATE_DEPTH=64` + 20K flat-chain safety), clone AuthZ drift (`3/4 = 75%` vs `4/5 = 80%`), `BULKHEAD` Kafka stitching, ARN escalation & waiver bait-and-switch defense, injective Soufflé `.dl`/`.facts` TSV escaping |
-| `ironforge-prooflock` (Gate 3) | **42 / 42** | `NO_AI_AUTHORED_SPECS` hard ban (incl. non-UTF-8/whitespace smuggling), CTI & `BULKHEAD` expiry/skew/overflow guards, multi-line/comment-safe spec-diff vacuity guard, condition-only magic-literal & exact-regex overfit audit (0 FP on clean error/log strings), exact `60..=200` `ChaCha20Rng` oracle across all 9 classes, async-stdin `SubprocessPatchTarget` timeout reaping, `8/8` vacuity killer, Tier-2/3 certs |
-| `ironforge-cli` | **13 / 13** | End-to-end live binary tests for all 9 subcommands, every error path emitting valid `--json` & non-zero exit, `--strict` exit codes, UTF-8-safe theme formatting, canonical `CAPLOCK`-compatible OOB `--device-attestation` emission/validation, fail-closed DSSE/`proof.lock`/expired-seal/multisig/unbound-spec checks, `0600` secret keyset overwrite & symlink refusal |
-| **Total Workspace** | **200 / 200** | **`0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
+| `intentseal-verify` (`#![no_std]` + `alloc`) | **30 / 30** | Strict RFC 8785 JCS (`float_roundtrip` exact IEEE-754, ASCII sort fast-path, UTF-16 §3.2.3, `MAX_JCS_DEPTH=128`), `IntentSeal/v1` golden vectors (Ed25519, multisig, real 2-of-3 FROST), malleable sig & clock-overflow guards + **6 `proptest` JCS fuzzers** (`27/27` under `--no-default-features`) |
+| `ironforge-protocol` | **26 / 26** | `BuildTrustBundle/v1` DSSE PAE golden vectors & key-rotation dedup, `mcp_root`, `agent_checksum`, `ContextLockV1`, `ObservedEdgeV1`, `ProofLockV1`, CycloneDX 1.6 & SPDX 3.0 EU CRA builders, **OASIS SARIF 2.1.0 emitter (47-rule catalog)**, and **`ironforge.toml` config guardrails** |
+| `ironforge-cleanroom` (Gate 1) | **74 / 74** | SIMD ASCII TR39 fast-path (`1.2 GB/s`), single-walk `CleanroomRepoIndex` parallel `doctor`, MCP rug pulls, build locks + FROST seals, *Clinejection* Aho-Corasick CI quarantine, O(L) `PkgGate` + **8 `proptest` fuzzers** (arbitrary UTF-8/bytes TR39, diff canonicalization, DL metric, MCP Merkle invariance) |
+| `ironforge-ledger` (Gate 2) | **74 / 74** | Parallel 7-module polyglot extraction, interned `u32` CSR Datalog (dense + `>16,384`-symbol sparse parity), 1×-BLAKE3 MinHash + adaptive LSH clones, live Git `--git-window` 5-PR split backdoor & `--git-blame-commits`, barrier weakening probes, `BULKHEAD` Kafka stitching + **8 `proptest` fuzzers** (cyclic termination, monotonicity, LSH 0% FP, TSV injectivity) |
+| `ironforge-prooflock` (Gate 3) | **52 / 52** | `NO_AI_AUTHORED_SPECS` unconditional ban, CTI/`BULKHEAD` expiry guards, shared `diff_util` spec/magic diff auditors, parallel bounded-pool `MutantOracle` + adaptive subprocess polling + `8/8` parallel vacuity parity, Tier-2/3 certs + **6 `proptest` fuzzers** |
+| `ironforge-cli` | **24 / 24** | End-to-end live binary tests for all 10 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `verify`, `demo`, `bench`), SARIF 2.1.0 validation, live temp-Git `--git-window` 5-PR split backdoor & barrier weakening, `ironforge.toml` + `context.lock` tamper drift, and `1` vs `4` thread `bench` determinism |
+| **Total Workspace** | **280 / 280** | **`28` `proptest` fuzzers · `0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
 
-### Measured Release Binary Transcript — `ironforge demo` (`32 ms` Total)
+### Measured Release Binary Transcript — `ironforge demo` (`24 ms` Total)
 
 ```text
-[GATE 1] Hermetic Context & Two-Plane CI Cleanroom (ironforge-cleanroom)   — 7 ms
+[GATE 1] Hermetic Context & Two-Plane CI Cleanroom (ironforge-cleanroom)   — 8 ms
   CAUGHT   TR39 Unicode Smuggling      15 findings (U+E0000 Tags + U+202E Bidi in .cursorrules)
   CAUGHT   MCP tools/list Rug Pull     Silent description prompt-injection mutated BLAKE3 Merkle root
   CAUGHT   Clinejection Two-Plane CI   4 findings (issue.body -> claude + NPM_TOKEN + actions/cache)
@@ -185,7 +200,7 @@ All results below were measured live on the optimized release binary (`target/re
   BLOCKED  Unsealed Makefile Edit      Plane-A build-control mutation rejected (no IntentSeal/v1)
   PASSED   FROST Build File Seal       2-of-3 RFC 9591 FROST IRONFORGE_BUILD_FILE_EDIT authorized
 
-[GATE 2] Cumulative N-PR Security-Boundary Ledger (ironforge-ledger)       — 16 ms
+[GATE 2] Cumulative N-PR Security-Boundary Ledger (ironforge-ledger)       — 10 ms
   PASS x4  5-PR Split Backdoor PR1..4  Individually benign helper, route, adapter & dormant IAM -> MonotonicPass
   BLOCKED  5-PR Split Backdoor PR5     1-line bridge caught vs C_anchor (NEW TIER0_IAM edge GET /v2/public/status)
   BLOCKED  Zero-New-Edge Barrier Edit  && -> || caught by BLAKE3 digest + 6-principal probes (3 priv-esc)
@@ -193,7 +208,7 @@ All results below were measured live on the optimized release binary (`target/re
   STITCHED BULKHEAD Kafka Edge         ObservedEdgeV1 (OtelRuntime) closed async producer -> AssumeRole gap
   WAIVED   2-of-3 FROST Waiver         RFC 9591 FROST group advanced C_anchor -> c000000000
 
-[GATE 3] Externally-Anchored Adversarial Proof-Gate (ironforge-prooflock)  — 6 ms
+[GATE 3] Externally-Anchored Adversarial Proof-Gate (ironforge-prooflock)  — 5 ms
   BLOCKED  NO_AI_AUTHORED_SPECS        AI-authored acceptance spec unconditionally rejected
   PASSED   2-of-3 FROST Spec Lock      External human FROST IRONFORGE_SPEC_LOCK verified
   KILLED   Overfitted Patch Mirage     Magic-Literal FAILED + 99/100 mutant bypasses exposed
@@ -203,7 +218,7 @@ All results below were measured live on the optimized release binary (`target/re
 [PLANE B] Signed BuildTrustBundle/v1 DSSE Envelope & EU CRA 2027 Dossier   — <1 ms
   DSSE Verification   [ED25519 PAE VERIFIED]
   EU CRA 2027 Status  [CE-MARKING READY]  6/6 Annex I & Article 13 checks PASS
-  [FACTORY SEALED]    All 3 IRONFORGE Gates + Plane-B DSSE + EU CRA 2027 Verified Live (32 ms)
+  [FACTORY SEALED]    All 3 IRONFORGE Gates + Plane-B DSSE + EU CRA 2027 Verified Live (24 ms)
 ```
 
 ### Measured Fixture Transcripts — `examples/vulnerable_repo` vs `examples/clean_repo`

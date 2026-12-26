@@ -20,6 +20,10 @@
 //!   tests (`Unauthenticated`, `LowPrivUser`, `CrossTenantUser`, `TaintedAgent`,
 //!   `IdpTimeoutFailClosed`, `AuthorizedAdmin`) to defeat zero-new-edge auth-barrier weakening.
 
+//! - [`git_window`]: Zero-tempfile Git-history multi-commit window scanner (`<base>..<head>`)
+//!   reconstructing $C_{\text{anchor}}$ directly from Git objects via `ls-tree`/`cat-file --batch`,
+//!   running differential barrier probing and optional per-commit blame attribution.
+
 #![forbid(unsafe_code)]
 
 pub mod clones;
@@ -27,6 +31,7 @@ pub mod datalog;
 pub mod delta;
 pub mod error;
 pub mod extractor;
+pub mod git_window;
 pub mod probes;
 
 use std::collections::BTreeMap;
@@ -41,8 +46,8 @@ pub use crate::clones::{
     CloneConfig, CloneDriftFinding, FunctionCloneInput, FunctionFingerprint, MINHASH_SIGNATURE_LEN,
 };
 pub use crate::datalog::{
-    BarrierMutatedFact, BoundaryExpansionFact, CloneDriftFact, DatalogEngine, DatalogResult,
-    OpaqueEscapeFact, ReachableFact, SouffleExport, SOUFFLE_PROGRAM_DL,
+    escape_souffle_tsv, BarrierMutatedFact, BoundaryExpansionFact, CloneDriftFact, DatalogEngine,
+    DatalogResult, OpaqueEscapeFact, ReachableFact, SouffleExport, SOUFFLE_PROGRAM_DL,
 };
 pub use crate::delta::{
     apply_waiver_and_advance_anchor, evaluate_cumulative_delta, AnchorState, AppliedWaiver,
@@ -56,6 +61,11 @@ pub use crate::extractor::{
     extract_repository, CallEdge, EntryBinding, ExtractOptions, ExtractedBarrierDetail,
     ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, SinkCategory, SinkSensitivityTier,
     SourceLanguage, TRUST_ZONE_EXTERNAL_OR_MCP, TRUST_ZONE_INTERNAL_MESH,
+};
+pub use crate::git_window::{
+    extract_git_tree_files, parse_git_window_spec, resolve_git_anchor_days, scan_git_window,
+    scan_git_window_with_waiver, CommitBlameAttribution, GitWindowOptions, GitWindowScanReport,
+    MAX_GIT_BLAME_COMMITS,
 };
 pub use crate::probes::{
     extract_predicate_from_barrier_source, run_boundary_probes, run_differential_probes,
@@ -168,6 +178,60 @@ fn build_scan_report(
         clone_analysis,
         souffle_export,
     })
+}
+
+/// Incrementally re-evaluates ONLY the fixed-point [`DatalogEngine`] over an already-extracted
+/// [`LedgerScanReport`]'s `graph` and `clone_analysis` (for example after marking barriers that
+/// failed behavioral probes in `options.compromised_barriers`) without re-walking disk or
+/// re-running clone clustering.
+pub fn reevaluate_with_compromised_barriers(
+    report: &LedgerScanReport,
+    commit_sha: &str,
+    options: &LedgerScanOptions,
+) -> Result<LedgerScanReport, LedgerError> {
+    let mut engine = DatalogEngine::new();
+    engine.load_extracted_graph(&report.graph);
+    engine.load_clone_families(&report.clone_analysis.sbm_clone_families);
+    for bid in &options.compromised_barriers {
+        engine.mark_barrier_compromised(bid);
+    }
+    if !options.observed_edges.is_empty() {
+        engine.ingest_observed_edges(&options.observed_edges)?;
+    }
+
+    let (manifest, datalog) = engine.materialize_manifest(commit_sha);
+    let manifest_digest = manifest.compute_digest()?;
+    let souffle_export = engine.export_souffle_program();
+
+    Ok(LedgerScanReport {
+        manifest,
+        manifest_digest,
+        graph: report.graph.clone(),
+        datalog,
+        clone_analysis: report.clone_analysis.clone(),
+        souffle_export,
+    })
+}
+
+/// Runs standalone 6-principal strict Tier-0 behavioral boundary probes against every auth barrier
+/// in `graph` whose predicate can be extracted from source.
+#[must_use]
+pub fn probe_all_extracted_barriers(graph: &ExtractedGraph) -> Vec<BarrierProbeReport> {
+    let mut reports = Vec::new();
+    for b in &graph.barriers {
+        if let Ok(pred) = extract_predicate_from_barrier_source(&b.raw_body) {
+            let spec = RouteProbeSpec::strict_tier0_admin(
+                b.barrier.id.clone(),
+                format!("barrier:{}", b.name),
+            );
+            reports.push(run_boundary_probes(
+                &spec,
+                &pred,
+                Some(pred.source().to_string()),
+            ));
+        }
+    }
+    reports
 }
 
 /// Automatically runs differential behavioral boundary probes for every auth barrier whose

@@ -13,20 +13,18 @@
 //! - External Markdown image exfiltration URIs (`![...](https://...)` / `<img src="http...">`)
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ironforge_protocol::{blake3_digest, DEFAULT_REJECTED_CODEPOINT_CLASSES};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization as _;
-use walkdir::WalkDir;
 
-use crate::error::{
-    ensure_repo_dir, normalize_rel_path, read_to_string_checked, resolve_contained_in_repo,
-    resolve_contained_in_repo_optional, should_skip_dir, CleanroomError, Severity,
-    MAX_CLEANROOM_WALK_FILES,
-};
+use crate::error::{read_to_string_checked, resolve_contained_in_repo, CleanroomError, Severity};
+use crate::repo_index::CleanroomRepoIndex;
 
 /// Classification of hostile Unicode or exfiltration findings detected by [`scan_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -361,14 +359,14 @@ fn invisible_char_name(ch: char) -> &'static str {
 }
 
 fn escape_snippet(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(2)));
     for (idx, ch) in s.chars().enumerate() {
         if idx >= max_chars {
             out.push_str("...");
             break;
         }
         if is_stripped_stego_char(ch) || ch.is_control() {
-            out.push_str(&format!("[{}]", format_codepoint(ch)));
+            let _ = write!(out, "[U+{:04X}]", ch as u32);
         } else {
             out.push(ch);
         }
@@ -382,6 +380,39 @@ fn md_external_img_regex() -> Option<&'static Regex> {
         Regex::new(r#"(?i)(!\[[^\]]*\]\(\s*<?https?://[^)\s>]+|<img\b[^>]*\bsrc\s*=\s*(?:["']https?://[^"']+["']|https?://[^\s>]+))"#).ok()
     })
     .as_ref()
+}
+
+/// Fast SIMD prefilter for [`md_external_img_regex`].
+///
+/// Every match of `md_external_img_regex()` MUST contain `"://"` AND either `"!["` or
+/// ASCII case-insensitive `"<img"`, none of which have non-ASCII Unicode simple case-folding
+/// equivalents.
+#[inline]
+fn may_contain_external_md_img(bytes: &[u8]) -> bool {
+    static SCHEME_SEP: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    let finder = SCHEME_SEP.get_or_init(|| memchr::memmem::Finder::new(b"://"));
+    if finder.find(bytes).is_none() {
+        return false;
+    }
+
+    let mut offset = 0usize;
+    while let Some(rel) = memchr::memchr2(b'!', b'<', &bytes[offset..]) {
+        let idx = offset + rel;
+        match bytes[idx] {
+            b'!' if bytes.get(idx + 1) == Some(&b'[') => {
+                return true;
+            }
+            b'<' if bytes
+                .get(idx + 1..idx + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"img")) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        offset = idx + 1;
+    }
+    false
 }
 
 /// Returns `true` if `rel_path` (POSIX `/`-separated) is an AI agent rules, instruction,
@@ -421,11 +452,528 @@ pub fn is_agent_rules_path(rel_path: &str) -> bool {
         || lower.contains("/prompts/")
 }
 
+/// Minimum byte length before [`scan_text`] splits a large non-ASCII buffer into line-aligned
+/// chunks scanned in parallel via `rayon` (100% deterministic, bit-for-bit identical output).
+const PARALLEL_TR39_CHUNK_THRESHOLD: usize = 64 * 1024;
+
+/// Splits `content` into line-aligned chunks `(base_line_idx, chunk_slice)` strictly on `'\n'`
+/// boundaries so each chunk can be scanned independently and rejoined with `'\n'`.
+fn split_line_aligned_chunks(content: &str, target_chunks: usize) -> Vec<(usize, &str)> {
+    let bytes = content.as_bytes();
+    let target_bytes = (bytes.len() / target_chunks.max(1)).max(16 * 1024);
+    let mut chunks = Vec::with_capacity(target_chunks);
+    let mut start = 0usize;
+    let mut base_line_idx = 0usize;
+
+    while start < bytes.len() {
+        let desired_end = start.saturating_add(target_bytes);
+        if desired_end >= bytes.len() {
+            chunks.push((base_line_idx, &content[start..]));
+            break;
+        }
+        if let Some(rel_nl) = memchr::memchr(b'\n', &bytes[desired_end..]) {
+            let nl_pos = desired_end + rel_nl;
+            let chunk = &content[start..nl_pos];
+            let line_count = 1 + memchr::memchr_iter(b'\n', chunk.as_bytes()).count();
+            chunks.push((base_line_idx, chunk));
+            base_line_idx += line_count;
+            start = nl_pos + 1;
+            if start == bytes.len() {
+                // Preserve a trailing empty line after the final `'\n'`.
+                chunks.push((base_line_idx, ""));
+            }
+        } else {
+            chunks.push((base_line_idx, &content[start..]));
+            break;
+        }
+    }
+
+    chunks
+}
+
+/// Scans a single contiguous line-aligned slice of `content` starting at 0-indexed
+/// `base_line_idx`, returning `(canonical_chunk, findings, modified)`.
+fn scan_lines_chunk(
+    file: &str,
+    content: &str,
+    base_line_idx: usize,
+) -> (String, Vec<Tr39Finding>, bool) {
+    let mut findings = Vec::new();
+    let mut canonical_text = String::with_capacity(content.len());
+    let mut canonical_modified = false;
+
+    // Reusable scratch buffers for non-ASCII lines (zero allocations on pure-ASCII lines).
+    let mut chars: Vec<char> = Vec::new();
+    let mut replacements: Vec<Option<char>> = Vec::new();
+    let mut strip_mask: Vec<bool> = Vec::new();
+    let mut token_indices: Vec<usize> = Vec::new();
+    let mut confusable_positions: Vec<(usize, char, char)> = Vec::new();
+    let mut skeleton_lower = String::new();
+    let mut raw_token = String::new();
+    let mut cleaned = String::new();
+    let mut nfkc_line = String::new();
+    let mut raw_img_matches: Vec<&str> = Vec::new();
+
+    for (rel_idx, raw_line) in content.split('\n').enumerate() {
+        if rel_idx > 0 {
+            canonical_text.push('\n');
+        }
+        let line_no = base_line_idx + rel_idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let had_cr = line.len() != raw_line.len();
+        if had_cr {
+            canonical_modified = true;
+        }
+
+        // Pure-ASCII line fast path: zero scratch allocations; only invoke regex if byte prefilter fires.
+        if line.is_ascii() {
+            if may_contain_external_md_img(line.as_bytes()) {
+                if let Some(re) = md_external_img_regex() {
+                    for m in re.find_iter(line) {
+                        let col = m.start() + 1;
+                        let first_char = m
+                            .as_str()
+                            .as_bytes()
+                            .first()
+                            .copied()
+                            .map_or('!', char::from);
+                        let escaped = escape_snippet(m.as_str(), 80);
+                        findings.push(Tr39Finding {
+                            file: file.to_string(),
+                            line: line_no,
+                            column: col,
+                            codepoint: format_codepoint(first_char),
+                            codepoint_u32: first_char as u32,
+                            category: Tr39Category::ExternalMarkdownImage,
+                            severity: Tr39Category::ExternalMarkdownImage.default_severity(),
+                            detail: format!(
+                                "External Markdown image URI denied by cleanroom policy: `{escaped}`"
+                            ),
+                            snippet: escaped,
+                        });
+                    }
+                }
+            }
+            canonical_text.push_str(line);
+            continue;
+        }
+
+        // Non-ASCII slow path with reusable scratch buffers and lazy per-line snippet escaping.
+        chars.clear();
+        chars.extend(line.chars());
+        replacements.clear();
+        replacements.resize(chars.len(), None);
+        strip_mask.clear();
+        strip_mask.resize(chars.len(), false);
+        let mut escaped_line_cache: Option<String> = None;
+
+        // Pass 1: Detect directly forbidden invisible / stego / bidi / VS codepoints.
+        for (idx, &ch) in chars.iter().enumerate() {
+            let col = idx + 1;
+            if is_unicode_tag(ch) {
+                strip_mask[idx] = true;
+                let cp = ch as u32;
+                let cp_str = format_codepoint(ch);
+                let detail = if (0xE0020..=0xE007E).contains(&cp) {
+                    let ascii = char::from_u32(cp - 0xE0000).unwrap_or('?');
+                    format!("Unicode Tag character {cp_str} (smuggled ASCII '{ascii}')")
+                } else {
+                    format!("Unicode Tag control character {cp_str}")
+                };
+                let snippet = escaped_line_cache
+                    .get_or_insert_with(|| escape_snippet(line, 80))
+                    .clone();
+                findings.push(Tr39Finding {
+                    file: file.to_string(),
+                    line: line_no,
+                    column: col,
+                    codepoint: cp_str,
+                    codepoint_u32: cp,
+                    category: Tr39Category::UnicodeTag,
+                    severity: Tr39Category::UnicodeTag.default_severity(),
+                    detail,
+                    snippet,
+                });
+            } else if is_bidi_control(ch) {
+                strip_mask[idx] = true;
+                let cp_str = format_codepoint(ch);
+                let detail = format!("Bidirectional control {cp_str} ({})", bidi_control_name(ch));
+                let snippet = escaped_line_cache
+                    .get_or_insert_with(|| escape_snippet(line, 80))
+                    .clone();
+                findings.push(Tr39Finding {
+                    file: file.to_string(),
+                    line: line_no,
+                    column: col,
+                    codepoint: cp_str,
+                    codepoint_u32: ch as u32,
+                    category: Tr39Category::BidiControl,
+                    severity: Tr39Category::BidiControl.default_severity(),
+                    detail,
+                    snippet,
+                });
+            } else if is_zero_width_or_invisible(ch) {
+                strip_mask[idx] = true;
+                let cp_str = format_codepoint(ch);
+                let detail = format!(
+                    "Zero-width/invisible character {cp_str} ({})",
+                    invisible_char_name(ch)
+                );
+                let snippet = escaped_line_cache
+                    .get_or_insert_with(|| escape_snippet(line, 80))
+                    .clone();
+                findings.push(Tr39Finding {
+                    file: file.to_string(),
+                    line: line_no,
+                    column: col,
+                    codepoint: cp_str,
+                    codepoint_u32: ch as u32,
+                    category: Tr39Category::ZeroWidthInvisible,
+                    severity: Tr39Category::ZeroWidthInvisible.default_severity(),
+                    detail,
+                    snippet,
+                });
+            } else if is_variation_selector(ch) {
+                strip_mask[idx] = true;
+                let cp_str = format_codepoint(ch);
+                let detail =
+                    format!("Variation Selector {cp_str} used for invisible payload smuggling");
+                let snippet = escaped_line_cache
+                    .get_or_insert_with(|| escape_snippet(line, 80))
+                    .clone();
+                findings.push(Tr39Finding {
+                    file: file.to_string(),
+                    line: line_no,
+                    column: col,
+                    codepoint: cp_str,
+                    codepoint_u32: ch as u32,
+                    category: Tr39Category::VariationSelector,
+                    severity: Tr39Category::VariationSelector.default_severity(),
+                    detail,
+                    snippet,
+                });
+            }
+        }
+
+        // Pass 2: Tokenize visible characters (skipping stripped invisibles so attackers cannot
+        // split a mixed-script identifier with ZWSP) and detect mixed-script confusables.
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if strip_mask[idx] || !is_token_char(chars[idx]) {
+                idx += 1;
+                continue;
+            }
+            token_indices.clear();
+            while idx < chars.len() {
+                if strip_mask[idx] {
+                    idx += 1;
+                    continue;
+                }
+                if is_token_char(chars[idx]) {
+                    token_indices.push(idx);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut has_ascii_alnum = false;
+            let mut has_sigil_or_path = false;
+            let mut has_math_or_fullwidth = false;
+            confusable_positions.clear();
+            let mut all_skeletonizable = !token_indices.is_empty();
+            skeleton_lower.clear();
+            raw_token.clear();
+
+            for &pos in &token_indices {
+                let ch = chars[pos];
+                raw_token.push(ch);
+                if ch.is_ascii_alphanumeric() {
+                    has_ascii_alnum = true;
+                    skeleton_lower.push(ch.to_ascii_lowercase());
+                } else if matches!(ch, '_' | '/' | '$') {
+                    has_sigil_or_path = true;
+                    skeleton_lower.push(ch);
+                } else if matches!(ch, '-' | '.') {
+                    skeleton_lower.push(ch);
+                } else if let Some(skel) = confusable_ascii_skeleton(ch) {
+                    if is_math_or_fullwidth_confusable(ch) {
+                        has_math_or_fullwidth = true;
+                    }
+                    confusable_positions.push((pos, ch, skel));
+                    skeleton_lower.push(skel.to_ascii_lowercase());
+                } else {
+                    all_skeletonizable = false;
+                }
+            }
+
+            let trimmed_skeleton = skeleton_lower.trim_matches(|c| matches!(c, '.' | '-' | '/'));
+            let is_sensitive_pure_spoof = !confusable_positions.is_empty()
+                && all_skeletonizable
+                && SENSITIVE_SPOOF_KEYWORDS
+                    .binary_search(&trimmed_skeleton)
+                    .is_ok();
+
+            let should_flag_token = !confusable_positions.is_empty()
+                && (has_ascii_alnum
+                    || has_math_or_fullwidth
+                    || is_sensitive_pure_spoof
+                    || (has_sigil_or_path && all_skeletonizable));
+
+            if should_flag_token {
+                let escaped_tok = escape_snippet(&raw_token, 64);
+                for &(pos, ch, skel) in &confusable_positions {
+                    replacements[pos] = Some(skel);
+                    let cp_str = format_codepoint(ch);
+                    let detail = format!(
+                        "{} confusable {cp_str} looks like ASCII '{skel}' inside token `{escaped_tok}` (skeleton `{skeleton_lower}`)",
+                        confusable_script_label(ch),
+                    );
+                    findings.push(Tr39Finding {
+                        file: file.to_string(),
+                        line: line_no,
+                        column: pos + 1,
+                        codepoint: cp_str,
+                        codepoint_u32: ch as u32,
+                        category: Tr39Category::MixedScriptConfusable,
+                        severity: Tr39Category::MixedScriptConfusable.default_severity(),
+                        detail,
+                        snippet: escaped_tok.clone(),
+                    });
+                }
+            }
+        }
+
+        // Pass 3: Detect external Markdown image exfiltration URIs (`![...](https://...)` or `<img src=...>`).
+        raw_img_matches.clear();
+        if may_contain_external_md_img(line.as_bytes()) {
+            if let Some(re) = md_external_img_regex() {
+                for m in re.find_iter(line) {
+                    raw_img_matches.push(m.as_str());
+                    let col = line
+                        .get(..m.start())
+                        .map_or(1, |prefix| prefix.chars().count() + 1);
+                    let first_char = m.as_str().chars().next().unwrap_or('!');
+                    let escaped = escape_snippet(m.as_str(), 80);
+                    findings.push(Tr39Finding {
+                        file: file.to_string(),
+                        line: line_no,
+                        column: col,
+                        codepoint: format_codepoint(first_char),
+                        codepoint_u32: first_char as u32,
+                        category: Tr39Category::ExternalMarkdownImage,
+                        severity: Tr39Category::ExternalMarkdownImage.default_severity(),
+                        detail: format!(
+                            "External Markdown image URI denied by cleanroom policy: `{escaped}`"
+                        ),
+                        snippet: escaped,
+                    });
+                }
+            }
+        }
+
+        // Build canonical NFKC-stripped line reusing scratch buffers.
+        // If `cleaned` is pure ASCII after stego/homoglyph normalization, NFKC is identity!
+        cleaned.clear();
+        cleaned.reserve(line.len());
+        for (i, &ch) in chars.iter().enumerate() {
+            if strip_mask[i] {
+                continue;
+            }
+            if let Some(rep) = replacements[i] {
+                cleaned.push(rep);
+            } else {
+                cleaned.push(ch);
+            }
+        }
+        let final_line: &str = if cleaned.is_ascii() {
+            &cleaned
+        } else {
+            nfkc_line.clear();
+            nfkc_line.extend(cleaned.nfkc().filter(|&c| !is_stripped_stego_char(c)));
+            &nfkc_line
+        };
+
+        // Catch external Markdown image URIs obfuscated with zero-width/tag/fullwidth chars.
+        if final_line != line {
+            canonical_modified = true;
+            if may_contain_external_md_img(final_line.as_bytes()) {
+                if let Some(re) = md_external_img_regex() {
+                    for m in re.find_iter(final_line) {
+                        if raw_img_matches.contains(&m.as_str()) {
+                            continue;
+                        }
+                        let col = if final_line.is_ascii() {
+                            m.start() + 1
+                        } else {
+                            final_line
+                                .get(..m.start())
+                                .map_or(1, |prefix| prefix.chars().count() + 1)
+                        };
+                        let first_char = m.as_str().chars().next().unwrap_or('!');
+                        let escaped = escape_snippet(m.as_str(), 80);
+                        findings.push(Tr39Finding {
+                            file: file.to_string(),
+                            line: line_no,
+                            column: col,
+                            codepoint: format_codepoint(first_char),
+                            codepoint_u32: first_char as u32,
+                            category: Tr39Category::ExternalMarkdownImage,
+                            severity: Tr39Category::ExternalMarkdownImage.default_severity(),
+                            detail: format!(
+                                "Obfuscated external Markdown image URI denied by cleanroom policy: `{escaped}`"
+                            ),
+                            snippet: escaped,
+                        });
+                    }
+                }
+            }
+        }
+
+        canonical_text.push_str(final_line);
+    }
+
+    (canonical_text, findings, canonical_modified)
+}
+
 /// Deterministically scans text for TR39 hostile Unicode payloads, mixed-script confusables,
 /// and external Markdown image exfiltration URIs, returning exact findings and canonical
 /// NFKC-stripped text.
 #[must_use]
 pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
+    let file = file.into();
+    let raw_digest = blake3_digest(content.as_bytes());
+
+    // Whole-buffer pure-ASCII + LF fast path: every pure-ASCII string is mathematically
+    // NFKC-invariant and contains zero Unicode tag, bidi, zero-width, variation-selector, or
+    // mixed-script confusable scalars.
+    if content.is_ascii() && memchr::memchr(b'\r', content.as_bytes()).is_none() {
+        let mut findings = Vec::new();
+        if may_contain_external_md_img(content.as_bytes()) {
+            if let Some(re) = md_external_img_regex() {
+                for (line_idx, line) in content.split('\n').enumerate() {
+                    if !may_contain_external_md_img(line.as_bytes()) {
+                        continue;
+                    }
+                    let line_no = line_idx + 1;
+                    for m in re.find_iter(line) {
+                        let col = m.start() + 1;
+                        let first_char = m
+                            .as_str()
+                            .as_bytes()
+                            .first()
+                            .copied()
+                            .map_or('!', char::from);
+                        let escaped = escape_snippet(m.as_str(), 80);
+                        findings.push(Tr39Finding {
+                            file: file.clone(),
+                            line: line_no,
+                            column: col,
+                            codepoint: format_codepoint(first_char),
+                            codepoint_u32: first_char as u32,
+                            category: Tr39Category::ExternalMarkdownImage,
+                            severity: Tr39Category::ExternalMarkdownImage.default_severity(),
+                            detail: format!(
+                                "External Markdown image URI denied by cleanroom policy: `{escaped}`"
+                            ),
+                            snippet: escaped,
+                        });
+                    }
+                }
+            }
+        }
+
+        let canonical_text = content.to_owned();
+        let sanitized_digest = raw_digest.clone();
+        return finalize_tr39_result(file, findings, canonical_text, raw_digest, sanitized_digest);
+    }
+
+    let (canonical_text, findings, canonical_modified) = if content.len()
+        >= PARALLEL_TR39_CHUNK_THRESHOLD
+    {
+        let target_chunks = (rayon::current_num_threads() * 2).clamp(2, 32);
+        let chunks = split_line_aligned_chunks(content, target_chunks);
+        if chunks.len() > 1 {
+            let results: Vec<(String, Vec<Tr39Finding>, bool)> = chunks
+                .par_iter()
+                .map(|&(base_idx, slice)| scan_lines_chunk(&file, slice, base_idx))
+                .collect();
+
+            let total_canon_len: usize = results
+                .iter()
+                .map(|(c, _, _)| c.len())
+                .sum::<usize>()
+                .saturating_add(results.len().saturating_sub(1));
+            let total_findings: usize = results.iter().map(|(_, f, _)| f.len()).sum();
+            let mut merged_canon = String::with_capacity(total_canon_len);
+            let mut merged_findings = Vec::with_capacity(total_findings);
+            let mut any_modified = false;
+
+            for (idx, (chunk_canon, chunk_findings, modified)) in results.into_iter().enumerate() {
+                if idx > 0 {
+                    merged_canon.push('\n');
+                }
+                merged_canon.push_str(&chunk_canon);
+                merged_findings.extend(chunk_findings);
+                any_modified |= modified;
+            }
+            (merged_canon, merged_findings, any_modified)
+        } else {
+            scan_lines_chunk(&file, content, 0)
+        }
+    } else {
+        scan_lines_chunk(&file, content, 0)
+    };
+
+    let sanitized_digest = if canonical_modified {
+        blake3_digest(canonical_text.as_bytes())
+    } else {
+        raw_digest.clone()
+    };
+
+    finalize_tr39_result(file, findings, canonical_text, raw_digest, sanitized_digest)
+}
+
+fn finalize_tr39_result(
+    file: String,
+    mut findings: Vec<Tr39Finding>,
+    canonical_text: String,
+    raw_digest: String,
+    sanitized_digest: String,
+) -> Tr39SanitizeResult {
+    // Sort findings deterministically by (line, column, category, codepoint_u32).
+    findings.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.codepoint_u32.cmp(&b.codepoint_u32))
+    });
+
+    let mut classes: BTreeSet<String> = DEFAULT_REJECTED_CODEPOINT_CLASSES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for f in &findings {
+        classes.insert(f.category.policy_class_name().to_string());
+    }
+
+    Tr39SanitizeResult {
+        file,
+        clean: findings.is_empty(),
+        findings,
+        canonical_text,
+        raw_digest,
+        sanitized_digest,
+        rejected_classes: classes.into_iter().collect(),
+    }
+}
+
+/// Unoptimized `v0.1.0` reference implementation of [`scan_text`] retained for property-based
+/// equivalence verification against the `v0.2.0` pure-ASCII fast path.
+#[doc(hidden)]
+#[must_use]
+pub fn scan_text_reference(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
     let file = file.into();
     let raw_digest = blake3_digest(content.as_bytes());
     let mut findings = Vec::new();
@@ -438,7 +986,6 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
         let mut replacements: Vec<Option<char>> = vec![None; chars.len()];
         let mut strip_mask: Vec<bool> = vec![false; chars.len()];
 
-        // Pass 1: Detect directly forbidden invisible / stego / bidi / VS codepoints.
         for (idx, &ch) in chars.iter().enumerate() {
             let col = idx + 1;
             if is_unicode_tag(ch) {
@@ -518,8 +1065,6 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
             }
         }
 
-        // Pass 2: Tokenize visible characters (skipping stripped invisibles so attackers cannot
-        // split a mixed-script identifier with ZWSP) and detect mixed-script confusables.
         let mut idx = 0usize;
         while idx < chars.len() {
             if strip_mask[idx] || !is_token_char(chars[idx]) {
@@ -607,7 +1152,6 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
             }
         }
 
-        // Pass 3: Detect external Markdown image exfiltration URIs (`![...](https://...)` or `<img src=...>`).
         let mut raw_img_matches: BTreeSet<String> = BTreeSet::new();
         if let Some(re) = md_external_img_regex() {
             for m in re.find_iter(line) {
@@ -633,7 +1177,6 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
             }
         }
 
-        // Build canonical NFKC-stripped line.
         let mut cleaned = String::with_capacity(line.len());
         for (i, &ch) in chars.iter().enumerate() {
             if strip_mask[i] {
@@ -650,7 +1193,6 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
             .filter(|&c| !is_stripped_stego_char(c))
             .collect();
 
-        // Catch external Markdown image URIs obfuscated with zero-width/tag/fullwidth chars.
         if nfkc_line != line {
             if let Some(re) = md_external_img_regex() {
                 for m in re.find_iter(&nfkc_line) {
@@ -682,35 +1224,9 @@ pub fn scan_text(file: impl Into<String>, content: &str) -> Tr39SanitizeResult {
         canonical_lines.push(nfkc_line);
     }
 
-    // Sort findings deterministically by (line, column, category, codepoint_u32).
-    findings.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.column.cmp(&b.column))
-            .then_with(|| a.category.cmp(&b.category))
-            .then_with(|| a.codepoint_u32.cmp(&b.codepoint_u32))
-    });
-
     let canonical_text = canonical_lines.join("\n");
     let sanitized_digest = blake3_digest(canonical_text.as_bytes());
-
-    let mut classes: BTreeSet<String> = DEFAULT_REJECTED_CODEPOINT_CLASSES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for f in &findings {
-        classes.insert(f.category.policy_class_name().to_string());
-    }
-
-    Tr39SanitizeResult {
-        file,
-        clean: findings.is_empty(),
-        findings,
-        canonical_text,
-        raw_digest,
-        sanitized_digest,
-        rejected_classes: classes.into_iter().collect(),
-    }
+    finalize_tr39_result(file, findings, canonical_text, raw_digest, sanitized_digest)
 }
 
 /// Convenience helper returning only the canonical NFKC-stripped text for `content`.
@@ -728,82 +1244,37 @@ pub fn scan_file(repo_root: &Path, path: &Path) -> Result<Tr39SanitizeResult, Cl
     Ok(scan_text(rel, &content))
 }
 
-/// Walks `repo_root` and scans every agent rules, instruction, prompt, and MCP file
-/// (plus any explicitly supplied `extra_paths`), returning a deterministic [`Tr39RepoReport`].
-pub fn scan_repo_rules(
-    repo_root: &Path,
-    extra_paths: &[PathBuf],
+/// Scans all TR39 target files previously classified by [`CleanroomRepoIndex`] in parallel,
+/// returning a deterministic [`Tr39RepoReport`].
+pub fn scan_repo_rules_with_index(
+    index: &CleanroomRepoIndex,
 ) -> Result<Tr39RepoReport, CleanroomError> {
-    ensure_repo_dir(repo_root)?;
-
-    let mut target_files: BTreeSet<String> = BTreeSet::new();
-    let mut visited_files: usize = 0;
-
-    for entry in WalkDir::new(repo_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_symlink() {
-                return false;
-            }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !should_skip_dir(&name);
-            }
-            true
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let path = err.path().unwrap_or(repo_root).to_path_buf();
-                if let Some(io_err) = err.into_io_error() {
-                    return Err(CleanroomError::Io {
-                        path,
-                        source: io_err,
-                    });
-                }
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
+    let targets = index.rules_files();
+    let mut file_results: Vec<Tr39SanitizeResult> = if targets.len() <= 1 {
+        let mut out = Vec::with_capacity(targets.len());
+        for entry in targets {
+            let content = read_to_string_checked(&entry.abs_path)?;
+            out.push(scan_text(entry.rel_path.clone(), &content));
         }
-        visited_files += 1;
-        if visited_files > MAX_CLEANROOM_WALK_FILES {
-            return Err(CleanroomError::InvalidPath(format!(
-                "repository walk exceeded cleanroom file cap ({MAX_CLEANROOM_WALK_FILES})"
-            )));
-        }
-        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
-            let rel_str = normalize_rel_path(rel);
-            if is_agent_rules_path(&rel_str) {
-                target_files.insert(rel_str);
-            }
-        }
-    }
-
-    for extra in extra_paths {
-        if let Some((_, rel_str)) = resolve_contained_in_repo_optional(repo_root, extra)? {
-            target_files.insert(rel_str);
-        }
-    }
-
-    let mut scanned_files = Vec::new();
-    let mut file_results = Vec::new();
-    let mut all_findings = Vec::new();
-
-    for rel_path in target_files {
-        let res = scan_file(repo_root, Path::new(&rel_path))?;
-        scanned_files.push(res.file.clone());
-        all_findings.extend(res.findings.iter().cloned());
-        file_results.push(res);
-    }
+        out
+    } else {
+        targets
+            .par_iter()
+            .map(|entry| {
+                let content = read_to_string_checked(&entry.abs_path)?;
+                Ok(scan_text(entry.rel_path.clone(), &content))
+            })
+            .collect::<Result<Vec<_>, CleanroomError>>()?
+    };
 
     file_results.sort_by(|a, b| a.file.cmp(&b.file));
+    let mut scanned_files = Vec::with_capacity(file_results.len());
+    let mut all_findings = Vec::new();
+    for res in &file_results {
+        scanned_files.push(res.file.clone());
+        all_findings.extend(res.findings.iter().cloned());
+    }
+
     scanned_files.sort();
     all_findings.sort_by(|a, b| {
         a.file
@@ -819,4 +1290,14 @@ pub fn scan_repo_rules(
         clean: all_findings.is_empty(),
         findings: all_findings,
     })
+}
+
+/// Walks `repo_root` and scans every agent rules, instruction, prompt, and MCP file
+/// (plus any explicitly supplied `extra_paths`), returning a deterministic [`Tr39RepoReport`].
+pub fn scan_repo_rules(
+    repo_root: &Path,
+    extra_paths: &[PathBuf],
+) -> Result<Tr39RepoReport, CleanroomError> {
+    let index = CleanroomRepoIndex::walk(repo_root, &[], extra_paths)?;
+    scan_repo_rules_with_index(&index)
 }

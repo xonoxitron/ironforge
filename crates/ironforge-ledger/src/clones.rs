@@ -16,9 +16,12 @@
 //!    canonical clone families with stable BLAKE3 `family_hash` digests and evaluates the
 //!    blueprint's AuthZ-drift threshold ($\ge 2$ guarded siblings and $\ge 80\%$ guarded ratio).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
 
 use ironforge_protocol::{blake3_digest, SbmCloneFamily};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{CLONE_AUTHZ_DRIFT_MIN_GUARDED, CLONE_AUTHZ_DRIFT_THRESHOLD_PCT};
@@ -122,107 +125,114 @@ pub struct CloneAnalysisResult {
 
 /// Well-known structural keywords preserved verbatim during token normalization across
 /// Python, TypeScript/JavaScript, Rust, and Go.
-const STRUCTURAL_KEYWORDS: &[&str] = &[
-    "if",
-    "else",
-    "elif",
-    "for",
-    "while",
-    "loop",
-    "match",
-    "switch",
-    "case",
-    "return",
-    "await",
-    "async",
-    "try",
-    "catch",
-    "except",
-    "finally",
-    "raise",
-    "throw",
-    "new",
-    "let",
-    "const",
-    "var",
-    "def",
-    "fn",
-    "func",
-    "function",
-    "struct",
-    "class",
-    "with",
-    "as",
-    "in",
-    "and",
-    "or",
-    "not",
-    "true",
-    "false",
-    "True",
-    "False",
-    "None",
-    "null",
-    "undefined",
-    "nil",
-    "Ok",
-    "Err",
-    "Some",
-    "Result",
-    "SELECT",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "FROM",
-    "WHERE",
-    "INTO",
-];
+#[inline]
+fn is_structural_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "if" | "else"
+            | "elif"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "switch"
+            | "case"
+            | "return"
+            | "await"
+            | "async"
+            | "try"
+            | "catch"
+            | "except"
+            | "finally"
+            | "raise"
+            | "throw"
+            | "new"
+            | "let"
+            | "const"
+            | "var"
+            | "def"
+            | "fn"
+            | "func"
+            | "function"
+            | "struct"
+            | "class"
+            | "with"
+            | "as"
+            | "in"
+            | "and"
+            | "or"
+            | "not"
+            | "true"
+            | "false"
+            | "True"
+            | "False"
+            | "None"
+            | "null"
+            | "undefined"
+            | "nil"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "Result"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "FROM"
+            | "WHERE"
+            | "INTO"
+    )
+}
 
 /// Auth-barrier identifier hints stripped during clone normalization so removing an inline guard
 /// call does not mask a copy-pasted sibling handler.
-const BARRIER_TOKEN_HINTS: &[&str] = &[
-    "require_auth",
-    "require_admin",
-    "require_role",
-    "require_permission",
-    "require_scope",
-    "requireAuth",
-    "requireAdmin",
-    "requireRole",
-    "requirePermission",
-    "verify_auth",
-    "verify_admin",
-    "verify_token",
-    "verify_jwt",
-    "verify_tenant",
-    "verify_tenant_scope",
-    "verifyAuth",
-    "verifyAdmin",
-    "verifyToken",
-    "verifyJwt",
-    "verifyTenantScope",
-    "check_auth",
-    "check_admin",
-    "check_permission",
-    "check_tenant",
-    "checkAuth",
-    "checkAdmin",
-    "checkPermission",
-    "authenticate",
-    "authorize",
-    "auth_required",
-    "login_required",
-    "permission_required",
-    "roles_required",
-    "jwt_required",
-    "authMiddleware",
-    "auth_middleware",
-    "ensure_auth",
-    "ensure_admin",
-    "assert_authenticated",
-    "Depends",
-    "Security",
-];
+#[inline]
+fn is_builtin_barrier_hint(tok: &str) -> bool {
+    matches!(
+        tok,
+        "require_auth"
+            | "require_admin"
+            | "require_role"
+            | "require_permission"
+            | "require_scope"
+            | "requireAuth"
+            | "requireAdmin"
+            | "requireRole"
+            | "requirePermission"
+            | "verify_auth"
+            | "verify_admin"
+            | "verify_token"
+            | "verify_jwt"
+            | "verify_tenant"
+            | "verify_tenant_scope"
+            | "verifyAuth"
+            | "verifyAdmin"
+            | "verifyToken"
+            | "verifyJwt"
+            | "verifyTenantScope"
+            | "check_auth"
+            | "check_admin"
+            | "check_permission"
+            | "check_tenant"
+            | "checkAuth"
+            | "checkAdmin"
+            | "checkPermission"
+            | "authenticate"
+            | "authorize"
+            | "auth_required"
+            | "login_required"
+            | "permission_required"
+            | "roles_required"
+            | "jwt_required"
+            | "authMiddleware"
+            | "auth_middleware"
+            | "ensure_auth"
+            | "ensure_admin"
+            | "assert_authenticated"
+            | "Depends"
+            | "Security"
+    )
+}
 
 /// Returns `true` when the single-quote byte at `quote_pos` in `source` begins a Rust lifetime
 /// (e.g., `&'a`, `<'a>`, `&'static str`, `T: 'static`) rather than a quoted string/char literal.
@@ -440,16 +450,186 @@ pub fn strip_comments(source: &str) -> String {
     out
 }
 
+fn strip_comments_cow(source: &str) -> Cow<'_, str> {
+    let bytes = source.as_bytes();
+    let has_comment_marker = memchr::memchr(b'#', bytes).is_some()
+        || memchr::memchr_iter(b'/', bytes)
+            .any(|i| i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'));
+    if !has_comment_marker {
+        return Cow::Borrowed(source);
+    }
+    Cow::Owned(strip_comments(source))
+}
+
 /// Tokenizes source code into canonical tokens (preserving multi-char operators, literals, and identifiers).
 #[must_use]
 pub fn tokenize_canonical(source: &str) -> Vec<String> {
-    let stripped = strip_comments(source);
+    let stripped_cow = strip_comments_cow(source);
+    let stripped: &str = stripped_cow.as_ref();
     let bytes = stripped.as_bytes();
     let len = bytes.len();
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(len / 4);
     let mut i = 0;
 
     while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if b < 0x80 {
+            // Python triple-quoted string literal
+            if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+                let start = i;
+                let q = b;
+                i += 3;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        i += 1;
+                        if let Some(next_ch) = stripped[i..].chars().next() {
+                            i += next_ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    if c == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                    if c < 0x80 {
+                        i += 1;
+                    } else if let Some(next_ch) = stripped[i..].chars().next() {
+                        i += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(stripped[start..i].to_string());
+                continue;
+            }
+
+            // Rust lifetime quote (`'a`, `'static`) emitted as standalone punctuation token
+            if b == b'\'' && is_rust_lifetime_quote(stripped, i) {
+                tokens.push("'".to_string());
+                i += 1;
+                continue;
+            }
+
+            // String literal
+            if b == b'"' || b == b'\'' || b == b'`' {
+                let start = i;
+                let quote = b;
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        i += 1;
+                        if let Some(next_ch) = stripped[i..].chars().next() {
+                            i += next_ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    if c == quote {
+                        i += 1;
+                        break;
+                    }
+                    if c < 0x80 {
+                        i += 1;
+                    } else if let Some(next_ch) = stripped[i..].chars().next() {
+                        i += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(stripped[start..i].to_string());
+                continue;
+            }
+
+            // Number literal
+            if b.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                tokens.push(stripped[start..i].to_string());
+                continue;
+            }
+
+            // ASCII-start identifier / keyword (continues cleanly across Unicode chars if any)
+            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                let start = i;
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c < 0x80 {
+                        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else if let Some(ch) = stripped[i..].chars().next() {
+                        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                            i += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(stripped[start..i].to_string());
+                continue;
+            }
+
+            // 3-char ASCII operators
+            if i + 3 <= len {
+                if let Some(three) = stripped.get(i..i + 3) {
+                    if matches!(three, "===" | "!==" | "..." | "..=") {
+                        tokens.push(three.to_string());
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 2-char ASCII operators
+            if i + 2 <= len {
+                if let Some(two) = stripped.get(i..i + 2) {
+                    if matches!(
+                        two,
+                        "&&" | "||"
+                            | "=="
+                            | "!="
+                            | "<="
+                            | ">="
+                            | "=>"
+                            | "->"
+                            | "::"
+                            | "+="
+                            | "-="
+                            | "*="
+                            | "/="
+                            | ":="
+                            | "??"
+                            | "?."
+                    ) {
+                        tokens.push(two.to_string());
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+
+            tokens.push(stripped[i..i + 1].to_string());
+            i += 1;
+            continue;
+        }
+
+        // Non-ASCII character handling
         let Some(ch) = stripped[i..].chars().next() else {
             break;
         };
@@ -457,177 +637,38 @@ pub fn tokenize_canonical(source: &str) -> Vec<String> {
             i += ch.len_utf8();
             continue;
         }
-
-        // Python triple-quoted string literal
-        if (ch == '"' || ch == '\'')
-            && i + 2 < len
-            && bytes[i + 1] == ch as u8
-            && bytes[i + 2] == ch as u8
-        {
-            let q = ch as u8;
-            let mut lit = String::new();
-            lit.push(ch);
-            lit.push(ch);
-            lit.push(ch);
-            i += 3;
-            while i < len {
-                let c = bytes[i];
-                if c == b'\\' && i + 1 < len {
-                    if let Some(esc) = stripped[i..].chars().next() {
-                        lit.push(esc);
-                        i += esc.len_utf8();
-                    }
-                    if i < len {
-                        if let Some(next_ch) = stripped[i..].chars().next() {
-                            lit.push(next_ch);
-                            i += next_ch.len_utf8();
-                        }
-                    }
-                    continue;
-                }
-                if c == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
-                    lit.push(ch);
-                    lit.push(ch);
-                    lit.push(ch);
-                    i += 3;
-                    break;
-                }
-                if let Some(next_ch) = stripped[i..].chars().next() {
-                    lit.push(next_ch);
-                    i += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            tokens.push(lit);
-            continue;
-        }
-
-        // Rust lifetime quote (`'a`, `'static`) emitted as standalone punctuation token
-        if ch == '\'' && is_rust_lifetime_quote(&stripped, i) {
-            tokens.push("'".to_string());
-            i += 1;
-            continue;
-        }
-
-        // String literal
-        if ch == '"' || ch == '\'' || ch == '`' {
-            let quote = ch;
-            let mut lit = String::new();
-            lit.push(ch);
-            i += 1;
-            while i < len {
-                let Some(c) = stripped[i..].chars().next() else {
-                    break;
-                };
-                lit.push(c);
-                i += c.len_utf8();
-                if c == '\\' && i < len {
-                    if let Some(next_ch) = stripped[i..].chars().next() {
-                        lit.push(next_ch);
-                        i += next_ch.len_utf8();
-                    }
-                    continue;
-                }
-                if c == quote {
-                    break;
-                }
-            }
-            tokens.push(lit);
-            continue;
-        }
-
-        // Number literal
-        if ch.is_ascii_digit() {
-            let mut num = String::new();
-            while i < len {
-                let Some(c) = stripped[i..].chars().next() else {
-                    break;
-                };
-                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
-                    num.push(c);
-                    i += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            tokens.push(num);
-            continue;
-        }
-
-        // Identifier / keyword (Unicode-aware so multi-byte identifiers stay intact)
-        if ch.is_alphabetic() || ch == '_' || ch == '$' {
-            let mut ident = String::new();
+        if ch.is_alphabetic() {
+            let start = i;
+            i += ch.len_utf8();
             while i < len {
                 let Some(c) = stripped[i..].chars().next() else {
                     break;
                 };
                 if c.is_alphanumeric() || c == '_' || c == '$' {
-                    ident.push(c);
                     i += c.len_utf8();
                 } else {
                     break;
                 }
             }
-            tokens.push(ident);
+            tokens.push(stripped[start..i].to_string());
             continue;
         }
-
-        // 3-char ASCII operators
-        if ch.is_ascii() && i + 3 <= len {
-            if let Some(three) = stripped.get(i..i + 3) {
-                if matches!(three, "===" | "!==" | "..." | "..=") {
-                    tokens.push(three.to_string());
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-
-        // 2-char ASCII operators
-        if ch.is_ascii() && i + 2 <= len {
-            if let Some(two) = stripped.get(i..i + 2) {
-                if matches!(
-                    two,
-                    "&&" | "||"
-                        | "=="
-                        | "!="
-                        | "<="
-                        | ">="
-                        | "=>"
-                        | "->"
-                        | "::"
-                        | "+="
-                        | "-="
-                        | "*="
-                        | "/="
-                        | ":="
-                        | "??"
-                        | "?."
-                ) {
-                    tokens.push(two.to_string());
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-
-        tokens.push(ch.to_string());
-        i += ch.len_utf8();
+        let next_i = i + ch.len_utf8();
+        tokens.push(stripped[i..next_i].to_string());
+        i = next_i;
     }
 
     tokens
 }
 
 /// Normalizes a function body into Type-2 clone tokens:
-/// - Strips barrier guard statements/calls listed in `barrier_names` or built-in `BARRIER_TOKEN_HINTS`.
+/// - Strips barrier guard statements/calls listed in `barrier_names` or built-in barrier hints.
 /// - Replaces string literals with `$STR` and numeric literals with `$NUM`.
 /// - Preserves structural keywords, operators, call targets (`foo(`), and member selectors (`.bar`, `::bar`).
 /// - Normalizes bare local variable identifiers to `$VAR` so variable renames preserve clone identity.
 #[must_use]
 pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<String> {
     let raw = tokenize_canonical(body);
-    let extra_barriers: BTreeSet<&str> = barrier_names.iter().map(String::as_str).collect();
     let mut normalized = Vec::with_capacity(raw.len());
     let mut i = 0;
 
@@ -635,7 +676,7 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
         let tok = &raw[i];
 
         // Skip decorator/attribute guards like `@require_admin` or `@login_required(...)`
-        if tok == "@" && i + 1 < raw.len() && is_barrier_token(&raw[i + 1], &extra_barriers) {
+        if tok == "@" && i + 1 < raw.len() && is_barrier_token(&raw[i + 1], barrier_names) {
             i += 2;
             if i < raw.len() && raw[i] == "(" {
                 i = skip_balanced_parens(&raw, i);
@@ -644,7 +685,7 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
         }
 
         // Skip explicit auth-barrier call invocations (`verify_admin(...)` / `await check_auth(...)`)
-        if is_barrier_token(tok, &extra_barriers) {
+        if is_barrier_token(tok, barrier_names) {
             // Also drop preceding `await` if it only awaited this barrier call.
             if normalized.last().is_some_and(|prev| prev == "await") {
                 normalized.pop();
@@ -686,7 +727,7 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
             let next_is_call = i + 1 < raw.len() && raw[i + 1] == "(";
             if prev_is_fn_decl {
                 normalized.push("$FN".to_string());
-            } else if STRUCTURAL_KEYWORDS.contains(&tok.as_str()) || next_is_call {
+            } else if is_structural_keyword(tok.as_str()) || next_is_call {
                 normalized.push(tok.clone());
             } else if prev_is_accessor {
                 normalized.push("$FIELD".to_string());
@@ -703,8 +744,9 @@ pub fn normalize_function_tokens(body: &str, barrier_names: &[String]) -> Vec<St
     normalized
 }
 
-fn is_barrier_token(tok: &str, extra_barriers: &BTreeSet<&str>) -> bool {
-    BARRIER_TOKEN_HINTS.contains(&tok) || extra_barriers.contains(tok)
+#[inline]
+fn is_barrier_token(tok: &str, extra_barriers: &[String]) -> bool {
+    is_builtin_barrier_hint(tok) || extra_barriers.iter().any(|b| b == tok)
 }
 
 fn skip_balanced_parens(tokens: &[String], open_idx: usize) -> usize {
@@ -744,34 +786,40 @@ pub fn build_shingles(tokens: &[String], shingle_size: usize) -> BTreeSet<String
     shingles
 }
 
-/// Computes a deterministic 64-permutation keyed BLAKE3 MinHash signature over `shingles`.
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn hash_shingle_pair(shingle: &str) -> (u64, u64) {
+    let hash = blake3::hash(shingle.as_bytes());
+    let b = hash.as_bytes();
+    let h1 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let h2 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]) | 1;
+    (h1, h2)
+}
+
+/// Computes a deterministic 64-permutation MinHash signature over `shingles` using a single
+/// 16-byte BLAKE3 digest per shingle combined with SplitMix64 affine permutations.
 #[must_use]
 pub fn compute_minhash(shingles: &BTreeSet<String>) -> Vec<u64> {
     let mut sig = vec![u64::MAX; MINHASH_SIGNATURE_LEN];
     if shingles.is_empty() {
         return sig;
     }
-    for (perm_idx, slot) in sig.iter_mut().enumerate() {
-        let mut key = [0u8; 32];
-        let seed = (perm_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x4952_4F4E_464F_5247;
-        for chunk in key.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&seed.to_le_bytes());
-        }
-        key[0] = (perm_idx & 0xFF) as u8;
-        key[1] = ((perm_idx >> 8) & 0xFF) as u8;
-
-        let mut min_val = u64::MAX;
-        for shingle in shingles {
-            let hash = blake3::keyed_hash(&key, shingle.as_bytes());
-            let bytes = hash.as_bytes();
-            let val = u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            if val < min_val {
-                min_val = val;
+    for shingle in shingles {
+        let (h1, h2) = hash_shingle_pair(shingle);
+        let mut acc = h1;
+        for slot in &mut sig {
+            let val = mix64(acc);
+            if val < *slot {
+                *slot = val;
             }
+            acc = acc.wrapping_add(h2);
         }
-        *slot = min_val;
     }
     sig
 }
@@ -789,6 +837,89 @@ pub fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     } else {
         inter as f64 / union as f64
     }
+}
+
+#[inline]
+fn jaccard_sorted_u64(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut inter = 0usize;
+    while i < a.len() && j < b.len() {
+        let va = a[i];
+        let vb = b[j];
+        inter += usize::from(va == vb);
+        i += usize::from(va <= vb);
+        j += usize::from(vb <= va);
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+#[inline]
+fn size_ratio_passes(len_a: usize, len_b: usize, tau: f64) -> bool {
+    if tau <= 0.0 {
+        return true;
+    }
+    if tau > 1.0 {
+        return false;
+    }
+    let min_len = len_a.min(len_b);
+    let max_len = len_a.max(len_b);
+    if max_len == 0 {
+        return true;
+    }
+    (min_len as f64) / (max_len as f64) >= tau
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BandHasher {
+    hash: u64,
+}
+
+impl Hasher for BandHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash =
+                (self.hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BandBuildHasher;
+
+impl BuildHasher for BandBuildHasher {
+    type Hasher = BandHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        BandHasher::default()
+    }
+}
+
+struct EligibleFunction<'a> {
+    input: &'a FunctionCloneInput,
+    shingle_hashes: Vec<u64>,
+    minhash: [u64; MINHASH_SIGNATURE_LEN],
+    exact_shingle_count: usize,
 }
 
 /// Computes MinHash estimated Jaccard similarity in `[0.0, 1.0]`.
@@ -819,74 +950,254 @@ pub fn detect_clone_families(
             .then_with(|| a.body.cmp(&b.body))
     });
 
-    let mut fingerprints = BTreeMap::new();
-    let mut eligible: Vec<&FunctionCloneInput> = Vec::new();
+    let mut deduped_inputs: Vec<&FunctionCloneInput> = Vec::with_capacity(sorted_inputs.len());
     let mut seen_fn_ids: BTreeSet<&str> = BTreeSet::new();
-
     for inp in sorted_inputs {
-        if !seen_fn_ids.insert(inp.fn_id.as_str()) {
-            continue;
+        if seen_fn_ids.insert(inp.fn_id.as_str()) {
+            deduped_inputs.push(inp);
         }
-        let normalized = normalize_function_tokens(&inp.body, &inp.barrier_names);
-        let shingles = build_shingles(&normalized, config.shingle_size);
-        let minhash = compute_minhash(&shingles);
-        let fp = FunctionFingerprint {
-            fn_id: inp.fn_id.clone(),
-            normalized_tokens: normalized,
-            shingles,
-            minhash,
-            has_barrier: inp.has_barrier,
-        };
-        if fp.normalized_tokens.len() >= config.min_tokens && !fp.shingles.is_empty() {
-            eligible.push(inp);
+    }
+
+    let shingle_size = config.shingle_size;
+
+    // Parallelize normalization, shingling, and single-BLAKE3 MinHash across CPU cores while
+    // preserving exact deterministic input ordering via indexed `rayon::collect()`.
+    let computed: Vec<(FunctionFingerprint, Vec<u64>, [u64; MINHASH_SIGNATURE_LEN])> =
+        deduped_inputs
+            .par_iter()
+            .map(|inp| {
+                let normalized = normalize_function_tokens(&inp.body, &inp.barrier_names);
+                let shingles = build_shingles(&normalized, shingle_size);
+                let mut shingle_hashes = Vec::with_capacity(shingles.len());
+                let mut minhash_arr = [u64::MAX; MINHASH_SIGNATURE_LEN];
+
+                for shingle in &shingles {
+                    let (h1, h2) = hash_shingle_pair(shingle);
+                    shingle_hashes.push(h1);
+                    let mut acc = h1;
+                    for slot in &mut minhash_arr {
+                        let val = mix64(acc);
+                        if val < *slot {
+                            *slot = val;
+                        }
+                        acc = acc.wrapping_add(h2);
+                    }
+                }
+                shingle_hashes.sort_unstable();
+                shingle_hashes.dedup();
+
+                let fp = FunctionFingerprint {
+                    fn_id: inp.fn_id.clone(),
+                    normalized_tokens: normalized,
+                    shingles,
+                    minhash: minhash_arr.to_vec(),
+                    has_barrier: inp.has_barrier,
+                };
+                (fp, shingle_hashes, minhash_arr)
+            })
+            .collect();
+
+    let mut fingerprints = BTreeMap::new();
+    let mut eligible: Vec<EligibleFunction<'_>> = Vec::with_capacity(deduped_inputs.len());
+
+    for (inp, (fp, shingle_hashes, minhash_arr)) in deduped_inputs.into_iter().zip(computed) {
+        let is_eligible =
+            fp.normalized_tokens.len() >= config.min_tokens && !fp.shingles.is_empty();
+        let exact_shingle_count = fp.shingles.len();
+        if is_eligible {
+            eligible.push(EligibleFunction {
+                input: inp,
+                shingle_hashes,
+                minhash: minhash_arr,
+                exact_shingle_count,
+            });
         }
         fingerprints.insert(inp.fn_id.clone(), fp);
     }
 
     let n = eligible.len();
     let mut parent: Vec<usize> = (0..n).collect();
+    let tau = config.jaccard_threshold;
 
-    // Deterministic pairwise similarity & union-find clustering.
     let mut pair_jaccard: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     let mut pair_minhash: BTreeMap<(usize, usize), f64> = BTreeMap::new();
 
-    for (i, item_i) in eligible.iter().enumerate() {
-        let Some(fp_i) = fingerprints.get(&item_i.fn_id) else {
-            continue;
-        };
-        for (j, item_j) in eligible.iter().enumerate().skip(i + 1) {
-            let Some(fp_j) = fingerprints.get(&item_j.fn_id) else {
-                continue;
-            };
-            let jac = jaccard_similarity(&fp_i.shingles, &fp_j.shingles);
-            if jac >= config.jaccard_threshold {
-                let mh = minhash_similarity(&fp_i.minhash, &fp_j.minhash);
-                pair_jaccard.insert((i, j), jac);
-                pair_minhash.insert((i, j), mh);
-                uf_union(&mut parent, i, j);
+    let eval_exact_jaccard = |i: usize, j: usize| -> f64 {
+        let ei = &eligible[i];
+        let ej = &eligible[j];
+        if ei.shingle_hashes.len() == ei.exact_shingle_count
+            && ej.shingle_hashes.len() == ej.exact_shingle_count
+        {
+            jaccard_sorted_u64(&ei.shingle_hashes, &ej.shingle_hashes)
+        } else {
+            match (
+                fingerprints.get(&ei.input.fn_id),
+                fingerprints.get(&ej.input.fn_id),
+            ) {
+                (Some(a), Some(b)) => jaccard_similarity(&a.shingles, &b.shingles),
+                _ => 0.0,
             }
+        }
+    };
+
+    let matched_rows: Vec<Vec<(usize, f64, f64)>> = if n > 64 && tau >= 0.35 {
+        // Deterministic adaptive LSH banding:
+        //   tau >= 0.75       -> b = 16, r = 4 (64 hashes)
+        //   0.55 <= tau < 0.75 -> b = 21, r = 3 (63 hashes)
+        //   0.35 <= tau < 0.55 -> b = 32, r = 2 (64 hashes)
+        let (bands, rows): (usize, usize) = if tau >= 0.75 {
+            (16, 4)
+        } else if tau >= 0.55 {
+            (21, 3)
+        } else {
+            (32, 2)
+        };
+
+        struct BandTable {
+            buckets: Vec<Vec<u32>>,
+            membership: Vec<(u32, u32)>,
+        }
+
+        // Build per-band inverted buckets in parallel. Because each band scans `0..n` in order,
+        // every bucket's member list is strictly ascending, so `membership[i] = (bucket_id, pos)`
+        // lets row `i` scan ONLY `j > i` directly.
+        let band_tables: Vec<BandTable> = (0..bands)
+            .into_par_iter()
+            .map(|band| {
+                let offset = band * rows;
+                let mut sig_to_bucket: HashMap<[u64; 4], u32, BandBuildHasher> =
+                    HashMap::with_capacity_and_hasher(n, BandBuildHasher);
+                let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(n);
+                let mut membership: Vec<(u32, u32)> = Vec::with_capacity(n);
+
+                for (idx, item) in eligible.iter().enumerate() {
+                    let mut key = [0u64; 4];
+                    key[..rows].copy_from_slice(&item.minhash[offset..(offset + rows)]);
+                    let bucket_id = match sig_to_bucket.get(&key) {
+                        Some(&bid) => bid,
+                        None => {
+                            let bid = buckets.len() as u32;
+                            sig_to_bucket.insert(key, bid);
+                            buckets.push(Vec::new());
+                            bid
+                        }
+                    };
+                    let bucket = &mut buckets[bucket_id as usize];
+                    let pos = bucket.len() as u32;
+                    bucket.push(idx as u32);
+                    membership.push((bucket_id, pos));
+                }
+                BandTable {
+                    buckets,
+                    membership,
+                }
+            })
+            .collect();
+
+        // Deduplicate & verify exact Jaccard per row `i` in parallel using a thread-local L1
+        // dirty-word bitset (zero global candidate sort, zero duplicate Jaccard evaluations,
+        // and 0.00% false positives).
+        let bitset_words = n.div_ceil(64);
+        (0..n)
+            .into_par_iter()
+            .map_init(
+                || (vec![0u64; bitset_words], Vec::<usize>::new()),
+                |(seen_bits, dirty_words), i| {
+                    let len_i = eligible[i].exact_shingle_count;
+                    let mut row_matches: Vec<(usize, f64, f64)> = Vec::new();
+
+                    for table in &band_tables {
+                        let (bucket_id, pos) = table.membership[i];
+                        let bucket = &table.buckets[bucket_id as usize];
+                        let start = (pos as usize) + 1;
+                        if start >= bucket.len() {
+                            continue;
+                        }
+                        for &j_u32 in &bucket[start..] {
+                            let j = j_u32 as usize;
+                            let word = j >> 6;
+                            let mask = 1u64 << (j & 63);
+                            if (seen_bits[word] & mask) != 0 {
+                                continue;
+                            }
+                            if seen_bits[word] == 0 {
+                                dirty_words.push(word);
+                            }
+                            seen_bits[word] |= mask;
+
+                            if !size_ratio_passes(len_i, eligible[j].exact_shingle_count, tau) {
+                                continue;
+                            }
+                            let jac = eval_exact_jaccard(i, j);
+                            if jac >= tau {
+                                let mh =
+                                    minhash_similarity(&eligible[i].minhash, &eligible[j].minhash);
+                                row_matches.push((j, jac, mh));
+                            }
+                        }
+                    }
+
+                    for w in dirty_words.drain(..) {
+                        seen_bits[w] = 0;
+                    }
+                    row_matches.sort_unstable_by_key(|&(j, _, _)| j);
+                    row_matches
+                },
+            )
+            .collect()
+    } else {
+        // Exact all-pairs comparison over sorted u64 shingle slices with exact size-ratio prefilter.
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let len_i = eligible[i].exact_shingle_count;
+                let mut row_matches = Vec::new();
+                for j in (i + 1)..n {
+                    if !size_ratio_passes(len_i, eligible[j].exact_shingle_count, tau) {
+                        continue;
+                    }
+                    let jac = eval_exact_jaccard(i, j);
+                    if jac >= tau {
+                        let mh = minhash_similarity(&eligible[i].minhash, &eligible[j].minhash);
+                        row_matches.push((j, jac, mh));
+                    }
+                }
+                row_matches
+            })
+            .collect()
+    };
+
+    // Apply union-find strictly in deterministic ascending `(i, j)` order.
+    for (i, row) in matched_rows.into_iter().enumerate() {
+        for (j, jac, mh) in row {
+            pair_jaccard.insert((i, j), jac);
+            pair_minhash.insert((i, j), mh);
+            uf_union(&mut parent, i, j);
         }
     }
 
     // Group indices by root cluster.
-    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut clusters_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
         let root = uf_find(&mut parent, i);
-        clusters.entry(root).or_default().push(i);
+        clusters_map.entry(root).or_default().push(i);
     }
+    let cluster_list: Vec<Vec<usize>> = clusters_map.into_values().collect();
 
-    let mut sbm_clone_families = Vec::new();
+    // Compute canonical `family_hash` for all clusters in parallel while preserving exact order.
+    let family_hashes: Vec<String> = cluster_list
+        .par_iter()
+        .map(|members| compute_family_hash(members, &eligible, &fingerprints))
+        .collect();
+
+    let mut sbm_clone_families = Vec::with_capacity(n);
     let mut drift_findings = Vec::new();
 
-    for members in clusters.into_values() {
-        // Compute canonical family_hash over sorted shared/consensus shingles so identical clones
-        // keep the exact same family_hash across commits!
-        let family_hash = compute_family_hash(&members, &eligible, &fingerprints);
-
+    for (members, family_hash) in cluster_list.into_iter().zip(family_hashes) {
         let mut guarded_siblings = Vec::new();
         let mut unguarded_indices = Vec::new();
         for &idx in &members {
-            let inp = eligible[idx];
+            let inp = eligible[idx].input;
             sbm_clone_families.push(SbmCloneFamily {
                 fn_id: inp.fn_id.clone(),
                 family_hash: family_hash.clone(),
@@ -912,11 +1223,11 @@ pub fn detect_clone_families(
                 >= total.saturating_mul(usize::from(config.guarded_threshold_pct))
         {
             for unguarded_idx in unguarded_indices {
-                let bad = eligible[unguarded_idx];
+                let bad = eligible[unguarded_idx].input;
                 let mut best_jac = 0.0_f64;
                 let mut best_mh = 0.0_f64;
                 for &other_idx in &members {
-                    if !eligible[other_idx].has_barrier {
+                    if !eligible[other_idx].input.has_barrier {
                         continue;
                     }
                     let key = if unguarded_idx < other_idx {
@@ -924,25 +1235,17 @@ pub fn detect_clone_families(
                     } else {
                         (other_idx, unguarded_idx)
                     };
-                    let jac = pair_jaccard.get(&key).copied().unwrap_or_else(|| {
-                        match (
-                            fingerprints.get(&bad.fn_id),
-                            fingerprints.get(&eligible[other_idx].fn_id),
-                        ) {
-                            (Some(a), Some(b)) => jaccard_similarity(&a.shingles, &b.shingles),
-                            _ => 0.0,
-                        }
-                    });
+                    let jac = pair_jaccard
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| eval_exact_jaccard(unguarded_idx, other_idx));
                     if jac > best_jac {
                         best_jac = jac;
                         best_mh = pair_minhash.get(&key).copied().unwrap_or_else(|| {
-                            match (
-                                fingerprints.get(&bad.fn_id),
-                                fingerprints.get(&eligible[other_idx].fn_id),
-                            ) {
-                                (Some(a), Some(b)) => minhash_similarity(&a.minhash, &b.minhash),
-                                _ => 0.0,
-                            }
+                            minhash_similarity(
+                                &eligible[unguarded_idx].minhash,
+                                &eligible[other_idx].minhash,
+                            )
                         });
                     }
                 }
@@ -978,14 +1281,14 @@ pub fn detect_clone_families(
 
 fn compute_family_hash(
     members: &[usize],
-    eligible: &[&FunctionCloneInput],
+    eligible: &[EligibleFunction<'_>],
     fingerprints: &BTreeMap<String, FunctionFingerprint>,
 ) -> String {
     // Count shingle frequencies across cluster members and hash consensus shingles (appearing in
     // >= 50% of members, or all shingles if singleton) for commit-stable family identity.
     let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
     for &idx in members {
-        if let Some(fp) = fingerprints.get(&eligible[idx].fn_id) {
+        if let Some(fp) = fingerprints.get(&eligible[idx].input.fn_id) {
             for s in &fp.shingles {
                 *freq.entry(s.as_str()).or_insert(0) += 1;
             }

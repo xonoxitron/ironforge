@@ -9,17 +9,19 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ironforge_protocol::ContextLockV1;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::context_lock::{
-    discover_repo_mcp_pins, load_context_lock, verify_context_lock, ContextDriftKind,
-    ContextDriftReport, CONTEXT_LOCK_FILENAME,
+    discover_repo_mcp_pins_with_index, load_context_lock, verify_context_lock_with_index,
+    ContextDriftKind, ContextDriftReport, CONTEXT_LOCK_FILENAME,
 };
 use crate::error::{ensure_repo_dir, resolve_contained_in_repo_optional, CleanroomError, Severity};
-use crate::pkggate::{audit_repo_packages, PkgGateOptions, PkgGateReport};
-use crate::quarantine::{audit_repo_ci, QuarantineReport};
-use crate::tr39::{scan_repo_rules, Tr39RepoReport};
+use crate::pkggate::{audit_repo_packages_with_index, PkgGateOptions, PkgGateReport};
+use crate::quarantine::{audit_repo_ci_with_index, QuarantineReport};
+use crate::repo_index::CleanroomRepoIndex;
+use crate::tr39::{scan_repo_rules_with_index, Tr39RepoReport};
 
 /// Canonical schema identifier for serialized `ironforge doctor` reports.
 pub const DOCTOR_REPORT_SCHEMA_V1: &str = "ironforge.doctor.report/v1";
@@ -135,6 +137,18 @@ pub struct DoctorOptions {
     pub require_context_lock: bool,
 }
 
+impl DoctorOptions {
+    /// Appends extra repository-relative agent rules/prompt paths to scan during TR39 auditing.
+    #[must_use]
+    pub fn with_extra_rules_paths(
+        mut self,
+        extra_paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.extra_rules_paths.extend(extra_paths);
+        self
+    }
+}
+
 /// Rich structured diagnostic report produced by [`run_doctor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -176,18 +190,80 @@ fn drift_code(kind: ContextDriftKind) -> &'static str {
     }
 }
 
-/// Runs the complete IRONFORGE Gate 1 Cleanroom diagnostic suite (`ironforge doctor`) over
-/// `repo_path`, aggregating TR39 Unicode, `context.lock`, Two-Plane CI Quarantine, and `PkgGate`.
-pub fn run_doctor(
+fn resolve_and_load_lock(
     repo_path: &Path,
     options: &DoctorOptions,
+) -> Result<Option<ContextLockV1>, CleanroomError> {
+    let resolved_lock_path: Option<PathBuf> = if let Some(ref explicit) = options.context_lock_path
+    {
+        if explicit.exists() || std::fs::symlink_metadata(explicit).is_ok() {
+            Some(explicit.clone())
+        } else {
+            None
+        }
+    } else {
+        resolve_contained_in_repo_optional(repo_path, Path::new(CONTEXT_LOCK_FILENAME))?
+            .map(|(canon, _)| canon)
+    };
+
+    match resolved_lock_path {
+        Some(ref lock_path) => Ok(Some(load_context_lock(lock_path)?)),
+        None => Ok(None),
+    }
+}
+
+fn run_doctor_with_loaded_lock(
+    repo_path: &Path,
+    options: &DoctorOptions,
+    index: &CleanroomRepoIndex,
+    pinned_lock: Option<ContextLockV1>,
 ) -> Result<DoctorReport, CleanroomError> {
-    ensure_repo_dir(repo_path)?;
+    let pkggate_opts = if let Some(ref pinned) = pinned_lock {
+        let mut merged = options.pkggate.clone();
+        if merged.policy == ironforge_protocol::PkgGatePolicy::default() {
+            merged.policy = pinned.pkggate_policy.clone();
+        }
+        merged
+    } else {
+        options.pkggate.clone()
+    };
+
+    // Execute (TR39 -> ContextLock/MCP) in parallel with (Quarantine, PkgGate) over the single
+    // pre-walked repository index. All downstream outputs are deterministically sorted.
+    let (tr39_and_lock_res, (quarantine_res, pkggate_res)) = rayon::join(
+        || -> Result<_, CleanroomError> {
+            let tr39 = scan_repo_rules_with_index(index)?;
+            let lock_state = if let Some(ref pinned) = pinned_lock {
+                let drift = verify_context_lock_with_index(
+                    repo_path,
+                    pinned,
+                    &options.live_mcp_tools,
+                    &options.observed_model_ids,
+                    index,
+                    Some(&tr39),
+                )?;
+                (true, Some(drift), Vec::new())
+            } else {
+                let discovered_mcps = discover_repo_mcp_pins_with_index(index)?;
+                (false, None, discovered_mcps)
+            };
+            Ok((tr39, lock_state))
+        },
+        || {
+            rayon::join(
+                || audit_repo_ci_with_index(index),
+                || audit_repo_packages_with_index(repo_path, &pkggate_opts, index),
+            )
+        },
+    );
+
+    let (tr39, (context_lock_present, context_drift, discovered_mcps)) = tr39_and_lock_res?;
+    let quarantine = quarantine_res?;
+    let pkggate = pkggate_res?;
 
     let mut findings = Vec::new();
 
-    // 1. TR39 Unicode & rules scan.
-    let tr39 = scan_repo_rules(repo_path, &options.extra_rules_paths)?;
+    // 1. TR39 Unicode & rules findings.
     for f in &tr39.findings {
         findings.push(DoctorFinding {
             module: DoctorModule::Tr39,
@@ -205,29 +281,8 @@ pub fn run_doctor(
         });
     }
 
-    // 2. `context.lock` verification (if present) or unpinned MCP / missing-lock checks.
-    let resolved_lock_path: Option<PathBuf> = if let Some(ref explicit) = options.context_lock_path
-    {
-        if explicit.exists() || std::fs::symlink_metadata(explicit).is_ok() {
-            Some(explicit.clone())
-        } else {
-            None
-        }
-    } else {
-        resolve_contained_in_repo_optional(repo_path, Path::new(CONTEXT_LOCK_FILENAME))?
-            .map(|(canon, _)| canon)
-    };
-
-    let (context_lock_present, context_drift, pkggate_opts) = if let Some(lock_path) =
-        resolved_lock_path
-    {
-        let pinned = load_context_lock(&lock_path)?;
-        let drift = verify_context_lock(
-            repo_path,
-            &pinned,
-            &options.live_mcp_tools,
-            &options.observed_model_ids,
-        )?;
+    // 2. `context.lock` drift or unpinned MCP / missing-lock findings.
+    if let Some(ref drift) = context_drift {
         for d in &drift.drifts {
             findings.push(DoctorFinding {
                 module: DoctorModule::ContextLock,
@@ -240,15 +295,7 @@ pub fn run_doctor(
                 remediation: d.remediation.clone(),
             });
         }
-        // Adopt the lockfile's pinned PkgGatePolicy unless caller customized it differently.
-        let mut merged_pkg_opts = options.pkggate.clone();
-        if merged_pkg_opts.policy == ironforge_protocol::PkgGatePolicy::default() {
-            merged_pkg_opts.policy = pinned.pkggate_policy;
-        }
-        (true, Some(drift), merged_pkg_opts)
     } else {
-        // Surface any in-repo MCP manifests that lack a `context.lock` Merkle pin.
-        let discovered_mcps = discover_repo_mcp_pins(repo_path)?;
         for pin in discovered_mcps {
             findings.push(DoctorFinding {
                 module: DoctorModule::ContextLock,
@@ -281,11 +328,9 @@ pub fn run_doctor(
                         .to_string(),
             });
         }
-        (false, None, options.pkggate.clone())
-    };
+    }
 
-    // 3. Two-Plane CI Quarantine audit.
-    let quarantine = audit_repo_ci(repo_path)?;
+    // 3. Two-Plane CI Quarantine findings.
     for q in &quarantine.findings {
         findings.push(DoctorFinding {
             module: DoctorModule::Quarantine,
@@ -299,8 +344,7 @@ pub fn run_doctor(
         });
     }
 
-    // 4. Per-Version `PkgGate` dependency & lifecycle-hook audit.
-    let pkggate = audit_repo_packages(repo_path, &pkggate_opts)?;
+    // 4. Per-Version `PkgGate` findings.
     for p in &pkggate.findings {
         findings.push(DoctorFinding {
             module: DoctorModule::PkgGate,
@@ -356,4 +400,33 @@ pub fn run_doctor(
         quarantine,
         pkggate,
     })
+}
+
+/// Runs the complete IRONFORGE Gate 1 Cleanroom diagnostic suite (`ironforge doctor`) over a
+/// pre-walked [`CleanroomRepoIndex`].
+pub fn run_doctor_with_index(
+    repo_path: &Path,
+    options: &DoctorOptions,
+    index: &CleanroomRepoIndex,
+) -> Result<DoctorReport, CleanroomError> {
+    ensure_repo_dir(repo_path)?;
+    let pinned_lock = resolve_and_load_lock(repo_path, options)?;
+    run_doctor_with_loaded_lock(repo_path, options, index, pinned_lock)
+}
+
+/// Runs the complete IRONFORGE Gate 1 Cleanroom diagnostic suite (`ironforge doctor`) over
+/// `repo_path`, walking the repository once and executing TR39 Unicode, `context.lock`,
+/// Two-Plane CI Quarantine, and `PkgGate` in parallel.
+pub fn run_doctor(
+    repo_path: &Path,
+    options: &DoctorOptions,
+) -> Result<DoctorReport, CleanroomError> {
+    ensure_repo_dir(repo_path)?;
+    let pinned_lock = resolve_and_load_lock(repo_path, options)?;
+    let build_globs: &[String] = pinned_lock
+        .as_ref()
+        .map(|l| l.build_control_files.globs.as_slice())
+        .unwrap_or(&[]);
+    let index = CleanroomRepoIndex::walk(repo_path, build_globs, &options.extra_rules_paths)?;
+    run_doctor_with_loaded_lock(repo_path, options, &index, pinned_lock)
 }

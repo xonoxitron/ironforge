@@ -996,8 +996,8 @@ fn oracle_rejects_overfitted_path_patch_and_passes_genuine_canonicalizing_patch_
         genuine_report.bypass_witnesses, genuine_report.benign_failures
     );
     assert_eq!(genuine_report.total_mutants_run, 150);
-    assert_eq!(genuine_report.bypass_witnesses.len(), 0);
-    assert_eq!(genuine_report.benign_failures.len(), 0);
+    assert!(genuine_report.bypass_witnesses.is_empty());
+    assert!(genuine_report.benign_failures.is_empty());
     assert_eq!(genuine_report.benign_differential_divergence, 0.0);
     assert!(genuine_report.oracle_receipt_digest.starts_with("blake3:"));
 
@@ -1206,7 +1206,7 @@ fn oracle_enforces_baseline_reproduction_and_benign_divergence_checks() {
         )
         .expect("report");
     assert!(!report.passed);
-    assert_eq!(report.bypass_witnesses.len(), 0);
+    assert!(report.bypass_witnesses.is_empty());
     assert_eq!(report.benign_failures.len(), 2);
     assert!((report.benign_differential_divergence - 1.0).abs() < f64::EPSILON);
 }
@@ -1514,7 +1514,6 @@ fn prooflock_builder_and_verifier_reject_imperfect_vacuity_failed_audit_and_ai_e
 fn crypto_trusted_key_store_lifecycle_and_error_paths() {
     let mut store = TrustedKeyStore::new();
     assert!(store.is_empty());
-    assert_eq!(store.len(), 0);
 
     let sk = SigningKey::from_bytes(&[0x44; 32]);
     let pk = sk.verifying_key().to_bytes();

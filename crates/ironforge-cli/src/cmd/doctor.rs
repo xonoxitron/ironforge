@@ -1,12 +1,17 @@
 //! `ironforge doctor` — Gate 1 Cleanroom diagnostic audit.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use clap::Args;
-use ironforge_cleanroom::{run_doctor, DoctorGrade, DoctorOptions, DoctorReport};
+use ironforge_cleanroom::{
+    load_pkggate_metadata_file, run_doctor, DoctorGrade, DoctorOptions, DoctorReport,
+    PkgGateOptions,
+};
 
+use crate::config::load_ironforge_config;
+use crate::sarif::{doctor_to_sarif, write_sarif_file, OutputFormat};
 use crate::theme;
 
 /// CLI arguments for `ironforge doctor`.
@@ -20,6 +25,10 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub context_lock: Option<PathBuf>,
 
+    /// Optional explicit path to `ironforge.toml` declarative configuration.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
     /// Fail on `MEDIUM` findings in addition to `HIGH`/`CRITICAL`.
     #[arg(long)]
     pub strict: bool,
@@ -27,29 +36,77 @@ pub struct DoctorArgs {
     /// Require a committed `context.lock` file in the repository.
     #[arg(long)]
     pub require_context_lock: bool,
+
+    /// Output format on stdout (`human`, `json`, or `sarif`).
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// Write OASIS SARIF 2.1.0 JSON report to this file path (in addition to stdout rendering).
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
 }
 
 /// Executes `ironforge doctor` and returns the recommended process exit code (`0` or `1`).
 pub fn run(args: &DoctorArgs, json_mode: bool) -> Result<i32> {
     let start = Instant::now();
+    let out_fmt = OutputFormat::resolve(args.format, json_mode);
+    let loaded_cfg = load_ironforge_config(&args.path, args.config.as_deref())?;
+    let cfg = &loaded_cfg.config;
+
+    let mut pkggate_opts = PkgGateOptions::default();
+    if loaded_cfg.source_path.is_some() {
+        pkggate_opts.policy.per_version_min_age_days = cfg.pkggate.per_version_min_age_days;
+        pkggate_opts.policy.require_trusted_publisher = cfg.pkggate.require_trusted_publisher;
+        pkggate_opts.policy.alert_on_maintainer_drift = cfg.pkggate.alert_on_maintainer_drift;
+        pkggate_opts =
+            pkggate_opts.with_allowlisted_packages(cfg.pkggate.allowlisted_packages.clone());
+        if let Some(ref rel_meta) = cfg.pkggate.metadata_path {
+            let meta_records = load_pkggate_metadata_file(&args.path, Path::new(rel_meta))
+                .with_context(|| {
+                    format!("failed to load pkggate.metadata_path `{rel_meta}` from ironforge.toml")
+                })?;
+            pkggate_opts.registry_metadata.extend(meta_records);
+        }
+    }
+
     let opts = DoctorOptions {
         context_lock_path: args.context_lock.clone(),
-        strict: args.strict,
-        require_context_lock: args.require_context_lock,
+        strict: args.strict || (loaded_cfg.source_path.is_some() && cfg.cleanroom.strict),
+        require_context_lock: args.require_context_lock
+            || (loaded_cfg.source_path.is_some() && cfg.cleanroom.require_context_lock),
+        pkggate: pkggate_opts,
         ..DoctorOptions::default()
-    };
+    }
+    .with_extra_rules_paths(cfg.cleanroom.extra_rules_paths.iter().map(PathBuf::from));
 
     let report = run_doctor(&args.path, &opts)
         .with_context(|| format!("Gate 1 cleanroom audit failed on `{}`", args.path.display()))?;
 
     let elapsed_ms = start.elapsed().as_millis();
 
-    if json_mode {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(report.exit_code);
+    let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+        Some(doctor_to_sarif(&report))
+    } else {
+        None
+    };
+    if let (Some(ref path), Some(ref log)) = (&args.sarif, &sarif_log) {
+        write_sarif_file(path, log)?;
     }
 
-    render_human(&report, elapsed_ms);
+    match out_fmt {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Sarif => {
+            if let Some(ref log) = sarif_log {
+                println!("{}", log.to_json_pretty()?);
+            }
+        }
+        OutputFormat::Human => {
+            render_human(&report, elapsed_ms);
+        }
+    }
+
     Ok(report.exit_code)
 }
 

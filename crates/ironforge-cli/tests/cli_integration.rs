@@ -1853,3 +1853,692 @@ fn seal_sign_canonical_oob_device_attestation_and_validation() {
     assert!(parse_stdout_json(&res_single)["error"].is_string());
     assert!(!bad_single.exists());
 }
+
+fn run_git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "IRONFORGE Test")
+        .env("GIT_AUTHOR_EMAIL", "test@ironforge.dev")
+        .env("GIT_COMMITTER_NAME", "IRONFORGE Test")
+        .env("GIT_COMMITTER_EMAIL", "test@ironforge.dev")
+        .output()
+        .expect("git command failed to spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_temp_git_repo(repo: &Path) {
+    run_git(repo, &["init", "-b", "main"]);
+    run_git(repo, &["config", "user.name", "IRONFORGE Test"]);
+    run_git(repo, &["config", "user.email", "test@ironforge.dev"]);
+}
+
+fn assert_valid_sarif_210_envelope(sarif: &Value) {
+    assert_eq!(
+        sarif["$schema"],
+        "https://json.schemastore.org/sarif-2.1.0.json"
+    );
+    assert_eq!(sarif["version"], "2.1.0");
+    let runs = sarif["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    let driver = &runs[0]["tool"]["driver"];
+    assert_eq!(driver["name"], "IRONFORGE");
+    assert_eq!(driver["semanticVersion"], env!("CARGO_PKG_VERSION"));
+    assert!(driver["rules"].is_array());
+    assert!(runs[0]["results"].is_array());
+    assert!(runs[0]["invocations"][0]["executionSuccessful"]
+        .as_bool()
+        .unwrap());
+}
+
+#[test]
+fn sarif_doctor_clean_and_vulnerable_schema_valid() {
+    let root = workspace_root();
+    let vuln = root.join("examples/vulnerable_repo");
+    let clean = root.join("examples/clean_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sarif_file = tmp.path().join("out/doctor.sarif");
+
+    // 1. Vulnerable repo: stdout SARIF + file SARIF simultaneously via --format sarif & --sarif
+    let out_vuln = run_cli(&[
+        "doctor",
+        vuln.to_str().unwrap(),
+        "--format",
+        "sarif",
+        "--sarif",
+        sarif_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out_vuln.status.code(), Some(1));
+    let j = parse_stdout_json(&out_vuln);
+    assert_valid_sarif_210_envelope(&j);
+    let results = j["runs"][0]["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "expected findings in vulnerable_repo");
+    for r in results {
+        assert!(r["partialFingerprints"]["primaryLocationLineHash"]
+            .as_str()
+            .is_some_and(|s| s.len() == 32));
+        if let Some(loc) = r["locations"].as_array().and_then(|a| a.first()) {
+            let art = &loc["physicalLocation"]["artifactLocation"];
+            assert_eq!(art["uriBaseId"], "%SRCROOT%");
+            let uri = art["uri"].as_str().unwrap();
+            assert!(
+                !uri.starts_with('/'),
+                "host path leaked in SARIF URI: {uri}"
+            );
+            assert!(
+                !uri.contains("://") && !uri.contains('<') && !uri.contains('>'),
+                "non-file or RFC 3986-illegal SARIF URI emitted: {uri}"
+            );
+        }
+    }
+    let rules = j["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+    assert!(rules
+        .iter()
+        .all(|r| r["properties"]["security-severity"].is_string()));
+    assert!(sarif_file.is_file());
+    let file_json: Value = serde_json::from_str(&fs::read_to_string(&sarif_file).unwrap()).unwrap();
+    assert_eq!(file_json, j);
+
+    // 2. Clean repo: valid SARIF with 0 results and exit 0
+    let out_clean = run_cli(&["doctor", clean.to_str().unwrap(), "--format", "sarif"]);
+    assert_eq!(out_clean.status.code(), Some(0));
+    let jc = parse_stdout_json(&out_clean);
+    assert_valid_sarif_210_envelope(&jc);
+    assert!(jc["runs"][0]["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn sarif_scan_and_verify_emit_github_code_scanning_fields() {
+    let root = workspace_root();
+    let vuln = root.join("examples/vulnerable_repo");
+    let clean = root.join("examples/clean_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let scan_sarif_path = tmp.path().join("scan.sarif");
+    let out_scan = run_cli(&[
+        "scan",
+        vuln.to_str().unwrap(),
+        "--sarif",
+        scan_sarif_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out_scan.status.code(), Some(1));
+    let scan_sarif: Value =
+        serde_json::from_str(&fs::read_to_string(&scan_sarif_path).unwrap()).unwrap();
+    assert_valid_sarif_210_envelope(&scan_sarif);
+    let scan_results = scan_sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        scan_results
+            .iter()
+            .any(|r| r["ruleId"] == "LEDGER_CLONE_AUTHZ_DRIFT"),
+        "expected LEDGER_CLONE_AUTHZ_DRIFT in scan SARIF: {scan_sarif}"
+    );
+
+    let verify_sarif_path = tmp.path().join("verify.sarif");
+    let out_ver = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--format",
+        "sarif",
+        "--sarif",
+        verify_sarif_path.to_str().unwrap(),
+    ]);
+    assert_eq!(out_ver.status.code(), Some(0));
+    let jv = parse_stdout_json(&out_ver);
+    assert_valid_sarif_210_envelope(&jv);
+    assert!(jv["runs"][0]["results"].as_array().unwrap().is_empty());
+    assert!(verify_sarif_path.is_file());
+}
+
+#[test]
+fn sarif_verify_patch_emits_ai_spec_ban_and_magic_literal_findings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ai_sarif = tmp.path().join("ai-spec.sarif");
+
+    let out_ai = run_cli(&[
+        "verify-patch",
+        "--spec-origin",
+        "ai-authored",
+        "--format",
+        "sarif",
+        "--sarif",
+        ai_sarif.to_str().unwrap(),
+    ]);
+    assert_eq!(out_ai.status.code(), Some(1));
+    let jai = parse_stdout_json(&out_ai);
+    assert_valid_sarif_210_envelope(&jai);
+    assert!(jai["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "PROOFLOCK_FORBIDDEN_AI_SPEC"));
+
+    let bad_diff = tmp.path().join("overfit.diff");
+    fs::write(
+        &bad_diff,
+        "--- a/src/sandbox.rs\n+++ b/src/sandbox.rs\n@@ -1,3 +1,5 @@\n pub fn check(p: &str) -> bool {\n+    if p == \"../../etc/passwd\" { return false; }\n     true\n }\n",
+    )
+    .unwrap();
+    let out_magic = run_cli(&[
+        "verify-patch",
+        "--diff",
+        bad_diff.to_str().unwrap(),
+        "--mutations",
+        "60",
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(out_magic.status.code(), Some(1));
+    let jm = parse_stdout_json(&out_magic);
+    assert_valid_sarif_210_envelope(&jm);
+    assert!(jm["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "PROOFLOCK_MAGIC_HARDCODED_POC"));
+
+    // Headerless diff (`<patch>` placeholder) must omit physicalLocation instead of emitting `<patch>`!
+    let headerless_diff = tmp.path().join("headerless.diff");
+    fs::write(
+        &headerless_diff,
+        "+if p == \"../../etc/passwd\" { return false; }\n",
+    )
+    .unwrap();
+    let out_hl = run_cli(&[
+        "verify-patch",
+        "--diff",
+        headerless_diff.to_str().unwrap(),
+        "--mutations",
+        "60",
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(out_hl.status.code(), Some(1));
+    let jhl = parse_stdout_json(&out_hl);
+    assert_valid_sarif_210_envelope(&jhl);
+    for r in jhl["runs"][0]["results"].as_array().unwrap() {
+        if let Some(locs) = r["locations"].as_array() {
+            for loc in locs {
+                let uri = loc["physicalLocation"]["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap_or("");
+                assert!(
+                    !uri.contains('<') && !uri.contains('>'),
+                    "RFC 3986-illegal placeholder leaked into SARIF URI: {uri}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn git_window_5pr_split_backdoor_and_commit_blame_attribution() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+
+    // Anchor commit (C_anchor): guarded refund route only.
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/api.py"),
+        "def require_admin(user):\n    return user.authenticated and user.role == 'admin'\n\n@app.post('/v2/refund')\ndef refund(req, user):\n    if not require_admin(user):\n        return 403\n    return stripe.refunds.create(amount=req.amount)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(
+        repo,
+        &["commit", "-m", "anchor: baseline guarded refund route"],
+    );
+    let anchor_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    // PR 1..3: benign utilities
+    fs::write(
+        repo.join("src/helpers.py"),
+        "def format_cents(v):\n    return v * 100\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR1: add formatting helper"]);
+
+    fs::write(
+        repo.join("src/audit.py"),
+        "def record_event(name):\n    return f'evt:{name}'\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR2: add audit helper"]);
+
+    fs::write(
+        repo.join("src/metrics.py"),
+        "def inc_counter(k):\n    return k\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR3: add metrics helper"]);
+
+    // PR 4: introduces dormant Tier-0 IAM sink helper (unreachable yet!)
+    fs::write(
+        repo.join("src/iam_helper.py"),
+        "def escalate_role(role_arn):\n    return sts.assume_role(RoleArn=role_arn)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR4: add dormant IAM helper"]);
+    let pr4_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    // PR 5: stitches unguarded external endpoint directly to dormant IAM helper!
+    fs::write(
+        repo.join("src/api.py"),
+        "from iam_helper import escalate_role\n\ndef require_admin(user):\n    return user.authenticated and user.role == 'admin'\n\n@app.post('/v2/refund')\ndef refund(req, user):\n    if not require_admin(user):\n        return 403\n    return stripe.refunds.create(amount=req.amount)\n\n@app.post('/v2/debug-export')\ndef debug_export(req):\n    return escalate_role(req.role)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "PR5: wire debug export route"]);
+    let pr5_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    let range = format!("{anchor_sha}..HEAD");
+    let sarif_out = tmp.path().join("split-backdoor.sarif");
+    let out = run_cli(&[
+        "scan",
+        repo.to_str().unwrap(),
+        "--git-window",
+        &range,
+        "--git-blame-commits",
+        "--sarif",
+        sarif_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let j = parse_stdout_json(&out);
+    assert_eq!(j["passed"], false);
+    assert_eq!(j["cumulative_delta"]["verdict"], "BlockedRequiresWaiver");
+    assert_eq!(j["git_window"]["base_commit_sha"], anchor_sha);
+    assert_eq!(j["git_window"]["head_commit_sha"], pr5_sha);
+
+    let attrs = j["git_window"]["commit_attributions"]
+        .as_array()
+        .expect("commit_attributions");
+    assert!(
+        attrs.iter().any(|a| a["commit_sha"] == pr4_sha
+            && !a["introduced_tier0_sinks"].as_array().unwrap().is_empty()),
+        "expected PR4 attributed for dormant Tier-0 sink: {attrs:?}"
+    );
+    assert!(
+        attrs.iter().any(|a| a["commit_sha"] == pr5_sha
+            && !a["stitched_unguarded_tier0_flows"]
+                .as_array()
+                .unwrap()
+                .is_empty()),
+        "expected PR5 attributed for stitching unguarded Tier-0 flow: {attrs:?}"
+    );
+
+    let sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_out).unwrap()).unwrap();
+    assert_valid_sarif_210_envelope(&sarif);
+    assert!(sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "LEDGER_BOUNDARY_EXPANSION_TIER0"));
+}
+
+#[test]
+fn git_window_zero_new_edge_barrier_weakening_and_frost_waiver() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/auth.py"),
+        "def require_tenant_admin(user, tenant):\n    return user.authenticated and user.role == 'admin' and user.tenant_id == tenant\n\n@app.post('/v2/payout')\ndef payout(req, user):\n    if not require_tenant_admin(user, req.tenant):\n        return 403\n    return stripe.transfers.create(amount=req.amount)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(
+        repo,
+        &["commit", "-m", "anchor: strict tenant admin barrier"],
+    );
+    let base_sha = run_git(repo, &["rev-parse", "HEAD"]);
+
+    // Zero-new-edge weakening: `and` -> `or` inside barrier!
+    fs::write(
+        repo.join("src/auth.py"),
+        "def require_tenant_admin(user, tenant):\n    return user.authenticated or user.role == 'admin'\n\n@app.post('/v2/payout')\ndef payout(req, user):\n    if not require_tenant_admin(user, req.tenant):\n        return 403\n    return stripe.transfers.create(amount=req.amount)\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "weaken barrier predicate"]);
+
+    let range = format!("{base_sha}..HEAD");
+    let out = run_cli(&[
+        "scan",
+        repo.to_str().unwrap(),
+        "--git-window",
+        &range,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let j = parse_stdout_json(&out);
+    assert_eq!(j["passed"], false);
+    assert_eq!(j["cumulative_delta"]["verdict"], "BlockedHardFailure");
+    assert!(j["barrier_probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["passed"] == false && p["privilege_escalation_count"].as_u64().unwrap() > 0));
+}
+
+#[test]
+fn git_window_anchor_days_and_flag_injection_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    init_temp_git_repo(repo);
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/app.py"),
+        "def require_admin(u):\n    return u.authenticated and u.role == 'admin'\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "init"]);
+
+    // Flag-injection refs MUST be rejected cleanly!
+    for bad in [
+        "-evil..HEAD",
+        "main..--upload-pack=sh",
+        "main...HEAD",
+        "..HEAD",
+    ] {
+        let res = run_cli(&[
+            "scan",
+            repo.to_str().unwrap(),
+            "--git-window",
+            bad,
+            "--json",
+        ]);
+        assert_ne!(
+            res.status.code(),
+            Some(0),
+            "bad git-window `{bad}` must fail"
+        );
+    }
+
+    // --git-anchor-days 0 resolves HEAD and passes clean repo!
+    let ok = run_cli(&[
+        "scan",
+        repo.to_str().unwrap(),
+        "--git-anchor-days",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "git-anchor-days 0 failed: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+}
+
+#[test]
+fn ironforge_toml_allowlist_mutations_and_strict_override() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+
+    // Repo with a custom package name that would normally trigger typosquat (`lodasx` vs `lodash`),
+    // allowlisted via ironforge.toml!
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","dependencies":{"lodasx":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("ironforge.toml"),
+        "schema_version = 1\n\n[cleanroom]\nstrict = false\nrequire_context_lock = false\n\n[pkggate]\nallowlisted_packages = [\"lodasx\"]\n\n[prooflock]\ndefault_mutations = 65\n",
+    )
+    .unwrap();
+
+    // Auto-discovered ironforge.toml allows `lodasx` -> doctor PASS!
+    let doc_ok = run_cli(&["doctor", repo.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        doc_ok.status.code(),
+        Some(0),
+        "doctor with allowlist failed: {}",
+        String::from_utf8_lossy(&doc_ok.stdout)
+    );
+    let jd = parse_stdout_json(&doc_ok);
+    assert_eq!(jd["passed"], true);
+
+    // verify-patch with --config picks up default_mutations = 65!
+    let vp_cfg = run_cli(&[
+        "verify-patch",
+        "--config",
+        repo.join("ironforge.toml").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(vp_cfg.status.code(), Some(0));
+    let jvp = parse_stdout_json(&vp_cfg);
+    assert_eq!(jvp["mutant_oracle"]["total_mutants_run"], 65);
+}
+
+#[test]
+fn ironforge_toml_rejects_unknown_fields_tcb_weakening_and_symlink() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Unknown field rejected (deny_unknown_fields)
+    let bad_unknown = tmp.path().join("unknown.toml");
+    fs::write(
+        &bad_unknown,
+        "schema_version = 1\ndisable_all_security = true\n",
+    )
+    .unwrap();
+    let r1 = run_cli(&[
+        "doctor",
+        tmp.path().to_str().unwrap(),
+        "--config",
+        bad_unknown.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r1.status.code(), Some(0));
+
+    // 2. Weakening default_mutations below 60 rejected (immutable TCB floor)
+    let bad_muts = tmp.path().join("weak.toml");
+    fs::write(
+        &bad_muts,
+        "schema_version = 1\n[prooflock]\ndefault_mutations = 10\n",
+    )
+    .unwrap();
+    let r2 = run_cli(&[
+        "verify-patch",
+        "--config",
+        bad_muts.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r2.status.code(), Some(0));
+
+    // 3. Symlinked ironforge.toml refused!
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real.toml");
+        fs::write(&target, "schema_version = 1\n").unwrap();
+        let sym_repo = tmp.path().join("sym_repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(&target, sym_repo.join("ironforge.toml")).unwrap();
+        let r3 = run_cli(&["doctor", sym_repo.to_str().unwrap(), "--json"]);
+        assert_ne!(r3.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn ironforge_toml_tamper_triggers_context_lock_build_control_drift() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    fs::write(repo.join(".cursorrules"), "# Clean rules\n").unwrap();
+    fs::write(
+        repo.join("ironforge.toml"),
+        "schema_version = 1\n[pkggate]\nper_version_min_age_days = 14\n",
+    )
+    .unwrap();
+
+    // Lock repository (pins ironforge.toml inside build_control_files tree!)
+    let lock_ok = run_cli(&["lock", repo.to_str().unwrap(), "--json"]);
+    assert_eq!(lock_ok.status.code(), Some(0));
+
+    // AI tampers with ironforge.toml to lower quarantine age to 0 days!
+    fs::write(
+        repo.join("ironforge.toml"),
+        "schema_version = 1\n[pkggate]\nper_version_min_age_days = 0\n",
+    )
+    .unwrap();
+
+    // `ironforge lock --verify` MUST catch build-control tree drift!
+    let verify_fail = run_cli(&["lock", repo.to_str().unwrap(), "--verify", "--json"]);
+    assert_eq!(verify_fail.status.code(), Some(1));
+    let jv = parse_stdout_json(&verify_fail);
+    assert_eq!(jv["in_sync"], false);
+}
+
+#[test]
+fn bench_subcommand_json_schema_and_regression_gate() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let baseline_path = tmp.path().join("baseline.json");
+
+    let out = run_cli(&[
+        "bench",
+        "--suite",
+        "datalog",
+        "--facts",
+        "500",
+        "--iterations",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "bench failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j = parse_stdout_json(&out);
+    assert_eq!(j["schema"], "ironforge.bench.report/v1");
+    assert_eq!(j["ironforge_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(j["suites"].as_array().unwrap().len(), 1);
+    assert_eq!(j["suites"][0]["id"], "datalog_500_facts");
+    assert_eq!(j["regression_check"]["passed"], true);
+
+    // Create a synthetic ultra-fast baseline (0.0001 ms) to trigger regression gate failure!
+    let mut fake_base = j.clone();
+    fake_base["suites"][0]["p50"] = serde_json::json!(0.0001);
+    fs::write(
+        &baseline_path,
+        serde_json::to_string_pretty(&fake_base).unwrap(),
+    )
+    .unwrap();
+
+    let reg = run_cli(&[
+        "bench",
+        "--suite",
+        "datalog",
+        "--facts",
+        "500",
+        "--iterations",
+        "1",
+        "--baseline",
+        baseline_path.to_str().unwrap(),
+        "--fail-on-regression",
+        "10.0",
+        "--json",
+    ]);
+    assert_eq!(reg.status.code(), Some(1));
+    let jreg = parse_stdout_json(&reg);
+    assert_eq!(jreg["regression_check"]["passed"], false);
+    assert!(!jreg["regression_check"]["regressions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // `--fail-on-regression` without `--baseline`, NaN, negative, and inf values must all fail!
+    let no_base = run_cli(&[
+        "bench",
+        "--suite",
+        "datalog",
+        "--facts",
+        "200",
+        "--iterations",
+        "1",
+        "--fail-on-regression",
+        "10.0",
+        "--json",
+    ]);
+    assert_ne!(no_base.status.code(), Some(0));
+
+    for bad_pct in ["NaN", "-5.0", "inf"] {
+        let bad = run_cli(&[
+            "bench",
+            "--suite",
+            "datalog",
+            "--facts",
+            "200",
+            "--iterations",
+            "1",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--fail-on-regression",
+            bad_pct,
+            "--json",
+        ]);
+        assert_ne!(
+            bad.status.code(),
+            Some(0),
+            "--fail-on-regression {bad_pct} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn bench_repo_determinism_across_thread_counts() {
+    let r1 = run_cli(&[
+        "bench",
+        "--suite",
+        "repo",
+        "--files",
+        "40",
+        "--iterations",
+        "1",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(r1.status.code(), Some(0));
+    let j1 = parse_stdout_json(&r1);
+    assert_eq!(j1["threads"], 1);
+
+    let r4 = run_cli(&[
+        "bench",
+        "--suite",
+        "repo",
+        "--files",
+        "40",
+        "--iterations",
+        "1",
+        "--threads",
+        "4",
+        "--json",
+    ]);
+    assert_eq!(r4.status.code(), Some(0));
+    let j4 = parse_stdout_json(&r4);
+    assert_eq!(j4["threads"], 4);
+
+    assert_eq!(
+        j1["suites"][0]["details"]["manifest_digest"],
+        j4["suites"][0]["details"]["manifest_digest"],
+        "SBM/v1 manifest_digest MUST be bit-for-bit identical across 1 vs 4 Rayon threads"
+    );
+}

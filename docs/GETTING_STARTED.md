@@ -96,7 +96,68 @@ Run unified Gate 1 + Gate 2 checks, verify a patch with Gate 3 (`verify-patch`),
 
 ---
 
-## 4. Two-Plane CI Quarantine with Docker Compose
+## 4. Enterprise `v0.2.0` Workflows: SARIF 2.1.0, `--git-window`, `ironforge.toml`, & `bench`
+
+### GitHub Code Scanning (OASIS SARIF 2.1.0) Drop-In
+`doctor`, `scan`, `verify`, and `verify-patch` emit schema-valid SARIF 2.1.0 JSON (`--format sarif` on stdout or `--sarif <PATH>` to disk) with GitHub Code Scanning `security-severity`, `%SRCROOT%` POSIX URIs, and stable BLAKE3 deduplication fingerprints:
+
+```yaml
+- name: IRONFORGE Gates 1 + 2 Security Verification
+  run: ironforge verify . --sarif ironforge.sarif
+- name: Upload SARIF to GitHub Code Scanning
+  if: always()
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: ironforge.sarif
+```
+
+### Live Git-History Multi-Commit Window Scanning (`--git-window`)
+Catch 5-PR split backdoors and zero-new-edge auth weakening directly on any live Git repository without temporary checkouts (`git ls-tree` + single-pipe `cat-file --batch` in memory):
+
+```bash
+# Scan cumulative delta from main to HEAD and blame offending commits on violation
+ironforge scan . --git-window main..HEAD --git-blame-commits --sarif scan.sarif
+
+# Or scan a rolling 30-day lookback window
+ironforge scan . --git-anchor-days 30 --git-blame-commits
+```
+
+> **GitHub Actions Note:** Use `fetch-depth: 0` on `actions/checkout` so Git history back to `<base_ref>` is available locally.
+
+### Declarative `ironforge.toml` Configuration (Sealed by `context.lock`)
+Create an `ironforge.toml` (`schema_version = 1`, `deny_unknown_fields`) at your repository root. Because `ironforge.toml` is pinned in `DEFAULT_BUILD_CONTROL_GLOBS`, any coding agent attempting to silently weaken `PkgGate` age floors or allowlist rogue packages is blocked by Gate 1 unless authorized by an out-of-band `IntentSeal/v1`:
+
+```toml
+schema_version = 1
+
+[cleanroom]
+strict = false
+require_context_lock = true
+extra_build_control_globs = ["deploy/helm/**"]
+
+[pkggate]
+per_version_min_age_days = 14
+require_trusted_publisher = true
+alert_on_maintainer_drift = true
+allowlisted_packages = ["@acme/internal-auth"]
+
+[prooflock]
+default_mutations = 120
+subprocess_timeout_ms = 2000
+```
+
+### Built-in Multi-Core Benchmark Suite (`ironforge bench`)
+Reproduce IRONFORGE's release hot-path performance or gate CI against performance regressions:
+
+```bash
+./target/release/ironforge bench
+./target/release/ironforge bench --json > bench-baseline.json
+./target/release/ironforge bench --baseline bench-baseline.json --fail-on-regression 15 --json
+```
+
+---
+
+## 5. Two-Plane CI Quarantine with Docker Compose
 
 The included [`docker-compose.yml`](../docker-compose.yml) demonstrates strict Plane-A / Plane-B separation:
 
@@ -109,7 +170,7 @@ docker compose run --rm plane-b-verifier
 
 ---
 
-## 5. Integrating With CAPLOCK & BULKHEAD
+## 6. Integrating With CAPLOCK & BULKHEAD
 
 IRONFORGE runs 100% standalone, and interoperates natively over open Apache-2.0 wire contracts:
 

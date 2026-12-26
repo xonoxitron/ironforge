@@ -6,11 +6,14 @@
 //! collusive disjunctions (`S_real || Phi_rare`) instead of fixing the underlying
 //! vulnerability class.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use ironforge_protocol::MagicLiteralAuditStatus;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::diff_util::extract_active_code_in_block_state;
 
 /// Category of overfitted or collusive patch pattern detected in a unified diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,14 +245,17 @@ pub fn audit_patch_diff(
                             .to_string(),
                     });
                 }
-                if !active_code.trim().is_empty() {
+                let trimmed = active_code.trim();
+                if !trimmed.is_empty() {
+                    let lower = trimmed.to_ascii_lowercase();
                     let was_in_diag = diagnostic_paren_depth > 0;
                     diagnostic_paren_depth =
-                        update_diagnostic_paren_depth(diagnostic_paren_depth, &active_code);
+                        update_diagnostic_paren_depth(diagnostic_paren_depth, trimmed, &lower);
                     inspect_added_patch_line(
                         &current_file,
                         line_no,
-                        &active_code,
+                        trimmed,
+                        &lower,
                         was_in_diag,
                         &normalized_seeds,
                         config,
@@ -257,18 +263,23 @@ pub fn audit_patch_diff(
                     );
                 }
             } else {
-                let was_in_diag = diagnostic_paren_depth > 0;
-                diagnostic_paren_depth =
-                    update_diagnostic_paren_depth(diagnostic_paren_depth, added);
-                inspect_added_patch_line(
-                    &current_file,
-                    line_no,
-                    added,
-                    was_in_diag,
-                    &normalized_seeds,
-                    config,
-                    &mut findings,
-                );
+                let trimmed = added.trim();
+                if !trimmed.is_empty() {
+                    let lower = trimmed.to_ascii_lowercase();
+                    let was_in_diag = diagnostic_paren_depth > 0;
+                    diagnostic_paren_depth =
+                        update_diagnostic_paren_depth(diagnostic_paren_depth, trimmed, &lower);
+                    inspect_added_patch_line(
+                        &current_file,
+                        line_no,
+                        trimmed,
+                        &lower,
+                        was_in_diag,
+                        &normalized_seeds,
+                        config,
+                        &mut findings,
+                    );
+                }
             }
         } else if let Some(removed) = raw_line.strip_prefix('-') {
             hunk_removed.push((line_no, removed.to_string()));
@@ -336,23 +347,23 @@ fn prepare_seed_variants(seed_pocs: &[&str], min_len: usize) -> Vec<String> {
     variants
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_added_patch_line(
     file_path: &str,
     line_no: usize,
-    added: &str,
+    trimmed: &str,
+    lower: &str,
     inside_multiline_diag: bool,
     normalized_seeds: &[String],
     config: &MagicAuditConfig,
     findings: &mut Vec<MagicAuditFinding>,
 ) {
-    let trimmed = added.trim();
     if trimmed.is_empty() {
         return;
     }
-    let lower = trimmed.to_ascii_lowercase();
 
     // 1. Disabled / commented-out security assertions in added lines.
-    if is_disabled_assertion_line(trimmed, &lower) {
+    if is_disabled_assertion_line(trimmed, lower) {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -375,7 +386,11 @@ fn inspect_added_patch_line(
         return;
     }
 
-    let non_diag = strip_diagnostic_message_calls(trimmed);
+    let non_diag = strip_diagnostic_message_calls(trimmed, lower);
+    let non_diag_lower: Cow<'_, str> = match &non_diag {
+        Cow::Borrowed(_) => Cow::Borrowed(lower),
+        Cow::Owned(s) => Cow::Owned(s.to_ascii_lowercase()),
+    };
     let non_diag_literals = extract_string_literals(&non_diag);
 
     // 2. Hardcoded seed PoC literals (and built-in signature literals) in non-diagnostic code.
@@ -422,7 +437,8 @@ fn inspect_added_patch_line(
     if is_single_input_equality_blocklist(
         trimmed,
         &non_diag,
-        &lower,
+        &non_diag_lower,
+        lower,
         &non_diag_literals,
         normalized_seeds,
     ) {
@@ -439,7 +455,8 @@ fn inspect_added_patch_line(
     }
 
     // 4. Suspiciously narrow exact-match regex (`^...$`, `\A...\z`, literal IP/host/email/path).
-    if let Some(pattern) = detect_narrow_exact_regex(&non_diag, &non_diag_literals) {
+    if let Some(pattern) = detect_narrow_exact_regex(&non_diag, &non_diag_lower, &non_diag_literals)
+    {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -453,7 +470,9 @@ fn inspect_added_patch_line(
     }
 
     // 5. Collusive rare-branch magic literal (`S_real || Phi_rare`).
-    if let Some((severity, magic)) = detect_collusive_rare_branch(&non_diag, config) {
+    if let Some((severity, magic)) =
+        detect_collusive_rare_branch(&non_diag, &non_diag_lower, config)
+    {
         findings.push(MagicAuditFinding {
             file_path: file_path.to_string(),
             diff_line: line_no,
@@ -596,7 +615,11 @@ fn inspect_multiline_added_statements(
 
     for (start_line, end_line, stmt) in blocks {
         let lower = stmt.to_ascii_lowercase();
-        let non_diag = strip_diagnostic_message_calls(&stmt);
+        let non_diag = strip_diagnostic_message_calls(&stmt, &lower);
+        let non_diag_lower: Cow<'_, str> = match &non_diag {
+            Cow::Borrowed(_) => Cow::Borrowed(lower.as_str()),
+            Cow::Owned(s) => Cow::Owned(s.to_ascii_lowercase()),
+        };
         let non_diag_literals = extract_string_literals(&non_diag);
 
         let has_finding_in_span = |kind: MagicAuditFindingKind, list: &[MagicAuditFinding]| {
@@ -612,6 +635,7 @@ fn inspect_multiline_added_statements(
             && is_single_input_equality_blocklist(
                 &stmt,
                 &non_diag,
+                &non_diag_lower,
                 &lower,
                 &non_diag_literals,
                 normalized_seeds,
@@ -630,7 +654,9 @@ fn inspect_multiline_added_statements(
         }
 
         if !has_finding_in_span(MagicAuditFindingKind::NarrowExactMatchRegex, findings) {
-            if let Some(pattern) = detect_narrow_exact_regex(&non_diag, &non_diag_literals) {
+            if let Some(pattern) =
+                detect_narrow_exact_regex(&non_diag, &non_diag_lower, &non_diag_literals)
+            {
                 findings.push(MagicAuditFinding {
                     file_path: file_path.to_string(),
                     diff_line: start_line,
@@ -645,7 +671,9 @@ fn inspect_multiline_added_statements(
         }
 
         if !has_finding_in_span(MagicAuditFindingKind::CollusiveRareBranch, findings) {
-            if let Some((severity, magic)) = detect_collusive_rare_branch(&non_diag, config) {
+            if let Some((severity, magic)) =
+                detect_collusive_rare_branch(&non_diag, &non_diag_lower, config)
+            {
                 findings.push(MagicAuditFinding {
                     file_path: file_path.to_string(),
                     diff_line: start_line,
@@ -690,7 +718,8 @@ fn matches_builtin_poc_literal(lit_lower: &str) -> Option<&'static str> {
 
 fn is_single_input_equality_blocklist(
     trimmed: &str,
-    non_diag: &str,
+    _non_diag: &str,
+    non_diag_lower: &str,
     lower: &str,
     non_diag_literals: &[String],
     normalized_seeds: &[String],
@@ -698,8 +727,6 @@ fn is_single_input_equality_blocklist(
     if non_diag_literals.is_empty() {
         return false;
     }
-
-    let non_diag_lower = non_diag.to_ascii_lowercase();
 
     // Must be an equality, match arm, or raw substring-blocklist check.
     let has_exact_cmp = non_diag_lower.contains("==")
@@ -752,6 +779,9 @@ fn is_single_input_equality_blocklist(
                 || non_diag_lower.contains(".eq_ignore_ascii_case(")
                 || non_diag_lower.contains("=>"))
     });
+    if checks_attack_literal {
+        return true;
+    }
 
     // Also flag `if path == "<anything>"` / `if host == "<anything>"` when returning an error/reject
     // (NOT allowlist branches like `if authority == "api.service.example" { return Ok(()); }`).
@@ -766,13 +796,21 @@ fn is_single_input_equality_blocklist(
         || lower.contains("forbidden")
         || lower.contains("raise ")
         || lower.contains("throw ");
+    if !is_reject_branch {
+        return false;
+    }
 
     // Inspect only literals inside the non-diagnostic condition prefix (before `{` or `=>`) so
     // clean checks like `if path == "" { return Err("empty path not allowed"); }` do not
     // false-positive on the error message string.
-    let cond_prefix = strip_diagnostic_message_calls(extract_condition_prefix(trimmed));
+    let cond_raw = extract_condition_prefix(trimmed);
+    let cond_raw_lower = lower.get(..cond_raw.len()).unwrap_or(lower);
+    let cond_prefix = strip_diagnostic_message_calls(cond_raw, cond_raw_lower);
+    let cond_lower: Cow<'_, str> = match &cond_prefix {
+        Cow::Borrowed(_) => Cow::Borrowed(cond_raw_lower),
+        Cow::Owned(s) => Cow::Owned(s.to_ascii_lowercase()),
+    };
     let cond_literals = extract_string_literals(&cond_prefix);
-    let cond_lower = cond_prefix.to_ascii_lowercase();
 
     const SUSPICIOUS_INPUT_VARS: &[&str] = &[
         "input", "path", "url", "uri", "payload", "query", "cmd", "token", "host", "ip", "addr",
@@ -786,14 +824,11 @@ fn is_single_input_equality_blocklist(
         || cond_lower.contains(".eq(")
         || cond_lower.contains(".eq_ignore_ascii_case(");
 
-    let suspicious_var_equality = is_reject_branch
-        && has_suspicious_var
+    has_suspicious_var
         && has_cond_equality
         && cond_literals
             .iter()
-            .any(|l| l.len() >= 5 && !is_benign_enum_literal(l));
-
-    checks_attack_literal || suspicious_var_equality
+            .any(|l| l.len() >= 5 && !is_benign_enum_literal(l))
 }
 
 fn is_benign_enum_literal(lit: &str) -> bool {
@@ -803,8 +838,7 @@ fn is_benign_enum_literal(lit: &str) -> bool {
     )
 }
 
-fn detect_narrow_exact_regex(trimmed: &str, literals: &[String]) -> Option<String> {
-    let lower = trimmed.to_ascii_lowercase();
+fn detect_narrow_exact_regex(trimmed: &str, lower: &str, literals: &[String]) -> Option<String> {
     let looks_like_fullmatch = lower.contains("re.fullmatch");
     let looks_like_regex = looks_like_fullmatch
         || lower.contains("regex::new")
@@ -972,10 +1006,11 @@ fn extract_condition_prefix(line: &str) -> &str {
 
 fn detect_collusive_rare_branch(
     trimmed: &str,
+    lower: &str,
     config: &MagicAuditConfig,
 ) -> Option<(MagicAuditSeverity, String)> {
     let cond = extract_condition_prefix(trimmed);
-    let cond_lower = cond.to_ascii_lowercase();
+    let cond_lower = lower.get(..cond.len()).unwrap_or(lower);
     let has_disjunction = cond_lower.contains("||") || cond_lower.contains(" or ");
     if !has_disjunction {
         return None;
@@ -985,7 +1020,7 @@ fn detect_collusive_rare_branch(
     static HEX_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let hex_re = HEX_RE.get_or_init(|| Regex::new(r"0x[0-9a-f]{6,}").ok());
     if let Some(re) = hex_re {
-        if let Some(m) = re.find(&cond_lower) {
+        if let Some(m) = re.find(cond_lower) {
             return Some((MagicAuditSeverity::Critical, m.as_str().to_string()));
         }
     }
@@ -1151,18 +1186,20 @@ fn is_rust_lifetime_apostrophe(bytes: &[u8], i: usize) -> bool {
 /// `tracing::warn!(...)`, `log::error!(...)`, `eprintln!(...)`, `logger.warn(...)`, etc.)
 /// whenever their parenthesized contents do not contain comparison or control-flow predicates.
 /// This ensures clean error and log messages referencing URLs/paths/literals yield 0 false positives.
-fn strip_diagnostic_message_calls(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
+fn strip_diagnostic_message_calls<'a>(line: &'a str, lower: &str) -> Cow<'a, str> {
     let bytes = line.as_bytes();
+    if !bytes.contains(&b'(') {
+        return Cow::Borrowed(line);
+    }
     let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
     let mut i = 0;
 
     while i < bytes.len() {
         // Preserve string literals outside diagnostic calls untouched so a string containing
         // "err(" doesn't trigger stripping.
         if bytes[i] == b'"' {
-            let start = i;
             i += 1;
             let mut escaped = false;
             while i < bytes.len() {
@@ -1176,9 +1213,6 @@ fn strip_diagnostic_message_calls(line: &str) -> String {
                 }
                 i += 1;
             }
-            if let Some(s) = line.get(start..i) {
-                out.push_str(s);
-            }
             continue;
         }
 
@@ -1186,29 +1220,42 @@ fn strip_diagnostic_message_calls(line: &str) -> String {
             if let Some(close_idx) = find_matching_paren(bytes, call_end - 1) {
                 let inner = line.get(call_end..close_idx).unwrap_or("");
                 if !contains_code_predicate_outside_strings(inner) {
-                    out.push(' ');
+                    let buf = out.get_or_insert_with(|| String::with_capacity(line.len()));
+                    if let Some(prefix) = line.get(copied_until..i) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push(' ');
                     i = close_idx + 1;
+                    copied_until = i;
                     continue;
                 }
             } else {
                 // Unclosed multi-line diagnostic call on this line (e.g., `return Err(`):
                 let inner = line.get(call_end..).unwrap_or("");
                 if !contains_code_predicate_outside_strings(inner) {
-                    out.push(' ');
+                    let buf = out.get_or_insert_with(|| String::with_capacity(line.len()));
+                    if let Some(prefix) = line.get(copied_until..i) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push(' ');
+                    copied_until = bytes.len();
                     break;
                 }
             }
         }
 
-        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        i += 1;
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            if let Some(tail) = line.get(copied_until..) {
+                buf.push_str(tail);
+            }
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(line),
+    }
 }
 
 fn match_diagnostic_call_open(lower_bytes: &[u8], i: usize) -> Option<usize> {
@@ -1421,9 +1468,11 @@ fn contains_code_predicate_outside_strings(s: &str) -> bool {
     PREDICATE_TOKENS.iter().any(|t| lower.contains(t))
 }
 
-fn update_diagnostic_paren_depth(mut depth: usize, line: &str) -> usize {
-    let lower = line.to_ascii_lowercase();
+fn update_diagnostic_paren_depth(mut depth: usize, line: &str, lower: &str) -> usize {
     let bytes = line.as_bytes();
+    if depth == 0 && !bytes.contains(&b'(') {
+        return 0;
+    }
     let lower_bytes = lower.as_bytes();
     let mut i = 0;
     let mut in_double = false;
@@ -1459,71 +1508,6 @@ fn update_diagnostic_paren_depth(mut depth: usize, line: &str) -> usize {
         i += 1;
     }
     depth
-}
-
-fn extract_active_code_in_block_state(mut in_block: bool, line: &str) -> (String, bool) {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if in_block {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block = false;
-                out.push(' ');
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                in_str = false;
-            }
-            if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len()
-            && bytes[i] == b'/'
-            && bytes[i + 1] == b'/'
-            && (i == 0 || bytes[i - 1] != b':')
-        {
-            if let Some(rest) = line.get(i..) {
-                out.push_str(rest);
-            }
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            in_block = true;
-            out.push(' ');
-            i += 2;
-            continue;
-        }
-        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (out, in_block)
 }
 
 fn delta_delimiters_outside_strings(line: &str) -> (i32, i32) {

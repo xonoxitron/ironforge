@@ -1,5 +1,6 @@
 //! Subcommand handlers for the `ironforge` enterprise CLI.
 
+pub mod bench;
 pub mod bundle;
 pub mod cra_report;
 pub mod demo;

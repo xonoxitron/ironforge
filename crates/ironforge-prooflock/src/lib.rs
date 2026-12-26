@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub(crate) mod diff_util;
 pub mod error;
 pub mod magic_audit;
 pub mod mutant_oracle;
@@ -43,8 +44,9 @@ pub use crate::mutant_oracle::{
     standard_fault_mutants, verify_mutant_oracle_non_vacuous, verify_spec_non_vacuous,
     BenignFailure, BypassWitness, FaultMutant, FnPatchTarget, MutantCase, MutantGenerator,
     MutantOracle, MutantOracleConfig, MutantOracleReport, MutationStrategy, PatchTarget,
-    PropertyClass, SubprocessPatchTarget, TargetOutcome, VacuityReport, DEFAULT_MUTATION_COUNT,
-    DEFAULT_PRNG_SEED, MAX_STANDARD_MUTATIONS, MAX_UNBOUNDED_MUTATIONS, MIN_STANDARD_MUTATIONS,
+    PropertyClass, SubprocessPatchTarget, SyncPatchTarget, TargetOutcome, VacuityReport,
+    DEFAULT_MUTATION_COUNT, DEFAULT_PRNG_SEED, MAX_STANDARD_MUTATIONS, MAX_UNBOUNDED_MUTATIONS,
+    MIN_STANDARD_MUTATIONS,
 };
 pub use crate::proof_lock::{
     sign_proof_lock, verify_proof_lock, verify_proof_lock_with_certificates,

@@ -48,10 +48,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Verify no_std intentseal-verify
         run: |
-          cargo check -p intentseal-verify --no-default-features
-          cargo test -p intentseal-verify --no-default-features
+          cargo check -p intentseal-verify --no-default-features --locked
+          cargo test -p intentseal-verify --no-default-features --locked
       - name: Run workspace test suite
         run: cargo test --workspace --locked
+      - name: Smoke-test SARIF 2.1.0 export and bench subcommand
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo run --locked --bin ironforge -- verify examples/clean_repo --sarif ironforge.sarif
+          python3 -c 'import json; d=json.load(open("ironforge.sarif")); assert d["version"]=="2.1.0" and d["$schema"].endswith("sarif-2.1.0.json")'
+          rm -f ironforge.sarif
+          cargo run --locked --bin ironforge -- bench --suite datalog --facts 500 --iterations 1 --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["schema"]=="ironforge.bench.report/v1" and d["regression_check"]["passed"]'
 
   doc:
     name: Rustdoc Check

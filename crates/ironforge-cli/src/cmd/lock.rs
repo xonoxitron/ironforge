@@ -13,6 +13,7 @@ use ironforge_cleanroom::{
 use ironforge_protocol::CodingModelPin;
 use serde::Serialize;
 
+use crate::config::load_ironforge_config;
 use crate::theme;
 
 /// CLI arguments for `ironforge lock`.
@@ -26,6 +27,10 @@ pub struct LockArgs {
     /// Defaults to `<path>/context.lock`.
     #[arg(long)]
     pub out: Option<PathBuf>,
+
+    /// Optional explicit path to `ironforge.toml` declarative configuration.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
 
     /// Verify repository state against an existing `context.lock` instead of generating one.
     #[arg(long)]
@@ -160,6 +165,9 @@ pub fn run(args: &LockArgs, json_mode: bool) -> Result<i32> {
         return Ok(i32::from(!drift.in_sync));
     }
 
+    let loaded_cfg = load_ironforge_config(&args.path, args.config.as_deref())?;
+    let cfg = &loaded_cfg.config;
+
     let coding_models: Vec<CodingModelPin> = args
         .models
         .iter()
@@ -173,11 +181,18 @@ pub fn run(args: &LockArgs, json_mode: bool) -> Result<i32> {
         })
         .collect();
 
-    let opts = ContextLockOptions {
+    let mut opts = ContextLockOptions {
         coding_models,
         reject_tr39_violations: !args.allow_tr39,
         ..ContextLockOptions::default()
-    };
+    }
+    .with_extra_build_control_globs(cfg.cleanroom.extra_build_control_globs.clone())
+    .with_extra_rules_paths(cfg.cleanroom.extra_rules_paths.iter().map(PathBuf::from));
+    if loaded_cfg.source_path.is_some() {
+        opts.pkggate_policy.per_version_min_age_days = cfg.pkggate.per_version_min_age_days;
+        opts.pkggate_policy.require_trusted_publisher = cfg.pkggate.require_trusted_publisher;
+        opts.pkggate_policy.alert_on_maintainer_drift = cfg.pkggate.alert_on_maintainer_drift;
+    }
 
     let generated = generate_context_lock(&args.path, &opts).with_context(|| {
         format!(

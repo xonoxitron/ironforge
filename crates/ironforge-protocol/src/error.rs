@@ -115,4 +115,8 @@ pub enum ProtocolError {
     /// `ContextLockV1` failed schema or policy validation.
     #[error("invalid context.lock document: {0}")]
     InvalidContextLock(&'static str),
+
+    /// `ironforge.toml` declarative configuration failed schema or guardrail validation.
+    #[error("invalid ironforge.toml configuration: {0}")]
+    InvalidConfig(String),
 }

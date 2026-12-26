@@ -1,6 +1,7 @@
 //! Pure RFC 3986, RFC 3629, Unicode NFKC/NFD, RFC 4291 IPv4/IPv6, RFC 7515 JWT JSON, and
 //! numeric canonicalization helpers used by the deterministic Tier-1 differential oracle.
 
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -203,14 +204,14 @@ where
             let b = ch as u8;
             if hex_form {
                 if zero_pad {
-                    out.push_str(&format!("&#x000{b:02x};"));
+                    let _ = write!(out, "&#x000{b:02x};");
                 } else {
-                    out.push_str(&format!("&#x{b:x};"));
+                    let _ = write!(out, "&#x{b:x};");
                 }
             } else if zero_pad {
-                out.push_str(&format!("&#{b:06};"));
+                let _ = write!(out, "&#{b:06};");
             } else {
-                out.push_str(&format!("&#{b};"));
+                let _ = write!(out, "&#{b};");
             }
         } else {
             out.push(ch);
@@ -229,9 +230,9 @@ where
         if ch.is_ascii() && should_encode(ch as u8) {
             let b = ch as u8;
             if uppercase {
-                out.push_str(&format!("\\u00{b:02X}"));
+                let _ = write!(out, "\\u00{b:02X}");
             } else {
-                out.push_str(&format!("\\u00{b:02x}"));
+                let _ = write!(out, "\\u00{b:02x}");
             }
         } else {
             out.push(ch);

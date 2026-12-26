@@ -26,6 +26,7 @@ use ironforge_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{sign_domain_jcs, verify_domain_jcs, TrustedKeyStore};
+use crate::diff_util::extract_active_code_in_block_state;
 use crate::error::ProofLockError;
 
 /// Domain separator for signed CTI / CISA-KEV Property Pack signatures.
@@ -294,18 +295,7 @@ pub fn verify_spec_authority(
     roots: &SpecTrustRoots,
     policy: &SpecAuthorityPolicy,
 ) -> Result<VerifiedSpecAuthority, ProofLockError> {
-    if target_id.trim().is_empty() {
-        return Err(ProofLockError::InvalidSpecOrigin {
-            reason: "target_id must not be empty".to_string(),
-        });
-    }
-    if spec_content.is_empty() {
-        return Err(ProofLockError::InvalidSpecOrigin {
-            reason: "specification content must not be empty".to_string(),
-        });
-    }
-
-    // Step 1: Hard ban on AI-authored specs (both structural variant and embedded markers).
+    // Step 0: Unconditional hard ban on AI-authored specs before any other input checks.
     if let SpecAuthoritySubmission::AiAuthored { agent_id, model_id } = submission {
         let detail = match model_id {
             Some(model) => format!(
@@ -318,6 +308,17 @@ pub fn verify_spec_authority(
         return Err(ProofLockError::ForbiddenAiAuthoredSpec {
             target_id: target_id.to_string(),
             reason: detail,
+        });
+    }
+
+    if target_id.trim().is_empty() {
+        return Err(ProofLockError::InvalidSpecOrigin {
+            reason: "target_id must not be empty".to_string(),
+        });
+    }
+    if spec_content.is_empty() {
+        return Err(ProofLockError::InvalidSpecOrigin {
+            reason: "specification content must not be empty".to_string(),
         });
     }
 
@@ -1423,71 +1424,6 @@ fn is_disabled_or_commented_assertion(trimmed: &str, lower: &str) -> bool {
         return is_assertion_or_invariant_line(&uncommented);
     }
     false
-}
-
-fn extract_active_code_in_block_state(mut in_block: bool, line: &str) -> (String, bool) {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if in_block {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block = false;
-                out.push(' ');
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                in_str = false;
-            }
-            if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len()
-            && bytes[i] == b'/'
-            && bytes[i + 1] == b'/'
-            && (i == 0 || bytes[i - 1] != b':')
-        {
-            if let Some(rest) = line.get(i..) {
-                out.push_str(rest);
-            }
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            in_block = true;
-            out.push(' ');
-            i += 2;
-            continue;
-        }
-        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (out, in_block)
 }
 
 fn strip_block_comments(input: &str) -> String {

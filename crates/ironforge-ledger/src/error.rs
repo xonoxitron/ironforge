@@ -66,4 +66,8 @@ pub enum LedgerError {
         /// Specific syntax diagnostic.
         reason: String,
     },
+
+    /// Git history reconstruction or commit-range validation error in `--git-window` scanning.
+    #[error("git window error: {0}")]
+    GitWindowError(String),
 }

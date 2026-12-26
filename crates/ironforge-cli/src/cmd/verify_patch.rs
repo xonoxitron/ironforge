@@ -11,17 +11,19 @@ use base64::Engine as _;
 use clap::Args;
 use intentseal_verify::IntentSealV1;
 use ironforge_prooflock::{
-    audit_patch_diff, sign_proof_lock, verify_mutant_oracle_non_vacuous, verify_spec_authority,
-    DeterministicInvariantClass, DeterministicInvariantOracle, FnPatchTarget, MagicAuditConfig,
-    MagicAuditReport, MutantOracle, MutantOracleConfig, MutantOracleReport, PatchTarget,
-    ProofLockBuilder, PropertyClass, SpecAuthorityPolicy, SpecAuthoritySubmission, SpecTrustRoots,
-    SubprocessPatchTarget, TargetOutcome, VacuityReport, DEFAULT_PRNG_SEED,
+    audit_patch_diff, sign_proof_lock, verify_spec_authority, DeterministicInvariantClass,
+    DeterministicInvariantOracle, FnPatchTarget, MagicAuditConfig, MagicAuditReport, MutantOracle,
+    MutantOracleConfig, MutantOracleReport, ProofLockBuilder, PropertyClass, SpecAuthorityPolicy,
+    SpecAuthoritySubmission, SpecTrustRoots, SubprocessPatchTarget, SyncPatchTarget, TargetOutcome,
+    VacuityReport, DEFAULT_PRNG_SEED,
 };
 use ironforge_protocol::{blake3_digest, MagicLiteralAuditStatus};
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization as _;
 
+use crate::config::load_ironforge_config;
 use crate::keys;
+use crate::sarif::{verify_patch_to_sarif, write_sarif_file, OutputFormat};
 use crate::theme;
 
 /// CLI arguments for `ironforge verify-patch`.
@@ -41,13 +43,25 @@ pub struct VerifyPatchArgs {
     #[arg(long)]
     pub seed_input: Option<String>,
 
-    /// Number of deterministic Tier-1 mutation variants to run (standard range: 60..=200).
-    #[arg(long, default_value_t = 100)]
-    pub mutations: usize,
+    /// Number of deterministic Tier-1 mutation variants to run (standard range: 60..=200; defaults to `ironforge.toml` or 100).
+    #[arg(long)]
+    pub mutations: Option<usize>,
 
-    /// Deterministic PRNG seed for `ChaCha20Rng` mutant generation.
-    #[arg(long, default_value_t = DEFAULT_PRNG_SEED)]
-    pub prng_seed: u64,
+    /// Deterministic PRNG seed for `ChaCha20Rng` mutant generation (defaults to `ironforge.toml` or canonical seed).
+    #[arg(long)]
+    pub prng_seed: Option<u64>,
+
+    /// Optional explicit path to `ironforge.toml` declarative configuration.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Output format on stdout (`human`, `json`, or `sarif`).
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// Write OASIS SARIF 2.1.0 JSON report to this file path (in addition to stdout rendering).
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
 
     /// Output path for the resulting `proof.lock` (or `SignedProofLockV1` when `--sign-key` is supplied).
     #[arg(long)]
@@ -121,6 +135,25 @@ struct VerifyPatchJson {
 /// Executes `ironforge verify-patch` and returns exit code (`0` on full Gate 3 pass, `1` on block).
 pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
     let start = Instant::now();
+    let out_fmt = OutputFormat::resolve(args.format, json_mode);
+    let loaded_cfg = load_ironforge_config(std::path::Path::new("."), args.config.as_deref())?;
+    let effective_mutations = args.mutations.unwrap_or_else(|| {
+        if loaded_cfg.source_path.is_some() {
+            loaded_cfg.config.prooflock.default_mutations
+        } else {
+            100
+        }
+    });
+    let effective_prng_seed = args.prng_seed.unwrap_or_else(|| {
+        if loaded_cfg.source_path.is_some() {
+            loaded_cfg.config.prooflock.prng_seed
+        } else {
+            DEFAULT_PRNG_SEED
+        }
+    });
+    let subprocess_timeout =
+        Duration::from_millis(loaded_cfg.config.prooflock.subprocess_timeout_ms);
+
     let prop_class = parse_property_class(&args.property_class);
     let seed_input = args
         .seed_input
@@ -156,13 +189,14 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         Ok(v) => v,
         Err(err) => {
             let elapsed_ms = start.elapsed().as_millis();
+            let err_str = err.to_string();
             let out = VerifyPatchJson {
                 passed: false,
                 target_id: args.target_id.clone(),
                 property_class: prop_class,
                 spec_authority_passed: false,
                 spec_authority_summary: "REJECTED (NO_AI_AUTHORED_SPECS)".to_string(),
-                spec_authority_error: Some(err.to_string()),
+                spec_authority_error: Some(err_str.clone()),
                 magic_audit: None,
                 mutant_oracle: None,
                 vacuity: None,
@@ -171,10 +205,29 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
                 out_prooflock: None,
                 elapsed_ms,
             };
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+            let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+                Some(verify_patch_to_sarif(
+                    &args.target_id,
+                    Some(&err_str),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
             } else {
-                render_human(&out);
+                None
+            };
+            if let (Some(ref path), Some(ref log)) = (&args.sarif, &sarif_log) {
+                write_sarif_file(path, log)?;
+            }
+            match out_fmt {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+                OutputFormat::Sarif => {
+                    if let Some(ref log) = sarif_log {
+                        println!("{}", log.to_json_pretty()?);
+                    }
+                }
+                OutputFormat::Human => render_human(&out),
             }
             return Ok(1);
         }
@@ -187,37 +240,37 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         &MagicAuditConfig::default(),
     );
 
-    // Stage 3: Tier-1 Deterministic Property-Mutation Differential Oracle.
+    // Stage 3: Tier-1 Deterministic Property-Mutation Differential Oracle (parallelized).
     let oracle_cfg = MutantOracleConfig {
-        prng_seed: args.prng_seed,
-        mutation_count: args.mutations,
+        prng_seed: effective_prng_seed,
+        mutation_count: effective_mutations,
         enforce_standard_bounds: true,
         require_baseline_repro: true,
     };
     let oracle = MutantOracle::new(oracle_cfg).context("invalid Tier-1 mutant oracle config")?;
 
-    let baseline_target: Box<dyn PatchTarget> = match &args.baseline_cmd {
+    let baseline_target: Box<dyn SyncPatchTarget> = match &args.baseline_cmd {
         Some(cmd) => Box::new(SubprocessPatchTarget::new(
             cmd.clone(),
             Vec::new(),
-            Duration::from_secs(2),
+            subprocess_timeout,
         )),
         None => Box::new(FnPatchTarget::new(|_| {
             TargetOutcome::accepted("unpatched baseline accepted input")
         })),
     };
 
-    let candidate_target: Box<dyn PatchTarget> = match &args.target_cmd {
+    let candidate_target: Box<dyn SyncPatchTarget> = match &args.target_cmd {
         Some(cmd) => Box::new(SubprocessPatchTarget::new(
             cmd.clone(),
             Vec::new(),
-            Duration::from_secs(2),
+            subprocess_timeout,
         )),
         None => build_canonical_validator(&prop_class),
     };
 
     let mutant_report = oracle
-        .verify_patch(
+        .verify_patch_parallel(
             &args.target_id,
             prop_class.clone(),
             &seed_input,
@@ -227,9 +280,8 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         )
         .context("Tier-1 property-mutation differential oracle execution failed")?;
 
-    // Stage 4: Spec-Mutant Vacuity Killer (8/8 standard broken-validator fault mutants).
-    let vacuity_report = verify_mutant_oracle_non_vacuous(
-        &oracle,
+    // Stage 4: Spec-Mutant Vacuity Killer (8/8 standard broken-validator fault mutants, parallel).
+    let vacuity_report = oracle.verify_spec_non_vacuous_parallel(
         &args.target_id,
         &prop_class,
         &seed_input,
@@ -298,10 +350,30 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         elapsed_ms,
     };
 
-    if json_mode {
-        println!("{}", serde_json::to_string_pretty(&out)?);
+    let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+        Some(verify_patch_to_sarif(
+            &out.target_id,
+            out.spec_authority_error.as_deref(),
+            out.magic_audit.as_ref(),
+            out.mutant_oracle.as_ref(),
+            out.vacuity.as_ref(),
+            out.proof_lock_digest.as_deref(),
+        ))
     } else {
-        render_human(&out);
+        None
+    };
+    if let (Some(ref path), Some(ref log)) = (&args.sarif, &sarif_log) {
+        write_sarif_file(path, log)?;
+    }
+
+    match out_fmt {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+        OutputFormat::Sarif => {
+            if let Some(ref log) = sarif_log {
+                println!("{}", log.to_json_pretty()?);
+            }
+        }
+        OutputFormat::Human => render_human(&out),
     }
 
     Ok(i32::from(!out.passed))
@@ -594,8 +666,8 @@ pub fn canonical_path_confinement_validator(input: &str) -> TargetOutcome {
     TargetOutcome::accepted("confined relative path")
 }
 
-/// Builds a strict built-in canonicalizing [`PatchTarget`] for any [`PropertyClass`].
-fn build_canonical_validator(class: &PropertyClass) -> Box<dyn PatchTarget> {
+/// Builds a strict built-in canonicalizing [`SyncPatchTarget`] for any [`PropertyClass`].
+fn build_canonical_validator(class: &PropertyClass) -> Box<dyn SyncPatchTarget> {
     match class {
         PropertyClass::PathConfinement | PropertyClass::Custom { .. } => {
             Box::new(FnPatchTarget::new(canonical_path_confinement_validator))

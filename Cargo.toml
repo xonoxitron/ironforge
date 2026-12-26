@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -22,15 +22,15 @@ categories = ["development-tools", "cryptography", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.1.0", default-features = false }
-ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.1.0" }
-ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.1.0" }
-ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.1.0" }
-ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.1.0" }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.2.0", default-features = false }
+ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.2.0" }
+ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.2.0" }
+ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.2.0" }
+ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.2.0" }
 
 # Core Serialization & RFC 8785 JCS (no_std + alloc compatible by default)
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc", "float_roundtrip"] }
 ryu-js = "1.0"
 serde_yaml_ng = "0.10"
 toml = "0.8"
@@ -60,12 +60,16 @@ owo-colors = "4.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Filesystem, Parsing, Pattern Matching & Testing
+# Filesystem, Parsing, Pattern Matching, Concurrency & Testing
 walkdir = "2.5"
 regex = "1.12"
+aho-corasick = "1.1"
+memchr = "2.8"
+rayon = "1.10"
 globset = "0.4"
 unicode-normalization = "0.1"
 tempfile = "3"
+proptest = { version = ">=1.5, <1.7", default-features = false, features = ["std", "bit-set"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

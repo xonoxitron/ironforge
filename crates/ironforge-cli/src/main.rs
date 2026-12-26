@@ -13,11 +13,14 @@
 //! - `ironforge cra-report` — CycloneDX-1.6 SBOM + SPDX-3.0-AI AIBOM + EU CRA 2027 Annex I readiness report
 //! - `ironforge demo` — Self-contained end-to-end live showcase exercising all 3 gates + Plane B DSSE seal
 //! - `ironforge verify` — Unified Gate 1 + Gate 2 repository verification
+//! - `ironforge bench` — Built-in deterministic multi-core performance benchmark suite
 
 #![forbid(unsafe_code)]
 
 mod cmd;
+mod config;
 mod keys;
+mod sarif;
 mod theme;
 
 use std::process::ExitCode;
@@ -63,6 +66,8 @@ enum Commands {
     Demo,
     /// Run unified Gate 1 (Cleanroom) + Gate 2 (Security-Boundary Ledger) verification on a repository.
     Verify(cmd::verify::VerifyArgs),
+    /// Run deterministic multi-core hot-path benchmarks (repo, Datalog, clones, TR39, PkgGate, Mutant-PoC).
+    Bench(cmd::bench::BenchArgs),
 }
 
 fn dispatch(cli: &Cli) -> Result<i32> {
@@ -76,6 +81,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Commands::CraReport(args) => cmd::cra_report::run(args, cli.json),
         Commands::Demo => cmd::demo::run(cli.json),
         Commands::Verify(args) => cmd::verify::run(args, cli.json),
+        Commands::Bench(args) => cmd::bench::run(args, cli.json),
     }
 }
 

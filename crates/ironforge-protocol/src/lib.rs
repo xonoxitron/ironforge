@@ -20,11 +20,13 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+pub mod config;
 pub mod context_lock;
 pub mod digest;
 pub mod error;
 pub mod eu_cra;
 pub mod proof_lock;
+pub mod sarif;
 pub mod sbm;
 
 pub use intentseal_verify::{
@@ -40,6 +42,13 @@ pub use crate::bundle::{
     ProofLockRef, SharedDaemonProfile, StaticDsseKeyResolver, Subject, VerifiedBundle,
     AGENT_CHECKSUM_DOMAIN_SEP, BUILD_TRUST_BUNDLE_PREDICATE_V1, DSSE_IN_TOTO_PAYLOAD_TYPE,
     IN_TOTO_STATEMENT_V1,
+};
+pub use crate::config::{
+    CleanroomConfigSection, IronforgeConfig, LedgerClonesConfigSection, LedgerConfigSection,
+    LedgerDeltaConfigSection, PkgGateConfigSection, ProofLockConfigSection, RepoConfigSection,
+    SarifConfigSection, CONFIG_DEFAULT_MAX_FILES, CONFIG_DEFAULT_MAX_FILE_BYTES,
+    CONFIG_DEFAULT_MUTATIONS, CONFIG_DEFAULT_PRNG_SEED, CONFIG_DEFAULT_SUBPROCESS_TIMEOUT_MS,
+    CONFIG_MAX_MUTATIONS, CONFIG_MIN_MUTATIONS, IRONFORGE_CONFIG_SCHEMA_VERSION,
 };
 pub use crate::context_lock::{
     BuildControlFilesLock, CodingModelPin, ContextLockV1, McpServerPin, PkgGatePolicy,
@@ -63,6 +72,14 @@ pub use crate::eu_cra::{
 pub use crate::proof_lock::{
     MagicLiteralAuditStatus, ProofLockEntry, ProofLockV1, ProofTier, SpecOrigin, SpecOriginKind,
     PROOF_LOCK_SCHEMA_V1, SPEC_AUTHORITY_POLICY_NO_AI,
+};
+pub use crate::sarif::{
+    compute_sarif_fingerprint, lookup_sarif_rule, normalize_sarif_uri, SarifArtifactLocation,
+    SarifDriver, SarifInvocation, SarifLevel, SarifLocation, SarifLog, SarifMessage,
+    SarifMultiformatMessage, SarifPhysicalLocation, SarifRegion, SarifReportingConfiguration,
+    SarifReportingDescriptor, SarifResult, SarifRuleProperties, SarifRuleSpec, SarifRun,
+    SarifRunBuilder, SarifSeverity, SarifTool, IRONFORGE_INFORMATION_URI, IRONFORGE_SARIF_RULES,
+    SARIF_SCHEMA_URI_V2_1_0, SARIF_SRCROOT_BASE_ID, SARIF_VERSION_2_1_0,
 };
 pub use crate::sbm::{
     encode_observed_edges_ndjson, parse_observed_edges, FlowSourceKind, ObservedEdge,
@@ -1123,5 +1140,301 @@ mod tests {
             compute_agent_checksum(&stmt, &model),
             Err(ProtocolError::MissingSubjectDigest("sha256"))
         ));
+    }
+
+    #[test]
+    fn sarif_210_envelope_and_github_code_scanning_properties() {
+        let mut builder = SarifRunBuilder::new("gate2-ledger")
+            .with_version("0.2.0")
+            .with_manifest_digest(blake3_digest(b"sbm-v1"));
+
+        builder.add_finding(
+            "LEDGER_BOUNDARY_EXPANSION_TIER0",
+            None,
+            "Unguarded Tier-0 expansion to aws:iam:AssumeRole",
+            Some("./src\\api\\refund.rs"),
+            Some(42),
+            Some(5),
+            "entry::refund->sink::iam",
+        );
+
+        let log = builder.build_log();
+        assert_eq!(log.schema, SARIF_SCHEMA_URI_V2_1_0);
+        assert_eq!(log.version, SARIF_VERSION_2_1_0);
+        assert_eq!(log.runs.len(), 1);
+        let run = &log.runs[0];
+        assert_eq!(run.tool.driver.name, "IRONFORGE");
+        assert_eq!(run.tool.driver.semantic_version, "0.2.0");
+        assert_eq!(run.tool.driver.rules.len(), 1);
+        assert_eq!(
+            run.tool.driver.rules[0].id,
+            "LEDGER_BOUNDARY_EXPANSION_TIER0"
+        );
+        let props = run.tool.driver.rules[0]
+            .properties
+            .as_ref()
+            .expect("rule props");
+        assert_eq!(props.security_severity, "9.5");
+        assert_eq!(props.precision, "very-high");
+        assert!(props.tags.contains(&"security".to_string()));
+
+        assert_eq!(run.results.len(), 1);
+        let res = &run.results[0];
+        assert_eq!(res.level, SarifLevel::Error);
+        assert_eq!(
+            res.locations[0].physical_location.artifact_location.uri,
+            "src/api/refund.rs"
+        );
+        assert_eq!(
+            res.locations[0]
+                .physical_location
+                .artifact_location
+                .uri_base_id,
+            SARIF_SRCROOT_BASE_ID
+        );
+        let reg = res.locations[0].physical_location.region.as_ref().unwrap();
+        assert_eq!(reg.start_line, 42);
+        assert_eq!(reg.start_column, Some(5));
+        assert_eq!(
+            res.partial_fingerprints["primaryLocationLineHash"].len(),
+            32
+        );
+
+        let pretty = log.to_json_pretty().expect("sarif json");
+        let parsed: serde_json::Value = serde_json::from_str(&pretty).expect("valid json");
+        assert_eq!(parsed["$schema"], SARIF_SCHEMA_URI_V2_1_0);
+        assert_eq!(parsed["version"], "2.1.0");
+    }
+
+    #[test]
+    fn sarif_rule_catalog_has_unique_ids_and_valid_severities() {
+        let mut seen = std::collections::BTreeSet::new();
+        for rule in IRONFORGE_SARIF_RULES {
+            assert!(seen.insert(rule.id), "duplicate SARIF rule id: {}", rule.id);
+            assert!(!rule.short_description.is_empty());
+            assert!(!rule.full_description.is_empty());
+            assert!(rule.tags.contains(&"security"));
+            assert_eq!(lookup_sarif_rule(rule.id).map(|r| r.id), Some(rule.id));
+        }
+        assert!(seen.len() >= 45);
+    }
+
+    #[test]
+    fn sarif_uri_normalization_strips_host_prefixes_and_backslashes() {
+        assert_eq!(normalize_sarif_uri("./src/auth.rs"), "src/auth.rs");
+        assert_eq!(
+            normalize_sarif_uri("/abs/path/src/auth.rs"),
+            "abs/path/src/auth.rs"
+        );
+        assert_eq!(normalize_sarif_uri("C:\\repo\\src\\a.rs"), "repo/src/a.rs");
+        assert_eq!(normalize_sarif_uri("1:foo"), "1:foo");
+        assert_eq!(normalize_sarif_uri("a:bar"), "a:bar");
+        assert_eq!(normalize_sarif_uri("a/b/../c/./d.py"), "a/c/d.py");
+        assert_eq!(normalize_sarif_uri(""), ".");
+    }
+
+    #[test]
+    fn sarif_fingerprints_are_deterministic_and_sensitive_to_inputs() {
+        let fp1 = compute_sarif_fingerprint("TR39_TAG_CHARS", ".cursorrules", Some(3), "U+E0061");
+        let fp2 = compute_sarif_fingerprint("TR39_TAG_CHARS", ".cursorrules", Some(3), "U+E0061");
+        let fp3 = compute_sarif_fingerprint("TR39_TAG_CHARS", ".cursorrules", Some(4), "U+E0061");
+        let fp4 =
+            compute_sarif_fingerprint("TR39_BIDI_OVERRIDE", ".cursorrules", Some(3), "U+E0061");
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, fp3);
+        assert_ne!(fp1, fp4);
+        assert_eq!(fp1.len(), 32);
+    }
+
+    #[test]
+    fn sarif_results_are_deterministically_sorted_regardless_of_insertion_order() {
+        let mut b1 = SarifRunBuilder::new("verify");
+        b1.add_finding(
+            "TR39_TAG_CHARS",
+            None,
+            "msg B",
+            Some("z.md"),
+            Some(10),
+            None,
+            "b",
+        );
+        b1.add_finding(
+            "CI_PR_TARGET_CHECKOUT",
+            None,
+            "msg A",
+            Some("a.yml"),
+            Some(2),
+            None,
+            "a",
+        );
+
+        let mut b2 = SarifRunBuilder::new("verify");
+        b2.add_finding(
+            "CI_PR_TARGET_CHECKOUT",
+            None,
+            "msg A",
+            Some("a.yml"),
+            Some(2),
+            None,
+            "a",
+        );
+        b2.add_finding(
+            "TR39_TAG_CHARS",
+            None,
+            "msg B",
+            Some("z.md"),
+            Some(10),
+            None,
+            "b",
+        );
+
+        assert_eq!(b1.build_log(), b2.build_log());
+    }
+
+    #[test]
+    fn sarif_handles_zero_line_and_unknown_custom_rule_gracefully() {
+        let mut b = SarifRunBuilder::new("gate1-cleanroom");
+        b.add_finding(
+            "CUSTOM_CHECK_RULE",
+            Some(SarifSeverity::Low),
+            "informational note",
+            Some("Makefile"),
+            Some(0),
+            Some(0),
+            "subj",
+        );
+        let log = b.build_log();
+        assert_eq!(log.runs[0].tool.driver.rules.len(), 1);
+        assert_eq!(log.runs[0].results[0].level, SarifLevel::Note);
+        assert!(log.runs[0].results[0].locations[0]
+            .physical_location
+            .region
+            .is_none());
+    }
+
+    #[test]
+    fn sarif_severity_levels_and_scores_match_contract() {
+        assert_eq!(SarifSeverity::Critical.level(), SarifLevel::Error);
+        assert_eq!(SarifSeverity::Critical.security_severity(), "9.5");
+        assert_eq!(SarifSeverity::Critical.precision(), "very-high");
+        assert_eq!(SarifSeverity::High.level(), SarifLevel::Error);
+        assert_eq!(SarifSeverity::High.security_severity(), "8.0");
+        assert_eq!(SarifSeverity::Medium.level(), SarifLevel::Warning);
+        assert_eq!(SarifSeverity::Medium.security_severity(), "5.5");
+        assert_eq!(SarifSeverity::Low.level(), SarifLevel::Note);
+        assert_eq!(SarifSeverity::Low.security_severity(), "3.0");
+        assert_eq!(SarifSeverity::Info.level(), SarifLevel::Note);
+        assert_eq!(SarifSeverity::Info.security_severity(), "1.0");
+    }
+
+    #[test]
+    fn ironforge_config_defaults_validate_cleanly() {
+        let cfg = IronforgeConfig::default();
+        cfg.validate().expect("default config valid");
+        assert_eq!(cfg.schema_version, IRONFORGE_CONFIG_SCHEMA_VERSION);
+        assert_eq!(cfg.pkggate.per_version_min_age_days, 14);
+        assert_eq!(cfg.prooflock.default_mutations, 120);
+        assert!(cfg.cleanroom.require_context_lock);
+    }
+
+    #[test]
+    fn ironforge_config_rejects_unknown_fields_and_bad_schema_version() {
+        let unknown_json = r#"{"schema_version": 1, "rogue_field": true}"#;
+        assert!(serde_json::from_str::<IronforgeConfig>(unknown_json).is_err());
+
+        let bad_ver = IronforgeConfig {
+            schema_version: 99,
+            ..IronforgeConfig::default()
+        };
+        assert!(matches!(
+            bad_ver.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn ironforge_config_enforces_immutable_tcb_guardrails() {
+        let mut low_muts = IronforgeConfig::default();
+        low_muts.prooflock.default_mutations = 59;
+        assert!(matches!(
+            low_muts.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut high_muts = IronforgeConfig::default();
+        high_muts.prooflock.default_mutations = 201;
+        assert!(matches!(
+            high_muts.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut bad_tau = IronforgeConfig::default();
+        bad_tau.ledger.clones.jaccard_threshold = f64::NAN;
+        assert!(matches!(
+            bad_tau.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut zero_tau = IronforgeConfig::default();
+        zero_tau.ledger.clones.jaccard_threshold = 0.0;
+        assert!(matches!(
+            zero_tau.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut bad_pct = IronforgeConfig::default();
+        bad_pct.ledger.clones.guarded_threshold_pct = 101;
+        assert!(matches!(
+            bad_pct.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut zero_shingle = IronforgeConfig::default();
+        zero_shingle.ledger.clones.shingle_size = 0;
+        assert!(matches!(
+            zero_shingle.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn ironforge_config_rejects_traversal_in_rules_and_metadata_paths() {
+        let mut bad_rules = IronforgeConfig::default();
+        bad_rules
+            .cleanroom
+            .extra_rules_paths
+            .push("../etc/passwd".to_string());
+        assert!(matches!(
+            bad_rules.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+
+        let mut bad_meta = IronforgeConfig::default();
+        bad_meta.pkggate.metadata_path = Some("/etc/shadow".to_string());
+        assert!(matches!(
+            bad_meta.validate(),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn ironforge_config_json_roundtrip_with_full_sections() {
+        let mut cfg = IronforgeConfig::default();
+        cfg.repo.uri = Some("git+https://github.com/acme/payments-api".to_string());
+        cfg.cleanroom
+            .extra_build_control_globs
+            .push("deploy/helm/**".to_string());
+        cfg.cleanroom
+            .extra_rules_paths
+            .push("docs/AGENT_PLAYBOOK.md".to_string());
+        cfg.pkggate
+            .allowlisted_packages
+            .push("@acme/internal-auth".to_string());
+        cfg.pkggate.metadata_path = Some(".ironforge/pkggate-metadata.json".to_string());
+        cfg.validate().expect("full config valid");
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: IronforgeConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, cfg);
     }
 }

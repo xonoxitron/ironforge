@@ -60,7 +60,7 @@ pub fn canonicalize_jcs<T: Serialize>(value: &T) -> Result<String, JcsError> {
 
 /// Serializes a [`serde_json::Value`] into its canonical RFC 8785 JCS string.
 pub fn canonicalize_jcs_value(val: &Value) -> Result<String, JcsError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_jcs_value(val, &mut out, 0)?;
     Ok(out)
 }
@@ -155,7 +155,14 @@ fn write_jcs_value(val: &Value, out: &mut String, depth: usize) -> Result<(), Jc
             out.push('{');
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             // RFC 8785 §3.2.3: sort object property names by UTF-16 code units.
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            // Pure-ASCII keys have identical byte order and UTF-16 code-unit order.
+            entries.sort_by(|(a, _), (b, _)| {
+                if a.is_ascii() && b.is_ascii() {
+                    a.as_bytes().cmp(b.as_bytes())
+                } else {
+                    a.encode_utf16().cmp(b.encode_utf16())
+                }
+            });
             for (idx, (k, v)) in entries.into_iter().enumerate() {
                 if idx > 0 {
                     out.push(',');

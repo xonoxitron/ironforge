@@ -1,7 +1,7 @@
 //! `context.lock` (`ironforge.context.lock/v1`) BLAKE3 Merkle Pinner, Drift Detector,
 //! MCP `tools/list` Rug-Pull Guard, and `IntentSeal/v1` Build/CI Mutation Verifier.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -15,16 +15,18 @@ use ironforge_protocol::{
     RulesFileLock, CONTEXT_LOCK_SCHEMA_V1, DEFAULT_BUILD_CONTROL_POLICY,
     DEFAULT_MARKDOWN_IMG_POLICY,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use crate::error::{
-    ensure_repo_dir, normalize_rel_path, normalize_rel_str, read_bytes_checked,
-    read_to_string_checked, resolve_contained_in_repo_optional, should_skip_dir, CleanroomError,
-    Severity, MAX_CLEANROOM_WALK_FILES,
+    ensure_repo_dir, normalize_rel_str, read_bytes_checked, read_to_string_checked,
+    resolve_contained_in_repo_optional, validate_safe_repo_relative, CleanroomError, Severity,
 };
-use crate::tr39::{scan_repo_rules, Tr39Finding};
+use crate::repo_index::CleanroomRepoIndex;
+use crate::tr39::{
+    scan_repo_rules_with_index, scan_text, Tr39Finding, Tr39RepoReport, Tr39SanitizeResult,
+};
 
 /// Default canonical filename for the committed repository context lockfile.
 pub const CONTEXT_LOCK_FILENAME: &str = "context.lock";
@@ -84,6 +86,32 @@ pub struct ContextLockOptions {
     /// If `true`, generation fails with [`CleanroomError::Tr39Violation`] when any rules file
     /// contains hostile Unicode or external Markdown image URIs.
     pub reject_tr39_violations: bool,
+}
+
+impl ContextLockOptions {
+    /// Appends additional build/CI control globs without removing any core protected globs.
+    #[must_use]
+    pub fn with_extra_build_control_globs(
+        mut self,
+        extra_globs: impl IntoIterator<Item = String>,
+    ) -> Self {
+        for glob in extra_globs {
+            if !glob.is_empty() && !self.build_control_globs.iter().any(|g| g == &glob) {
+                self.build_control_globs.push(glob);
+            }
+        }
+        self
+    }
+
+    /// Appends extra repository-relative agent rules/prompt paths for TR39 pinning.
+    #[must_use]
+    pub fn with_extra_rules_paths(
+        mut self,
+        extra_paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.extra_rules_paths.extend(extra_paths);
+        self
+    }
 }
 
 impl Default for ContextLockOptions {
@@ -276,6 +304,98 @@ pub fn verify_mcp_server_manifest(
     })
 }
 
+fn parse_mcp_manifest_file(
+    rel: &str,
+    raw: &str,
+    pins_by_name: &mut BTreeMap<String, McpServerPin>,
+) -> Result<(), CleanroomError> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|source| CleanroomError::Json {
+        context: rel.to_string(),
+        source,
+    })?;
+
+    let servers_obj = parsed
+        .get("mcpServers")
+        .or_else(|| parsed.get("servers"))
+        .and_then(Value::as_object);
+
+    if let Some(servers_obj) = servers_obj {
+        for (name, cfg) in servers_obj {
+            let raw_name = name.trim();
+            let bare_name = raw_name.strip_prefix("mcp://").unwrap_or(raw_name).trim();
+            if bare_name.is_empty() {
+                return Err(CleanroomError::LockVerificationFailed(format!(
+                    "MCP server entry in `{rel}` has an empty server name"
+                )));
+            }
+            let logical_name = format!("mcp://{bare_name}");
+            let transport = cfg
+                .get("transport")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if cfg.get("url").is_some() {
+                        "streamable-http+mtls".to_string()
+                    } else {
+                        "stdio".to_string()
+                    }
+                });
+            let spiffe_id = cfg
+                .get("spiffe_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("spiffe://local/mcp/{bare_name}"));
+            let allowed_data_taint = cfg
+                .get("allowed_data_taint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("I_UNTRUSTED")
+                .to_string();
+            let root = compute_mcp_tools_list_root(cfg)?;
+            let pin = McpServerPin {
+                name: logical_name.clone(),
+                transport,
+                spiffe_id,
+                tools_list_merkle_root: root,
+                allowed_data_taint,
+            };
+            if let Some(existing) = pins_by_name.get(&logical_name) {
+                if existing != &pin {
+                    return Err(CleanroomError::LockVerificationFailed(format!(
+                        "conflicting duplicate MCP server URI `{logical_name}` in `{rel}`"
+                    )));
+                }
+            } else {
+                pins_by_name.insert(logical_name, pin);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Discovers in-repo MCP manifest files previously classified by [`CleanroomRepoIndex`]
+/// and converts them into pinned [`McpServerPin`] records without re-walking the repository.
+pub fn discover_repo_mcp_pins_with_index(
+    index: &CleanroomRepoIndex,
+) -> Result<Vec<McpServerPin>, CleanroomError> {
+    if let Some(err_msg) = index.mcp_symlink_error() {
+        return Err(CleanroomError::InvalidPath(err_msg.to_string()));
+    }
+
+    let mut pins_by_name: BTreeMap<String, McpServerPin> = BTreeMap::new();
+    for entry in index.mcp_files() {
+        let raw = read_to_string_checked(&entry.abs_path)?;
+        parse_mcp_manifest_file(&entry.rel_path, &raw, &mut pins_by_name)?;
+    }
+    Ok(pins_by_name.into_values().collect())
+}
+
 /// Discovers in-repo MCP manifest files (`mcp.json`, `.mcp.json`, `.cursor/mcp.json`,
 /// `.vscode/mcp.json`) and converts them into pinned [`McpServerPin`] records.
 pub fn discover_repo_mcp_pins(repo_root: &Path) -> Result<Vec<McpServerPin>, CleanroomError> {
@@ -293,136 +413,45 @@ pub fn discover_repo_mcp_pins(repo_root: &Path) -> Result<Vec<McpServerPin>, Cle
             continue;
         };
         let raw = read_to_string_checked(&path)?;
-        let parsed: Value = serde_json::from_str(&raw).map_err(|source| CleanroomError::Json {
-            context: rel.to_string(),
-            source,
-        })?;
-
-        let servers_obj = parsed
-            .get("mcpServers")
-            .or_else(|| parsed.get("servers"))
-            .and_then(Value::as_object);
-
-        if let Some(servers_obj) = servers_obj {
-            for (name, cfg) in servers_obj {
-                let raw_name = name.trim();
-                let bare_name = raw_name.strip_prefix("mcp://").unwrap_or(raw_name).trim();
-                if bare_name.is_empty() {
-                    return Err(CleanroomError::LockVerificationFailed(format!(
-                        "MCP server entry in `{rel}` has an empty server name"
-                    )));
-                }
-                let logical_name = format!("mcp://{bare_name}");
-                let transport = cfg
-                    .get("transport")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        if cfg.get("url").is_some() {
-                            "streamable-http+mtls".to_string()
-                        } else {
-                            "stdio".to_string()
-                        }
-                    });
-                let spiffe_id = cfg
-                    .get("spiffe_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("spiffe://local/mcp/{bare_name}"));
-                let allowed_data_taint = cfg
-                    .get("allowed_data_taint")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("I_UNTRUSTED")
-                    .to_string();
-                let root = compute_mcp_tools_list_root(cfg)?;
-                let pin = McpServerPin {
-                    name: logical_name.clone(),
-                    transport,
-                    spiffe_id,
-                    tools_list_merkle_root: root,
-                    allowed_data_taint,
-                };
-                if let Some(existing) = pins_by_name.get(&logical_name) {
-                    if existing != &pin {
-                        return Err(CleanroomError::LockVerificationFailed(format!(
-                            "conflicting duplicate MCP server URI `{logical_name}` in `{rel}`"
-                        )));
-                    }
-                } else {
-                    pins_by_name.insert(logical_name, pin);
-                }
-            }
-        }
+        parse_mcp_manifest_file(rel, &raw, &mut pins_by_name)?;
     }
 
     Ok(pins_by_name.into_values().collect())
 }
 
-/// Collects all files in `repo_root` matching `globs` and computes each file's BLAKE3 digest
-/// along with the deterministic Merkle tree root over `rel_path + "\0" + file_digest`.
-pub fn compute_build_control_tree(
+/// Computes BLAKE3 digests and the deterministic Merkle tree root over build/CI control files
+/// previously classified by [`CleanroomRepoIndex`], hashing matched files in parallel.
+///
+/// Falls back to [`compute_build_control_tree`] if `index` was constructed with a different
+/// `build_control_globs` slice than `globs`.
+pub fn compute_build_control_tree_with_index(
     repo_root: &Path,
     globs: &[String],
+    index: &CleanroomRepoIndex,
 ) -> Result<(String, BTreeMap<String, String>), CleanroomError> {
-    ensure_repo_dir(repo_root)?;
-    let glob_set = compile_glob_set(globs)?;
-    let mut matched: BTreeMap<String, String> = BTreeMap::new();
-    let mut visited_files: usize = 0;
-
-    for entry in WalkDir::new(repo_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_symlink() {
-                return false;
-            }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !should_skip_dir(&name);
-            }
-            true
-        })
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let path = err.path().unwrap_or(repo_root).to_path_buf();
-                if let Some(io_err) = err.into_io_error() {
-                    return Err(CleanroomError::Io {
-                        path,
-                        source: io_err,
-                    });
-                }
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        visited_files += 1;
-        if visited_files > MAX_CLEANROOM_WALK_FILES {
-            return Err(CleanroomError::InvalidPath(format!(
-                "repository walk exceeded cleanroom file cap ({MAX_CLEANROOM_WALK_FILES})"
-            )));
-        }
-        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
-            let rel_str = normalize_rel_path(rel);
-            if glob_set.is_match(&rel_str) {
-                let bytes = read_bytes_checked(entry.path())?;
-                matched.insert(rel_str, blake3_digest(&bytes));
-            }
-        }
+    if index.build_control_globs() != globs {
+        return compute_build_control_tree(repo_root, globs);
     }
 
+    let files = index.build_control_files();
+    let hashed: Vec<(String, String)> = if files.len() <= 1 {
+        let mut out = Vec::with_capacity(files.len());
+        for entry in files {
+            let bytes = read_bytes_checked(&entry.abs_path)?;
+            out.push((entry.rel_path.clone(), blake3_digest(&bytes)));
+        }
+        out
+    } else {
+        files
+            .par_iter()
+            .map(|entry| {
+                let bytes = read_bytes_checked(&entry.abs_path)?;
+                Ok((entry.rel_path.clone(), blake3_digest(&bytes)))
+            })
+            .collect::<Result<Vec<_>, CleanroomError>>()?
+    };
+
+    let matched: BTreeMap<String, String> = hashed.into_iter().collect();
     let leaves: Vec<String> = matched
         .iter()
         .map(|(path, digest)| format!("{path}\0{digest}"))
@@ -431,6 +460,16 @@ pub fn compute_build_control_tree(
     let tree_digest = blake3_merkle_root(&leaf_refs);
 
     Ok((tree_digest, matched))
+}
+
+/// Collects all files in `repo_root` matching `globs` and computes each file's BLAKE3 digest
+/// along with the deterministic Merkle tree root over `rel_path + "\0" + file_digest`.
+pub fn compute_build_control_tree(
+    repo_root: &Path,
+    globs: &[String],
+) -> Result<(String, BTreeMap<String, String>), CleanroomError> {
+    let index = CleanroomRepoIndex::walk(repo_root, globs, &[])?;
+    compute_build_control_tree_with_index(repo_root, globs, &index)
 }
 
 fn compute_repo_root_digest(
@@ -467,7 +506,29 @@ pub fn generate_context_lock(
     repo_root: &Path,
     options: &ContextLockOptions,
 ) -> Result<GeneratedContextLock, CleanroomError> {
-    let tr39_report = scan_repo_rules(repo_root, &options.extra_rules_paths)?;
+    let index = CleanroomRepoIndex::walk(
+        repo_root,
+        &options.build_control_globs,
+        &options.extra_rules_paths,
+    )?;
+
+    let (tr39_res, (build_res, mcp_res)) = rayon::join(
+        || scan_repo_rules_with_index(&index),
+        || {
+            rayon::join(
+                || {
+                    compute_build_control_tree_with_index(
+                        repo_root,
+                        &options.build_control_globs,
+                        &index,
+                    )
+                },
+                || discover_repo_mcp_pins_with_index(&index),
+            )
+        },
+    );
+
+    let tr39_report = tr39_res?;
 
     if options.reject_tr39_violations && !tr39_report.clean {
         let first_file = tr39_report
@@ -501,13 +562,10 @@ pub fn generate_context_lock(
     rules_files.sort_by(|a, b| a.path.cmp(&b.path));
     rules_digests.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let (tree_digest, build_control_file_digests) =
-        compute_build_control_tree(repo_root, &options.build_control_globs)?;
+    let (tree_digest, build_control_file_digests) = build_res?;
 
-    let mut mcp_map: BTreeMap<String, McpServerPin> = discover_repo_mcp_pins(repo_root)?
-        .into_iter()
-        .map(|p| (p.name.clone(), p))
-        .collect();
+    let mut mcp_map: BTreeMap<String, McpServerPin> =
+        mcp_res?.into_iter().map(|p| (p.name.clone(), p)).collect();
     let mut explicit_seen: BTreeMap<String, McpServerPin> = BTreeMap::new();
     for explicit in &options.mcp_manifests {
         let root = compute_mcp_tools_list_root(&explicit.tools_list)?;
@@ -598,13 +656,108 @@ pub fn load_context_lock(path: &Path) -> Result<ContextLockV1, CleanroomError> {
     Ok(lock)
 }
 
-/// Verifies a repository (plus optional live MCP `tools/list` snapshots and observed coding
-/// model IDs) against a pinned [`ContextLockV1`], reporting all drift and rug-pull mutations.
-pub fn verify_context_lock(
+/// Reconstructs the TR39 rules report required for [`verify_context_lock_with_index`] over
+/// `auto_rules_files ∪ resolved(pinned.rules_files)`, reusing precomputed results from
+/// `precomputed_tr39` whenever available so `run_doctor` never scans rules files twice.
+fn resolve_tr39_for_lock_verification(
+    repo_root: &Path,
+    pinned: &ContextLockV1,
+    index: &CleanroomRepoIndex,
+    precomputed_tr39: Option<&Tr39RepoReport>,
+) -> Result<Tr39RepoReport, CleanroomError> {
+    let cached: HashMap<&str, &Tr39SanitizeResult> = precomputed_tr39
+        .map(|rep| {
+            rep.file_results
+                .iter()
+                .map(|r| (r.file.as_str(), r))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut targets: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut auto_set: HashSet<&str> = HashSet::with_capacity(index.auto_rules_files().len() * 2);
+    for entry in index.auto_rules_files() {
+        auto_set.insert(entry.rel_path.as_str());
+        targets.insert(entry.rel_path.clone(), entry.abs_path.clone());
+    }
+
+    for rule in &pinned.rules_files {
+        let rule_path = Path::new(&rule.path);
+        validate_safe_repo_relative(rule_path)?;
+        if auto_set.contains(rule.path.as_str()) {
+            continue;
+        }
+        if let Some((canon_path, rel_str)) =
+            resolve_contained_in_repo_optional(repo_root, rule_path)?
+        {
+            targets.entry(rel_str).or_insert(canon_path);
+        }
+    }
+
+    let mut file_results: Vec<Tr39SanitizeResult> = Vec::with_capacity(targets.len());
+    let mut to_scan: Vec<(String, PathBuf)> = Vec::new();
+    for (rel_path, abs_path) in targets {
+        if let Some(&existing) = cached.get(rel_path.as_str()) {
+            file_results.push(existing.clone());
+        } else {
+            to_scan.push((rel_path, abs_path));
+        }
+    }
+
+    if !to_scan.is_empty() {
+        let freshly_scanned: Vec<Tr39SanitizeResult> = if to_scan.len() <= 1 {
+            let mut out = Vec::with_capacity(to_scan.len());
+            for (rel_path, abs_path) in to_scan {
+                let content = read_to_string_checked(&abs_path)?;
+                out.push(scan_text(rel_path, &content));
+            }
+            out
+        } else {
+            to_scan
+                .par_iter()
+                .map(|(rel_path, abs_path)| {
+                    let content = read_to_string_checked(abs_path)?;
+                    Ok(scan_text(rel_path.clone(), &content))
+                })
+                .collect::<Result<Vec<_>, CleanroomError>>()?
+        };
+        file_results.extend(freshly_scanned);
+    }
+
+    file_results.sort_by(|a, b| a.file.cmp(&b.file));
+    let mut scanned_files = Vec::with_capacity(file_results.len());
+    let mut all_findings = Vec::new();
+    for res in &file_results {
+        scanned_files.push(res.file.clone());
+        all_findings.extend(res.findings.iter().cloned());
+    }
+    scanned_files.sort();
+    all_findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.category.cmp(&b.category))
+    });
+
+    Ok(Tr39RepoReport {
+        scanned_files,
+        file_results,
+        clean: all_findings.is_empty(),
+        findings: all_findings,
+    })
+}
+
+/// Verifies a repository against a pinned [`ContextLockV1`] using a pre-walked
+/// [`CleanroomRepoIndex`] and optional pre-computed [`Tr39RepoReport`], avoiding duplicate
+/// directory walks and redundant TR39 file scans.
+pub fn verify_context_lock_with_index(
     repo_root: &Path,
     pinned: &ContextLockV1,
     live_mcp_tools: &BTreeMap<String, Value>,
     observed_model_ids: &[String],
+    index: &CleanroomRepoIndex,
+    precomputed_tr39: Option<&Tr39RepoReport>,
 ) -> Result<ContextDriftReport, CleanroomError> {
     pinned.validate()?;
 
@@ -633,13 +786,24 @@ pub fn verify_context_lock(
         });
     }
 
-    // 2. Re-scan rules files and compare against pinned TR39-sanitized digests.
-    let extra_paths: Vec<PathBuf> = pinned
-        .rules_files
-        .iter()
-        .map(|r| PathBuf::from(&r.path))
-        .collect();
-    let tr39_report = scan_repo_rules(repo_root, &extra_paths)?;
+    // 2-4. Run rules resolution, build-control tree hashing, and MCP discovery over `index`.
+    let (tr39_res, (build_res, mcp_res)) = rayon::join(
+        || resolve_tr39_for_lock_verification(repo_root, pinned, index, precomputed_tr39),
+        || {
+            rayon::join(
+                || {
+                    compute_build_control_tree_with_index(
+                        repo_root,
+                        &pinned.build_control_files.globs,
+                        index,
+                    )
+                },
+                || discover_repo_mcp_pins_with_index(index),
+            )
+        },
+    );
+
+    let tr39_report = tr39_res?;
 
     let live_rules: BTreeMap<String, (&str, &str, bool)> = tr39_report
         .file_results
@@ -721,8 +885,7 @@ pub fn verify_context_lock(
     }
 
     // 3. Verify build/CI control files Merkle tree digest.
-    let (live_tree_digest, live_build_files) =
-        compute_build_control_tree(repo_root, &pinned.build_control_files.globs)?;
+    let (live_tree_digest, live_build_files) = build_res?;
     let build_control_changed = live_tree_digest != pinned.build_control_files.tree_digest;
     if build_control_changed {
         drifts.push(ContextDrift {
@@ -739,10 +902,8 @@ pub fn verify_context_lock(
     }
 
     // 4. Verify MCP server pins against discovered repo configs and live tools/list snapshots.
-    let discovered_mcp: BTreeMap<String, McpServerPin> = discover_repo_mcp_pins(repo_root)?
-        .into_iter()
-        .map(|p| (p.name.clone(), p))
-        .collect();
+    let discovered_mcp: BTreeMap<String, McpServerPin> =
+        mcp_res?.into_iter().map(|p| (p.name.clone(), p)).collect();
     let pinned_mcp: BTreeMap<&str, &McpServerPin> = pinned
         .mcp_servers
         .iter()
@@ -860,6 +1021,26 @@ pub fn verify_context_lock(
         current_build_control_files: live_build_files.into_keys().collect(),
         tr39_findings: tr39_report.findings,
     })
+}
+
+/// Verifies a repository (plus optional live MCP `tools/list` snapshots and observed coding
+/// model IDs) against a pinned [`ContextLockV1`], reporting all drift and rug-pull mutations.
+pub fn verify_context_lock(
+    repo_root: &Path,
+    pinned: &ContextLockV1,
+    live_mcp_tools: &BTreeMap<String, Value>,
+    observed_model_ids: &[String],
+) -> Result<ContextDriftReport, CleanroomError> {
+    pinned.validate()?;
+    let index = CleanroomRepoIndex::walk(repo_root, &pinned.build_control_files.globs, &[])?;
+    verify_context_lock_with_index(
+        repo_root,
+        pinned,
+        live_mcp_tools,
+        observed_model_ids,
+        &index,
+        None,
+    )
 }
 
 /// Unquotes a Git C-quoted path (`"..."`) supporting standard escapes (`\\`, `\"`, `\a`, `\b`,
