@@ -113,16 +113,20 @@ Signed Plane-B release attestation consumed by:
 
 ---
 
-## 5. Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
+## 5. Unified 7-Tool `xonoxitron` Cybersecurity Suite
 
-IRONFORGE is Pillar 1 (Pre-Deploy Build, Source & Merge Control Plane) of the 5-repository sovereign cyberdefense suite. Each tool runs 100% standalone on Day 1 with 0% functional overlap and 0 runtime LLMs in any blocking security path:
+IRONFORGE is Pillar 1 (Pre-Deploy Build, Supply-Chain & Merge Control Plane) of the Unified 7-Tool `xonoxitron` Cybersecurity Suite. Each tool runs 100% standalone on Day 1 with 0% functional overlap; `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), and `METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`):
 
 ```mermaid
 flowchart TB
-    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, 15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM Enricher"]
+    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
+        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
+        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
+        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    end
 
-    subgraph BUILD["Pre-Deploy & Out-of-Band Synthesis Planes (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1"]
+    subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
         CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
     end
 
@@ -133,10 +137,18 @@ flowchart TB
 
     OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
 
+    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
+    BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
     BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
     BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
     BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
     BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
+    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
+    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
+    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
 
     OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
     OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS

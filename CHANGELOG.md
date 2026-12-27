@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.4.0] - 2026-12-27
 
-### Added (100% Additive-Optional 5-Repo Sovereign Cyberdefense Suite Harmonization)
+### Added (100% Additive-Optional Unified 7-Tool Cybersecurity Suite Harmonization)
 - **`CAISSON` Dual-Lineage Formal Certificate Support (`ironforge-prooflock/src/proof_lock.rs`):**
   - Added `"caisson-dual-lineage-v1"` to `ALLOWED_FORMAL_CERT_FORMATS` so Gate 3 offline `FormalCertificateV1` and `ProofLockV1` verifiers natively accept `CAISSON` FTLC+Clang-WASI 0-bit parity + `--facts` + `wasmparser` certificates while preserving strict format allowlisting and `NO_AI_AUTHORED_SPECS` enforcement.
 - **`CAISSON` C7 Zero-Import WASI Declassifier Pinning in `BuildTrustBundle/v1` (`ironforge-protocol/src/bundle.rs`, `ironforge-cli/src/cmd/bundle.rs`):**
@@ -19,8 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `DatalogEngine::ingest_external_sbm`, `LedgerScanOptions::extra_sbms` (hashed into `cache.rs` `CanonicalScanOpts` for strict warm-cache isolation and excluded from historical `C_anchor` reconstruction in `git_window.rs`), and repeatable symlink-refusing, regular-file, Unix `(dev, ino)` TOCTOU-checked `--extra-sbm <PATH>` on `ironforge scan` and `ironforge verify`.
 - **`BORESIGHT` `SignedCtiPack` Compatibility Suite (`ironforge-prooflock/tests/prooflock_verification.rs`):**
   - Verified full end-to-end round-trip ingestion of offline `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` property packs (both `SIGNED_CTI_PROPERTY_PACK` and `CISA_KEV` corpora) signed offline by human operators into Gate 3 `verify_spec_authority` and signed `ProofLockV1`, while unconditionally rejecting unsigned, tampered, untrusted, or AI-marked packs.
-- **Unified 5-Tool Suite Alignment (`README.md`, `ARCHITECTURE.md`, `docs/GETTING_STARTED.md`, `llms.txt`):**
-  - Aligned architecture diagrams (zero HTML tags), 5-tool suite comparison tables, and `llms.txt` Ecosystem metadata across `BORESIGHT` (`v0.6.0`), `IRONFORGE` (`v0.4.0`), `CAISSON` (`v0.1.0`), `CAPLOCK` (`v0.4.0`), and `BULKHEAD` (`v0.4.0`).
+- **Unified 7-Tool Suite Alignment (`README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `llms.txt`):**
+  - Aligned architecture diagrams (zero HTML tags), 7-tool suite comparison tables, and `llms.txt` Ecosystem metadata across `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), `METAMORPH` (`v3.2.0`), `IRONFORGE` (`v0.4.0`), `CAISSON` (`v0.1.0`), `CAPLOCK` (`v0.4.0`), and `BULKHEAD` (`v0.4.0`).
 - **Expanded Verification Suite (`363 → 371` Tests, `+8` New):**
   - `371/371` workspace tests passing (`31/31` `#![no_std]` on `intentseal-verify`), `0` warnings across `fmt`, `clippy --all-targets` / `--all-features`, and `rustdoc`, `0` `unsafe`, `0` new external crates in `Cargo.lock`.
 
