@@ -20,7 +20,8 @@
 //!   non-vacuity with [`verify_spec_non_vacuous`].
 //! - [`proof_lock`] — **Signed `ProofLockV1` & Offline Tier-2/3 Formal Certificate Verifier**.
 //!   Builds, Ed25519-signs, and verifies `ironforge.proof.lock/v1` manifests and detached
-//!   AutoVerus/VERT/Carcara/Lean 4 offline certificates, outputting a [`ironforge_protocol::ProofLockRef`].
+//!   AutoVerus/VERT/Carcara/Lean 4/`CAISSON` dual-lineage offline certificates, outputting a
+//!   [`ironforge_protocol::ProofLockRef`].
 //! - [`crypto`] — Strict Ed25519 (`verify_strict`) + RFC 8785 JCS signing and [`TrustedKeyStore`].
 //! - [`error`] — Unified deterministic [`ProofLockError`] enum.
 

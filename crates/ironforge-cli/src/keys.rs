@@ -5,7 +5,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use ed25519_dalek::SigningKey;
 use frost_ed25519 as frost;
 use intentseal_verify::{IntentSealV1, QuorumScheme, StaticKeyResolver};
-use ironforge_protocol::{blake3_digest, compute_keyid_from_bytes};
+use ironforge_protocol::{blake3_digest, compute_keyid_from_bytes, SbmManifestV1};
 use serde::{Deserialize, Serialize};
 
 /// Canonical schema string for IRONFORGE CLI keyset JSON files (`ironforge seal init`).
@@ -40,6 +40,82 @@ pub fn read_to_string_bounded(path: &Path) -> Result<String> {
     }
     String::from_utf8(buf)
         .with_context(|| format!("input file `{}` is not valid UTF-8", path.display()))
+}
+
+/// Safely reads a regular UTF-8 input file bounded by [`MAX_CLI_INPUT_BYTES`] (`16 MiB`),
+/// strictly refusing symlinks, FIFOs, devices, directories, and Unix `(dev, ino)` TOCTOU swaps.
+pub fn read_regular_file_to_string_no_symlink_bounded(path: &Path, label: &str) -> Result<String> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {label} `{}`", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to read {label} through symlink `{}`",
+            path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read {label} from non-regular file `{}`",
+            path.display()
+        );
+    }
+
+    let file =
+        File::open(path).with_context(|| format!("failed to open {label} `{}`", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("failed to fstat {label} `{}`", path.display()))?;
+    if !fd_meta.file_type().is_file() {
+        bail!(
+            "refusing to read {label} from non-regular descriptor `{}`",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
+            bail!(
+                "refusing to read {label} `{}`: file changed between stat and open (TOCTOU)",
+                path.display()
+            );
+        }
+    }
+
+    let mut buf = Vec::with_capacity((fd_meta.len().min(MAX_CLI_INPUT_BYTES)) as usize);
+    let limit = MAX_CLI_INPUT_BYTES.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {label} `{}`", path.display()))?;
+    if (buf.len() as u64) > MAX_CLI_INPUT_BYTES {
+        bail!(
+            "{label} `{}` exceeds maximum permitted size ({} bytes)",
+            path.display(),
+            MAX_CLI_INPUT_BYTES
+        );
+    }
+    String::from_utf8(buf)
+        .with_context(|| format!("{label} `{}` is not valid UTF-8", path.display()))
+}
+
+/// Strictly loads and validates one or more external `SBM/v1` JSON manifests (e.g., `CAISSON`
+/// AST-extracted C/C++ manifests) using symlink-refusing, regular-file, bounded I/O.
+pub fn load_extra_sbm_manifests(paths: &[PathBuf]) -> Result<Vec<SbmManifestV1>> {
+    let mut manifests = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = read_regular_file_to_string_no_symlink_bounded(path, "extra SBM/v1 manifest")?;
+        let sbm: SbmManifestV1 = serde_json::from_str(&raw).with_context(|| {
+            format!("failed to parse extra SBM/v1 manifest `{}`", path.display())
+        })?;
+        sbm.validate().with_context(|| {
+            format!(
+                "extra SBM/v1 manifest `{}` failed schema/invariant validation",
+                path.display()
+            )
+        })?;
+        manifests.push(sbm);
+    }
+    Ok(manifests)
 }
 
 /// Writes a secret key material file with restrictive `0600` permissions on Unix.

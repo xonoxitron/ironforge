@@ -123,4 +123,15 @@ pub enum ProtocolError {
     /// CycloneDX 1.6 SBOM failed deterministic schema or referential-integrity validation.
     #[error("invalid CycloneDX 1.6 SBOM: {0}")]
     InvalidSbom(String),
+
+    /// `SBM/v1` manifest failed schema or field validation.
+    #[error("invalid SBM/v1 manifest: {0}")]
+    InvalidSbm(&'static str),
+
+    /// `CAISSON` C7 declassifier identifier failed safe ASCII identifier validation.
+    #[error("invalid CAISSON declassifier identifier `{declassifier_id}` (must be 1..=128 chars of [A-Za-z0-9._-] without `..`)")]
+    InvalidCaissonDeclassifierId {
+        /// Offending declassifier identifier.
+        declassifier_id: String,
+    },
 }

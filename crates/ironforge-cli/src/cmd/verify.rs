@@ -86,6 +86,11 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub no_cache: bool,
 
+    /// Optional external `SBM/v1` manifest JSON file(s) (e.g., `CAISSON` AST-extracted C/C++
+    /// manifests) folded deterministically into Gate 2 Datalog & JCS digest.
+    #[arg(long = "extra-sbm")]
+    pub extra_sbms: Vec<PathBuf>,
+
     /// Emit a deterministic CycloneDX 1.6 SBOM JSON file alongside verification.
     #[arg(long)]
     pub sbom_out: Option<PathBuf>,
@@ -174,7 +179,9 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
     let g1 = run_doctor(&args.path, &doc_opts)
         .with_context(|| format!("Gate 1 verification failed on `{}`", args.path.display()))?;
 
+    let extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
     let mut scan_opts = loaded_cfg.to_ledger_scan_options(Vec::new());
+    scan_opts.extra_sbms = extra_sbms;
     if !args.no_cache {
         scan_opts.extract.cache_dir = Some(
             args.cache_dir

@@ -69,11 +69,11 @@ flowchart TD
 | Crate | TCB Role | Key Primitives |
 |---|---|---|
 | `intentseal-verify` | Shared Protocol #1 cryptographic verifier (`#![no_std]` + `alloc`) | Bulk-slice RFC 8785 JCS canonicalization, native SIMD `#![no_std]` BLAKE3, `IntentSeal/v1` envelope validation, Ed25519 & FROST $M$-of-$N$ signature verification, timestamp & nonce checks, tier/action matching. |
-| `ironforge-protocol` | Canonical data contracts, DSSE, SARIF 2.1.0, config & EU CRA 2027 builders | `context.lock`, `SBM/v1`, `proof.lock`, `BuildTrustBundle/v1` (`in-toto` + DSSE v1.0 + additive optional `sbom_digest`), deterministic UUIDv5 CycloneDX 1.6 SBOM + strict `validate()`/`is_valid_purl`, SPDX 3.0 AI-BOM, EU CRA 2027 evaluator, OASIS SARIF 2.1.0 (`sarif.rs`), `ironforge.toml` (`config.rs`), multi-core SIMD BLAKE3 (`blake3/rayon`). |
+| `ironforge-protocol` | Canonical data contracts, DSSE, SARIF 2.1.0, config & EU CRA 2027 builders | `context.lock`, `SBM/v1` (incl. `SBM_BARRIER_CAISSON_LANGSEC_GUARD`, `SBM_BARRIER_CAISSON_C7_DECLASSIFIER`, and `SbmManifestV1::merge_external_sbm`), `proof.lock`, `BuildTrustBundle/v1` (`in-toto` + DSSE v1.0 + additive optional `sbom_digest` + `CaplockHandoff::insert_caisson_declassifier_pin`), deterministic UUIDv5 CycloneDX 1.6 SBOM + strict `validate()`/`is_valid_purl`, SPDX 3.0 AI-BOM, EU CRA 2027 evaluator, OASIS SARIF 2.1.0 (`sarif.rs`), `ironforge.toml` (`config.rs`), multi-core SIMD BLAKE3 (`blake3/rayon`). |
 | `ironforge-cleanroom` | Gate 1: Hermetic Context & Build Cleanroom | Fused SWAR + SIMD BLAKE3 TR39 Unicode sanitizer (`2.65 GB/s` clean, `58.6 MB/s` hostile, 1.6 KiB L1 O(1) confusable page tables), single-walk parallel `CleanroomRepoIndex`, MCP `tools/list` Merkle pinning, build-control glob lock (`Makefile`, `build.rs`, workflows, `package.json`, `ironforge.toml`, `specs/security/**`), zero-copy `PkgGate` (npm, PyPI, Cargo, `go.mod` + SRI/SHA-256 hashes), Plane-A/B diff membrane & *Clinejection* CI analyzer. |
-| `ironforge-ledger` | Gate 2: Cumulative $N$-PR Boundary Ledger | Modular multi-core `SBM/v1` extractor (Python, TS/JS, Go, Rust, Java/Kotlin Spring & JAX-RS, C/C++, Terraform/K8s/IAM, OpenAPI/MCP) with cross-file import/alias symbol resolver (`imports.rs`), two-level BLAKE3 incremental cache (`cache.rs`, `3.60 ms` warm), borrowed-token MinHash + adaptive LSH clones, Flat-CSR active-subgraph node-major bit-parallel + sink-pull Datalog (`6.64 ms`) + Soufflé `.dl` export, `--git-window`, barrier watcher & 6-principal probes, `BULKHEAD` `ObservedEdge` ingestion. |
-| `ironforge-prooflock` | Gate 3: Adversarial Proof-Gate & Offline `proof.lock` Verifier | Spec Authority Gate (**hard ban on AI-authored specs**), shared `diff_util` spec/magic diff auditors, reusable pipe-drainer subprocess & opt-in `PersistentSubprocessPatchTarget` NDJSON worker pool (`4.15 ms` worker / `27.62 ms` spawn across 200 mutants), parallel `8/8` Spec-Mutant Vacuity Killer, and offline Tier-2/3 `proof.lock` certificate verification (`alethe-carcara-v1`, `autoverus-v1`, `vert-wasm-bmc-v1`, `lean4-export-v1`). |
-| `ironforge-cli` | Operator & CI UX | Single static `ironforge` binary supporting `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` with deterministic exit codes, `--json`, OASIS SARIF 2.1.0, GFM Markdown PR summaries (`--format markdown` / `--markdown-out`), `--diff-base`, `--sbom-out`, `--cache-dir`, `--git-window`, and `ironforge.toml`. |
+| `ironforge-ledger` | Gate 2: Cumulative $N$-PR Boundary Ledger | Modular multi-core `SBM/v1` extractor (Python, TS/JS, Go, Rust, Java/Kotlin Spring & JAX-RS, C/C++, Terraform/K8s/IAM, OpenAPI/MCP) with cross-file import/alias symbol resolver (`imports.rs`), external `CAISSON` `SBM/v1` ingestion (`DatalogEngine::ingest_external_sbm`), two-level BLAKE3 incremental cache (`cache.rs`, `3.60 ms` warm), borrowed-token MinHash + adaptive LSH clones, Flat-CSR active-subgraph node-major bit-parallel + sink-pull Datalog (`6.64 ms`) + Soufflé `.dl` export, `--git-window`, barrier watcher & 6-principal probes, `BULKHEAD` `ObservedEdge` ingestion. |
+| `ironforge-prooflock` | Gate 3: Adversarial Proof-Gate & Offline `proof.lock` Verifier | Spec Authority Gate (**hard ban on AI-authored specs**; supports signed `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` `SignedCtiPack`), shared `diff_util` spec/magic diff auditors, reusable pipe-drainer subprocess & opt-in `PersistentSubprocessPatchTarget` NDJSON worker pool (`4.15 ms` worker / `27.62 ms` spawn across 200 mutants), parallel `8/8` Spec-Mutant Vacuity Killer, and offline Tier-2/3 `proof.lock` certificate verification (`alethe-carcara-v1`, `autoverus-v1`, `vert-wasm-bmc-v1`, `lean4-export-v1`, `caisson-dual-lineage-v1`). |
+| `ironforge-cli` | Operator & CI UX | Single static `ironforge` binary supporting `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` with deterministic exit codes, `--json`, OASIS SARIF 2.1.0, GFM Markdown PR summaries (`--format markdown` / `--markdown-out`), `--diff-base`, `--extra-sbm`, `--caisson-declassifier`, `--caisson-manifest`, `--sbom-out`, `--cache-dir`, `--git-window`, and `ironforge.toml`. |
 
 ---
 
@@ -103,17 +103,60 @@ Derived blocking invariants:
 3. **`barrier_mutated(b, old_digest, new_digest)`** — Content-addressed digest mutation on a registered `Barrier`, triggering mandatory Differential Behavioral Boundary Probes to catch zero-new-edge auth weakening.
 
 ### 4.3 `proof.lock` (`ironforge.proof.lock/v1`)
-Records verifiable proof entries under `spec_authority_policy: "NO_AI_AUTHORED_SPECS"`, binding each target's `target_ast_digest` to its externally anchored `spec_origin`, vacuity kill ratio, magic-literal audit status, Tier-1 mutant-PoC bypass count (`0` required), and optional Tier-2/3 offline certificate digest (`alethe-carcara-v1` / Lean 4).
+Records verifiable proof entries under `spec_authority_policy: "NO_AI_AUTHORED_SPECS"`, binding each target's `target_ast_digest` to its externally anchored `spec_origin` (including human FROST `IntentSeal/v1`, operator-signed `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` `SignedCtiPack`, `BULKHEAD` sanitized reproducers, or deterministic reference oracles), vacuity kill ratio, magic-literal audit status, Tier-1 mutant-PoC bypass count (`0` required), and optional Tier-2/3 offline certificate digest (`alethe-carcara-v1`, `autoverus-v1`, `vert-wasm-bmc-v1`, `lean4-export-v1`, or `caisson-dual-lineage-v1`).
 
 ### 4.4 `BuildTrustBundle/v1` (`https://in-toto.io/Statement/v1`)
 Signed Plane-B release attestation consumed by:
-- **`CAPLOCK`** (`caplock_handoff`): `pinned_mcp_manifests`, `tier0_ebdp_sinks`, `intentseal_refs`.
+- **`CAPLOCK`** (`caplock_handoff`): `pinned_mcp_manifests` (natively carrying both MCP `tools/list` BLAKE3 roots and `caisson://declassifier/<id>` C7 zero-import WASI declassifier digests), `tier0_ebdp_sinks`, `intentseal_refs`.
 - **`BULKHEAD`** (`bulkhead_handoff`): `elf_build_ids`, `shared_daemon_profile`, `expected_service_edges`, `kev_symbol_map`, `symbol_digest_map_oci`.
 - **EU CRA 2027 Compliance Portals** (`eu_cra_2027_dossier`): `EU-2024-2847`, CycloneDX 1.6 SBOM ref, SPDX 3.0 AI-BOM ref, `continuous_boundary_delta`, Rekor UUID.
 
 ---
 
-## 5. Latency & CI Overhead Budget
+## 5. Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
+
+IRONFORGE is Pillar 1 (Pre-Deploy Build, Source & Merge Control Plane) of the 5-repository sovereign cyberdefense suite. Each tool runs 100% standalone on Day 1 with 0% functional overlap and 0 runtime LLMs in any blocking security path:
+
+```mermaid
+flowchart TB
+    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, 15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM Enricher"]
+
+    subgraph BUILD["Pre-Deploy & Out-of-Band Synthesis Planes (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+    end
+
+    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    end
+
+    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+
+    BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
+    BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
+    BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
+    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+
+    OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
+    OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
+    OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
+    IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
+    CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
+    CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
+
+    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
+    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
+    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
+```
+
+---
+
+## 6. Latency & CI Overhead Budget
 
 | Stage | Target p50 | Target p95 | Production Tax |
 |---|---:|---:|---:|

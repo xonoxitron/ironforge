@@ -108,6 +108,10 @@ pub struct LedgerScanOptions {
     /// Optional barrier IDs known to have failed behavioral probes (treated as non-intact).
     #[serde(default)]
     pub compromised_barriers: Vec<String>,
+    /// Optional external `SBM/v1` manifests (e.g., `CAISSON` AST-extracted C/C++ guards) folded
+    /// directly into the Gate 2 Datalog EDB before fixed-point evaluation.
+    #[serde(default)]
+    pub extra_sbms: Vec<SbmManifestV1>,
     /// Include all non-barrier functions (not just route handlers) in clone clustering.
     #[serde(default)]
     pub include_all_functions_in_clones: bool,
@@ -187,6 +191,9 @@ pub(crate) fn build_scan_report(
     if !options.observed_edges.is_empty() {
         engine.ingest_observed_edges(&options.observed_edges)?;
     }
+    for ext_sbm in &options.extra_sbms {
+        engine.ingest_external_sbm(ext_sbm)?;
+    }
 
     let (manifest, datalog) = engine.materialize_manifest(commit_sha);
     let (manifest_digest_res, souffle_export) = rayon::join(
@@ -222,6 +229,9 @@ pub fn reevaluate_with_compromised_barriers(
     }
     if !options.observed_edges.is_empty() {
         engine.ingest_observed_edges(&options.observed_edges)?;
+    }
+    for ext_sbm in &options.extra_sbms {
+        engine.ingest_external_sbm(ext_sbm)?;
     }
 
     let (manifest, datalog) = engine.materialize_manifest(commit_sha);
@@ -2270,5 +2280,130 @@ fn check() {
         };
         let graph = extract_repository(tmp2.path(), "sha-small", &small_opts).expect("bounded");
         assert_eq!(graph.files_scanned, 0);
+    }
+
+    #[test]
+    fn datalog_ingests_caisson_external_sbm_and_enforces_cache_isolation() {
+        use ironforge_protocol::{
+            SbmGuardedFlow, SbmUnguardedFlow, SBM_BARRIER_CAISSON_C7_DECLASSIFIER,
+            SBM_BARRIER_CAISSON_LANGSEC_GUARD,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(repo_dir.join("app")).expect("mkdir");
+        fs::write(
+            repo_dir.join("app/service.py"),
+            "def require_admin(user, req):\n    return user.role == 'admin' and user.mfa_ok\n\n\
+             @app.post('/v2/ok', dependencies=[Depends(require_admin)])\n\
+             def ok_handler(req):\n    ledger.credit(req.a, req.b)\n",
+        )
+        .expect("write");
+
+        // Build a CAISSON AST-extracted C/C++ SBM/v1 manifest with C7 declassifier guard.
+        let mut caisson_guarded = SbmManifestV1::new("caisson-sha-001");
+        caisson_guarded.entries.push(SbmEntry {
+            id: "entry::caisson::http_frame".to_string(),
+            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+            route: "WASI caisson_parse_frame".to_string(),
+            file: "shields/http_guard.cpp".to_string(),
+        });
+        caisson_guarded.barriers.push(SbmBarrier {
+            id: "barrier::caisson::c7_declassifier".to_string(),
+            kind: SBM_BARRIER_CAISSON_C7_DECLASSIFIER.to_string(),
+            ast_digest: compute_barrier_ast_digest("caisson_c7_parse_reemit"),
+            policy_digest: compute_barrier_policy_digest(Some("wasi_imports=0")),
+        });
+        caisson_guarded.barriers.push(SbmBarrier {
+            id: "barrier::caisson::langsec_guard".to_string(),
+            kind: SBM_BARRIER_CAISSON_LANGSEC_GUARD.to_string(),
+            ast_digest: compute_barrier_ast_digest("caisson_langsec_frame_check"),
+            policy_digest: compute_barrier_policy_digest(Some("max_stack=16KiB")),
+        });
+        caisson_guarded.sinks.push(SbmSink {
+            id: "sink::caisson::downstream".to_string(),
+            tier: SinkTier::Tier0Exec,
+            resource: "envoy:upstream:dispatch".to_string(),
+            iac_arn: String::new(),
+        });
+        caisson_guarded.guarded_flows.push(SbmGuardedFlow {
+            entry_id: "entry::caisson::http_frame".to_string(),
+            barrier_id: "barrier::caisson::c7_declassifier".to_string(),
+            sink_id: "sink::caisson::downstream".to_string(),
+            source_kind: FlowSourceKind::Static,
+        });
+
+        // 1. Scan WITHOUT extra_sbms (populates warm cache).
+        let mut base_opts = LedgerScanOptions::default();
+        base_opts.extract.cache_dir = Some(cache_dir.clone());
+        let (base_report, _stats1) =
+            scan_repository_cached(&repo_dir, "sha-base", &base_opts).expect("base scan");
+        assert!(!base_report
+            .manifest
+            .barriers
+            .iter()
+            .any(|b| b.kind == SBM_BARRIER_CAISSON_C7_DECLASSIFIER));
+
+        // 2. Scan WITH extra_sbms using the SAME cache_dir -> cache must NOT return stale snapshot!
+        let mut with_ext_opts = base_opts.clone();
+        with_ext_opts.extra_sbms = vec![caisson_guarded.clone()];
+        let (ext_report, stats2) =
+            scan_repository_cached(&repo_dir, "sha-base", &with_ext_opts).expect("ext scan");
+        assert!(!stats2.full_snapshot_hit);
+        assert_ne!(ext_report.manifest_digest, base_report.manifest_digest);
+        assert!(ext_report
+            .manifest
+            .barriers
+            .iter()
+            .any(|b| b.kind == SBM_BARRIER_CAISSON_C7_DECLASSIFIER));
+        assert!(ext_report.manifest.guarded_flows.iter().any(|f| {
+            f.entry_id == "entry::caisson::http_frame"
+                && f.barrier_id == "barrier::caisson::c7_declassifier"
+                && f.sink_id == "sink::caisson::downstream"
+        }));
+        assert!(ext_report.manifest.unguarded_flows.is_empty());
+
+        // Matches direct `SbmManifestV1::merge_external_sbm` canonical JCS digest!
+        let mut merged_direct = base_report.manifest.clone();
+        merged_direct
+            .merge_external_sbm(&caisson_guarded)
+            .expect("direct merge");
+        assert_eq!(
+            merged_direct.compute_digest().expect("direct digest"),
+            ext_report.manifest_digest
+        );
+
+        // 3. External unguarded Tier-0 flow triggers cumulative delta violation against base anchor!
+        let mut caisson_unguarded = SbmManifestV1::new("caisson-sha-002");
+        caisson_unguarded.entries.push(SbmEntry {
+            id: "entry::caisson::raw_exec".to_string(),
+            trust_zone: TRUST_ZONE_EXTERNAL_OR_MCP.to_string(),
+            route: "C++ raw_exec_bridge".to_string(),
+            file: "ffi/bridge.cpp".to_string(),
+        });
+        caisson_unguarded.sinks.push(SbmSink {
+            id: "sink::caisson::popen".to_string(),
+            tier: SinkTier::Tier0Exec,
+            resource: "c:popen".to_string(),
+            iac_arn: String::new(),
+        });
+        caisson_unguarded.unguarded_flows.push(SbmUnguardedFlow {
+            entry_id: "entry::caisson::raw_exec".to_string(),
+            sink_id: "sink::caisson::popen".to_string(),
+            source_kind: FlowSourceKind::Static,
+        });
+
+        let mut bad_opts = base_opts;
+        bad_opts.extra_sbms = vec![caisson_unguarded];
+        let (bad_report, _) =
+            scan_repository_cached(&repo_dir, "sha-cand", &bad_opts).expect("bad scan");
+        let anchor = AnchorState::from_manifest(base_report.manifest, None).expect("anchor");
+        let delta =
+            evaluate_cumulative_delta(&anchor, &bad_report.manifest, &DeltaPolicy::default(), &[])
+                .expect("delta");
+        assert_eq!(delta.verdict, DeltaVerdict::BlockedRequiresWaiver);
+        assert_eq!(delta.new_unguarded_tier0_flows.len(), 1);
+        assert_eq!(delta.new_unguarded_tier0_flows[0].sink_resource, "c:popen");
     }
 }

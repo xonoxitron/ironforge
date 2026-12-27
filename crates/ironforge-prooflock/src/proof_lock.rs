@@ -3,7 +3,8 @@
 //! Generates, signs, and deterministically verifies [`ProofLockV1`] manifests combining:
 //! - **Tier-1** Mutant-PoC differential receipts + Magic-Literal Audit + Spec-Mutant Vacuity ratios
 //! - **Optional Tier-2/3** offline formal verification certificates (AutoVerus, VERT Wasm BMC,
-//!   Alethe/Carcara, or Lean 4 proof hashes pinned to verifier version digests and Spec Authority roots)
+//!   Alethe/Carcara, Lean 4, or `CAISSON` dual-lineage FTLC+Clang-WASI proof hashes pinned to
+//!   verifier version digests and Spec Authority roots)
 //!
 //! Outputs a verified [`ProofLockRef`] ready for [`ironforge_protocol::BuildTrustBundlePredicate::proof_lock`].
 
@@ -42,6 +43,7 @@ pub const ALLOWED_FORMAL_CERT_FORMATS: &[&str] = &[
     "autoverus-v1",
     "vert-wasm-bmc-v1",
     "lean4-export-v1",
+    "caisson-dual-lineage-v1",
 ];
 
 /// Detached Tier-2/3 offline formal verification certificate (AutoVerus / VERT Wasm BMC /

@@ -25,10 +25,10 @@ use ironforge_protocol::{
     DsseEnvelope, EuCraComplianceReport, ExpectedServiceEdge, KevSymbolEntry, ProofLockRef,
     ProofLockV1, SbmManifestV1, SharedDaemonProfile, Spdx30AiBom, Spdx30AiBomBuilder,
     StaticDsseKeyResolver, Subject, BUILD_TRUST_BUNDLE_PREDICATE_V1,
-    CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, IN_TOTO_STATEMENT_V1,
+    CAISSON_DECLASSIFIER_URI_PREFIX, CONTINUOUS_BOUNDARY_DELTA_MONOTONIC, IN_TOTO_STATEMENT_V1,
 };
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cmd::sbom::{build_cyclonedx_from_dependencies, write_sbom_file};
 use crate::keys;
@@ -106,6 +106,16 @@ pub struct BundleCreateArgs {
     /// Optional `IntentSeal/v1` transparency log reference(s) for `caplock_handoff.intentseal_refs`.
     #[arg(long = "intentseal-ref")]
     pub intentseal_refs: Vec<String>,
+
+    /// Optional `CAISSON` C7 WASI declassifier pin(s) (`<ID=blake3:64-hex>`) inserted into
+    /// `caplock_handoff.pinned_mcp_manifests` as `caisson://declassifier/<ID>`.
+    #[arg(long = "caisson-declassifier")]
+    pub caisson_declassifiers: Vec<String>,
+
+    /// Optional path(s) to `CaissonDeclassifierManifest/v1` JSON file(s) whose `declassifier_id`
+    /// and `wasm_blake3` are pinned into `caplock_handoff.pinned_mcp_manifests`.
+    #[arg(long = "caisson-manifest")]
+    pub caisson_manifests: Vec<PathBuf>,
 
     /// Optional Plane-B builder URI.
     #[arg(
@@ -230,6 +240,7 @@ pub fn assemble_bundle_from_repo(
     rekor_uuid_override: Option<&str>,
     proof_lock_verifying_key: Option<[u8; 32]>,
     reject_tr39_violations: bool,
+    caisson_declassifiers: &[(String, String)],
 ) -> Result<AssembledBundleArtifacts> {
     let clean_sha256 = normalize_sha256_hex(subject_sha256_raw)?;
 
@@ -421,6 +432,31 @@ pub fn assemble_bundle_from_repo(
 
     let plane_a_diff_digest = sbm.compute_digest()?;
 
+    let mut caplock_handoff = CaplockHandoff {
+        pinned_mcp_manifests: context_lock.pinned_mcp_manifests_map(),
+        tier0_ebdp_sinks,
+        intentseal_refs: intentseal_refs.to_vec(),
+    };
+    for (declassifier_id, wasm_blake3) in caisson_declassifiers {
+        let candidate_uri = format!(
+            "{CAISSON_DECLASSIFIER_URI_PREFIX}{}",
+            declassifier_id.trim()
+        );
+        if let Some(existing) = caplock_handoff.pinned_mcp_manifests.get(&candidate_uri) {
+            if existing != wasm_blake3.trim() {
+                bail!(
+                    "conflicting BLAKE3 digests for `{candidate_uri}`: existing `{existing}` vs `{}`",
+                    wasm_blake3.trim()
+                );
+            }
+        }
+        caplock_handoff
+            .insert_caisson_declassifier_pin(declassifier_id, wasm_blake3)
+            .with_context(|| {
+                format!("invalid CAISSON declassifier pin `{declassifier_id}={wasm_blake3}`")
+            })?;
+    }
+
     let statement = BuildTrustBundleStatement {
         statement_type: IN_TOTO_STATEMENT_V1.to_string(),
         predicate_type: BUILD_TRUST_BUNDLE_PREDICATE_V1.to_string(),
@@ -437,11 +473,7 @@ pub fn assemble_bundle_from_repo(
                 allowed_model_digests,
                 plane_b_builder_id: builder_id.to_string(),
             },
-            caplock_handoff: CaplockHandoff {
-                pinned_mcp_manifests: context_lock.pinned_mcp_manifests_map(),
-                tier0_ebdp_sinks,
-                intentseal_refs: intentseal_refs.to_vec(),
-            },
+            caplock_handoff,
             bulkhead_handoff: BulkheadHandoff {
                 elf_build_ids: vec![elf_build_id],
                 shared_daemon_profile: SharedDaemonProfile {
@@ -482,6 +514,9 @@ fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
         None => verifying_key.to_bytes(),
     };
 
+    let caisson_pins =
+        parse_caisson_declassifier_args(&args.caisson_declassifiers, &args.caisson_manifests)?;
+
     let assembled = assemble_bundle_from_repo(
         &args.repo,
         &args.subject,
@@ -499,6 +534,7 @@ fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
         args.rekor_uuid.as_deref(),
         Some(proof_lock_vk),
         true,
+        &caisson_pins,
     )?;
 
     let envelope = sign_bundle_dsse(&assembled.statement, &signing_key)
@@ -738,6 +774,106 @@ fn run_verify(args: &BundleVerifyArgs, json_mode: bool) -> Result<i32> {
             Ok(1)
         }
     }
+}
+
+const CAISSON_DECLASSIFIER_MANIFEST_SCHEMA_V1: &str = "caisson.declassifier.manifest/v1";
+
+#[derive(Debug, Deserialize)]
+struct CaissonDeclassifierManifestSnippet {
+    schema: String,
+    declassifier_id: String,
+    wasm_blake3: String,
+    #[serde(default)]
+    pin_uri: Option<String>,
+}
+
+fn parse_caisson_declassifier_args(
+    inline_specs: &[String],
+    manifest_paths: &[PathBuf],
+) -> Result<Vec<(String, String)>> {
+    let mut pins: BTreeMap<String, String> = BTreeMap::new();
+
+    for spec in inline_specs {
+        let Some((raw_id, raw_digest)) = spec.split_once('=') else {
+            bail!(
+                "invalid --caisson-declassifier `{spec}`: expected `<declassifier_id>=blake3:<64-hex>`"
+            );
+        };
+        let id = raw_id.trim();
+        let digest = raw_digest.trim();
+        let mut probe = CaplockHandoff {
+            pinned_mcp_manifests: BTreeMap::new(),
+            tier0_ebdp_sinks: Vec::new(),
+            intentseal_refs: Vec::new(),
+        };
+        probe
+            .insert_caisson_declassifier_pin(id, digest)
+            .with_context(|| format!("invalid --caisson-declassifier `{spec}`"))?;
+        if let Some(prev) = pins.get(id) {
+            if prev != digest {
+                bail!(
+                    "conflicting --caisson-declassifier digests for `{id}`: `{prev}` vs `{digest}`"
+                );
+            }
+        }
+        pins.insert(id.to_string(), digest.to_string());
+    }
+
+    for path in manifest_paths {
+        let raw = keys::read_regular_file_to_string_no_symlink_bounded(
+            path,
+            "CAISSON declassifier manifest",
+        )?;
+        let parsed: CaissonDeclassifierManifestSnippet =
+            serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "failed to parse CaissonDeclassifierManifest/v1 `{}`",
+                    path.display()
+                )
+            })?;
+        if parsed.schema != CAISSON_DECLASSIFIER_MANIFEST_SCHEMA_V1 {
+            bail!(
+                "invalid CAISSON manifest `{}` schema: expected `{CAISSON_DECLASSIFIER_MANIFEST_SCHEMA_V1}`, got `{}`",
+                path.display(),
+                parsed.schema
+            );
+        }
+        let id = parsed.declassifier_id.trim();
+        let digest = parsed.wasm_blake3.trim();
+        let expected_uri = format!("{CAISSON_DECLASSIFIER_URI_PREFIX}{id}");
+        if let Some(ref uri) = parsed.pin_uri {
+            if uri.trim() != expected_uri {
+                bail!(
+                    "CAISSON manifest `{}` pin_uri `{}` does not match `{expected_uri}`",
+                    path.display(),
+                    uri
+                );
+            }
+        }
+        let mut probe = CaplockHandoff {
+            pinned_mcp_manifests: BTreeMap::new(),
+            tier0_ebdp_sinks: Vec::new(),
+            intentseal_refs: Vec::new(),
+        };
+        probe
+            .insert_caisson_declassifier_pin(id, digest)
+            .with_context(|| {
+                format!(
+                    "invalid CAISSON manifest `{}` declassifier pin",
+                    path.display()
+                )
+            })?;
+        if let Some(prev) = pins.get(id) {
+            if prev != digest {
+                bail!(
+                    "conflicting CAISSON declassifier digests for `{id}`: `{prev}` vs `{digest}`"
+                );
+            }
+        }
+        pins.insert(id.to_string(), digest.to_string());
+    }
+
+    Ok(pins.into_iter().collect())
 }
 
 fn normalize_sha256_hex(raw: &str) -> Result<String> {

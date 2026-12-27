@@ -3403,3 +3403,348 @@ fn regression_write_outputs_allow_symlinked_parent_dir_like_macos_tmp() {
     ]);
     assert_ne!(r_dang.status.code(), Some(0));
 }
+
+#[test]
+fn bundle_create_caisson_declassifier_and_manifest_pins_and_negative_checks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clean = workspace_root().join("examples/clean_repo");
+    let key_path = tmp.path().join("plane-b.json");
+    let pub_path = tmp.path().join("plane-b.pub");
+    let base_bundle = tmp.path().join("base.dsse.json");
+    let pinned_bundle = tmp.path().join("pinned.dsse.json");
+
+    assert_eq!(
+        run_cli(&[
+            "seal",
+            "init",
+            "--scheme",
+            "ed25519",
+            "--out",
+            key_path.to_str().unwrap(),
+            "--out-pubkey",
+            pub_path.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let r_base = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/clean-svc:v0.4.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--out",
+        base_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_base.status.code(), Some(0));
+    let j_base = parse_stdout_json(&r_base);
+
+    let inline_digest = "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+    let manifest_digest = "blake3:2222222222222222222222222222222222222222222222222222222222222222";
+    let caisson_manifest_path = tmp.path().join("caisson-declassifier.json");
+    fs::write(
+        &caisson_manifest_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "caisson.declassifier.manifest/v1",
+            "declassifier_id": "sql-c7-guard",
+            "pin_uri": "caisson://declassifier/sql-c7-guard",
+            "wasm_blake3": manifest_digest
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r_pinned = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/clean-svc:v0.4.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--caisson-declassifier",
+        &format!("json-c7-v1={inline_digest}"),
+        "--caisson-manifest",
+        caisson_manifest_path.to_str().unwrap(),
+        "--out",
+        pinned_bundle.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r_pinned.status.code(),
+        Some(0),
+        "bundle create with caisson declassifier failed: {}",
+        String::from_utf8_lossy(&r_pinned.stdout)
+    );
+    let j_pinned = parse_stdout_json(&r_pinned);
+    assert_ne!(j_pinned["mcp_root"], j_base["mcp_root"]);
+    assert_ne!(j_pinned["agent_checksum"], j_base["agent_checksum"]);
+
+    let r_ver = run_cli(&[
+        "bundle",
+        "verify",
+        pinned_bundle.to_str().unwrap(),
+        "--pubkey",
+        pub_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_ver.status.code(), Some(0));
+    let j_ver = parse_stdout_json(&r_ver);
+    assert_eq!(j_ver["verified"], true);
+    let pinned_map = &j_ver["statement"]["predicate"]["caplock_handoff"]["pinned_mcp_manifests"];
+    assert_eq!(
+        pinned_map["caisson://declassifier/json-c7-v1"],
+        inline_digest
+    );
+    assert_eq!(
+        pinned_map["caisson://declassifier/sql-c7-guard"],
+        manifest_digest
+    );
+
+    // Negative 1: Conflicting digests for the same declassifier ID must fail closed.
+    let r_conflict = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/clean-svc:v0.4.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--caisson-declassifier",
+        &format!("json-c7-v1={inline_digest}"),
+        "--caisson-declassifier",
+        &format!("json-c7-v1={manifest_digest}"),
+        "--out",
+        tmp.path().join("conflict.dsse.json").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_conflict.status.code(), Some(0));
+
+    // Negative 2: Malformed spec rejected.
+    let r_bad = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        clean.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/clean-svc:v0.4.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--caisson-declassifier",
+        "missing-equals-delimiter",
+        "--out",
+        tmp.path().join("bad.dsse.json").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_bad.status.code(), Some(0));
+
+    // Negative 3: Symlinked --caisson-manifest must be refused.
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("symlink-caisson.json");
+        std::os::unix::fs::symlink(&caisson_manifest_path, &link).unwrap();
+        let r_sym = run_cli(&[
+            "bundle",
+            "create",
+            "--repo",
+            clean.to_str().unwrap(),
+            "--subject",
+            "oci://registry.acme/clean-svc:v0.4.0",
+            "--subject-sha256",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "--sign-key",
+            key_path.to_str().unwrap(),
+            "--caisson-manifest",
+            link.to_str().unwrap(),
+            "--out",
+            tmp.path().join("sym.dsse.json").to_str().unwrap(),
+            "--json",
+        ]);
+        assert_ne!(r_sym.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn scan_extra_sbm_folds_caisson_manifest_and_rejects_symlinks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clean = workspace_root().join("examples/clean_repo");
+
+    let r_base = run_cli(&["scan", clean.to_str().unwrap(), "--no-cache", "--json"]);
+    assert_eq!(r_base.status.code(), Some(0));
+    let j_base = parse_stdout_json(&r_base);
+    assert!(j_base.get("extra_sbms_merged").is_none());
+
+    // 1. CAISSON guarded C7 declassifier SBM/v1 folds cleanly and recomputes JCS digest.
+    let guarded_sbm_path = tmp.path().join("caisson-guarded.sbm.json");
+    fs::write(
+        &guarded_sbm_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "ironforge.sbm/v1",
+            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "entries": [{
+                "id": "entry::caisson::c7_parse",
+                "trust_zone": "EXTERNAL_OR_MCP",
+                "route": "WASI caisson_c7_parse",
+                "file": "guards/c7_parse.cpp"
+            }],
+            "barriers": [{
+                "id": "barrier::caisson::c7_guard",
+                "kind": "CAISSON_C7_DECLASSIFIER",
+                "ast_digest": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "policy_digest": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }],
+            "sinks": [{
+                "id": "sink::caisson::emit_json",
+                "tier": "TIER0_EXEC",
+                "resource": "wasi:emit:canonical_json",
+                "iac_arn": ""
+            }],
+            "guarded_flows": [{
+                "entry_id": "entry::caisson::c7_parse",
+                "barrier_id": "barrier::caisson::c7_guard",
+                "sink_id": "sink::caisson::emit_json",
+                "source_kind": "static"
+            }],
+            "unguarded_flows": [],
+            "clone_families": [],
+            "opaque_escapes": [],
+            "observed_edges": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r_guarded = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--extra-sbm",
+        guarded_sbm_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r_guarded.status.code(),
+        Some(0),
+        "scan with guarded CAISSON extra-sbm failed: {}",
+        String::from_utf8_lossy(&r_guarded.stdout)
+    );
+    let j_guarded = parse_stdout_json(&r_guarded);
+    assert_eq!(j_guarded["passed"], true);
+    assert_eq!(j_guarded["extra_sbms_merged"], 1);
+    assert_eq!(j_guarded["unguarded_tier0_flows"], 0);
+    assert_ne!(j_guarded["manifest_digest"], j_base["manifest_digest"]);
+    let barriers = j_guarded["manifest"]["barriers"].as_array().unwrap();
+    assert!(barriers
+        .iter()
+        .any(|b| b["kind"] == "CAISSON_C7_DECLASSIFIER"));
+
+    // 2. CAISSON unguarded Tier-0 SBM/v1 causes Gate 2 scan to fail closed!
+    let unguarded_sbm_path = tmp.path().join("caisson-unguarded.sbm.json");
+    fs::write(
+        &unguarded_sbm_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "ironforge.sbm/v1",
+            "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "entries": [{
+                "id": "entry::caisson::raw_ffi",
+                "trust_zone": "EXTERNAL_OR_MCP",
+                "route": "C++ ffi_exec",
+                "file": "ffi/raw.cpp"
+            }],
+            "barriers": [],
+            "sinks": [{
+                "id": "sink::caisson::system",
+                "tier": "TIER0_EXEC",
+                "resource": "c:system",
+                "iac_arn": ""
+            }],
+            "guarded_flows": [],
+            "unguarded_flows": [{
+                "entry_id": "entry::caisson::raw_ffi",
+                "sink_id": "sink::caisson::system",
+                "source_kind": "static"
+            }],
+            "clone_families": [],
+            "opaque_escapes": [],
+            "observed_edges": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r_bad = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--extra-sbm",
+        unguarded_sbm_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_bad.status.code(), Some(1));
+    let j_bad = parse_stdout_json(&r_bad);
+    assert_eq!(j_bad["passed"], false);
+    assert_eq!(j_bad["unguarded_tier0_flows"], 1);
+
+    // 3. Invalid schema rejected.
+    let bad_schema_path = tmp.path().join("bad-schema.sbm.json");
+    fs::write(
+        &bad_schema_path,
+        r#"{"schema":"ironforge.sbm/v0","commit_sha":"abc"}"#,
+    )
+    .unwrap();
+    let r_schema = run_cli(&[
+        "scan",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--extra-sbm",
+        bad_schema_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(r_schema.status.code(), Some(0));
+
+    // 4. Symlinked --extra-sbm rejected!
+    #[cfg(unix)]
+    {
+        let sym_path = tmp.path().join("symlink.sbm.json");
+        std::os::unix::fs::symlink(&guarded_sbm_path, &sym_path).unwrap();
+        let r_sym = run_cli(&[
+            "scan",
+            clean.to_str().unwrap(),
+            "--no-cache",
+            "--extra-sbm",
+            sym_path.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_ne!(r_sym.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn bench_sbom_suite_reports_cargo_pkg_version() {
+    let out = run_cli(&["bench", "--suite", "sbom", "--iterations", "1", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "bench --suite sbom failed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json = parse_stdout_json(&out);
+    assert_eq!(json["ironforge_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["ironforge_version"], "0.4.0");
+}

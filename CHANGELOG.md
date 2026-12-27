@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added (100% Additive-Optional 5-Repo Sovereign Cyberdefense Suite Harmonization)
+- **`CAISSON` Dual-Lineage Formal Certificate Support (`ironforge-prooflock/src/proof_lock.rs`):**
+  - Added `"caisson-dual-lineage-v1"` to `ALLOWED_FORMAL_CERT_FORMATS` so Gate 3 offline `FormalCertificateV1` and `ProofLockV1` verifiers natively accept `CAISSON` FTLC+Clang-WASI 0-bit parity + `--facts` + `wasmparser` certificates while preserving strict format allowlisting and `NO_AI_AUTHORED_SPECS` enforcement.
+- **`CAISSON` C7 Zero-Import WASI Declassifier Pinning in `BuildTrustBundle/v1` (`ironforge-protocol/src/bundle.rs`, `ironforge-cli/src/cmd/bundle.rs`):**
+  - Added `CAISSON_DECLASSIFIER_URI_PREFIX` (`"caisson://declassifier/"`), `CaplockHandoff::insert_caisson_declassifier_pin`, and `CaplockHandoff::caisson_declassifier_pins` committing C7 WASI `.wasm` BLAKE3 digests seamlessly into `pinned_mcp_manifests`, `mcp_root`, and `agent_checksum` with **zero wire-schema changes** (`GOLDEN_BUNDLE_JCS` remains 100% byte-for-byte identical when omitted).
+  - Added repeatable `--caisson-declassifier <ID=blake3:64-hex>` and symlink-refusing `--caisson-manifest <PATH>` (`CaissonDeclassifierManifest/v1`) flags to `ironforge bundle create`, failing closed on malformed IDs, invalid digests, symlinks, or conflicting digests.
+- **External `CAISSON` `SBM/v1` Manifest Merge & Datalog Ingestion (`ironforge-protocol/src/sbm.rs`, `ironforge-ledger`, `ironforge-cli`):**
+  - Exported `SBM_BARRIER_CAISSON_LANGSEC_GUARD` (`"CAISSON_LANGSEC_GUARD"`) and `SBM_BARRIER_CAISSON_C7_DECLASSIFIER` (`"CAISSON_C7_DECLASSIFIER"`), plus `SbmManifestV1::validate` and deterministic, idempotent, fail-closed `SbmManifestV1::merge_external_sbm` (atomically validating schemas/IDs/observed edges, canonically deduplicating & sorting all relations, and pruning shadowed guarded flows under stratified negation).
+  - Added `DatalogEngine::ingest_external_sbm`, `LedgerScanOptions::extra_sbms` (hashed into `cache.rs` `CanonicalScanOpts` for strict warm-cache isolation and excluded from historical `C_anchor` reconstruction in `git_window.rs`), and repeatable symlink-refusing, regular-file, Unix `(dev, ino)` TOCTOU-checked `--extra-sbm <PATH>` on `ironforge scan` and `ironforge verify`.
+- **`BORESIGHT` `SignedCtiPack` Compatibility Suite (`ironforge-prooflock/tests/prooflock_verification.rs`):**
+  - Verified full end-to-end round-trip ingestion of offline `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` property packs (both `SIGNED_CTI_PROPERTY_PACK` and `CISA_KEV` corpora) signed offline by human operators into Gate 3 `verify_spec_authority` and signed `ProofLockV1`, while unconditionally rejecting unsigned, tampered, untrusted, or AI-marked packs.
+- **Unified 5-Tool Suite Alignment (`README.md`, `ARCHITECTURE.md`, `docs/GETTING_STARTED.md`, `llms.txt`):**
+  - Aligned architecture diagrams (zero HTML tags), 5-tool suite comparison tables, and `llms.txt` Ecosystem metadata across `BORESIGHT` (`v0.6.0`), `IRONFORGE` (`v0.4.0`), `CAISSON` (`v0.1.0`), `CAPLOCK` (`v0.4.0`), and `BULKHEAD` (`v0.4.0`).
+- **Expanded Verification Suite (`363 → 371` Tests, `+8` New):**
+  - `371/371` workspace tests passing (`31/31` `#![no_std]` on `intentseal-verify`), `0` warnings across `fmt`, `clippy --all-targets` / `--all-features`, and `rustdoc`, `0` `unsafe`, `0` new external crates in `Cargo.lock`.
+
+### Fixed
+- Replaced hardcoded `"0.3.0"` product versions in `crates/ironforge-cli/src/cmd/bench.rs` (`bench_sbom_cyclonedx`) with `env!("CARGO_PKG_VERSION")`.
+
 ## [0.3.0] - 2026-12-26
 
 ### Performance (Multi-Core SIMD BLAKE3, Bit-Parallel Flat-CSR Datalog, Zero-Copy Lockfiles & Warm Cache)
@@ -101,7 +122,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `ARCHITECTURE.md`, `THREAT_MODEL.md`, `llms.txt` (`llmstxt.org`), `docs/EU_CRA_COMPLIANCE.md`, `docs/GETTING_STARTED.md`, `docs/assets/logo.svg`, `.github/workflows/{ci,release,security-audit}.yml`, `deny.toml`, `Makefile`, multi-stage `Dockerfile`, and Plane-A/Plane-B `docker-compose.yml`.
   - **200 / 200** workspace tests passing (`19/19` `#![no_std]`), zero `unsafe`, zero non-test panics, zero `fmt`/`clippy`/`rustdoc` warnings.
 
-[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/xonoxitron/ironforge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xonoxitron/ironforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/ironforge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xonoxitron/ironforge/releases/tag/v0.1.0

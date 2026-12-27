@@ -610,9 +610,11 @@ pub fn scan_git_window_with_waiver(
     let base_commit_sha = resolve_git_commit_sha(repo_root, &base_ref, true)?;
     let head_commit_sha = resolve_git_commit_sha(repo_root, &head_ref, false)?;
 
-    // 1. Reconstruct and scan anchor commit C_anchor in memory.
+    // 1. Reconstruct and scan anchor commit C_anchor in memory (exclude candidate-only extra SBMs).
     let anchor_files = extract_git_tree_files(repo_root, &base_commit_sha, &options.scan.extract)?;
-    let anchor_report = scan_memory_repository(&anchor_files, &base_commit_sha, &options.scan)?;
+    let mut anchor_scan_opts = options.scan.clone();
+    anchor_scan_opts.extra_sbms.clear();
+    let anchor_report = scan_memory_repository(&anchor_files, &base_commit_sha, &anchor_scan_opts)?;
     let mut anchor =
         AnchorState::from_manifest(anchor_report.manifest.clone(), options.repo_uri.clone())?;
 

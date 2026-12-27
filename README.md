@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/xonoxitron/ironforge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xonoxitron/ironforge/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI Status" /></a>
-  <a href="https://github.com/xonoxitron/ironforge/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/Version-v0.3.0-0D47A1?style=flat-square" alt="Version v0.3.0" /></a>
+  <a href="https://github.com/xonoxitron/ironforge/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/Version-v0.4.0-0D47A1?style=flat-square" alt="Version v0.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-FF5722?style=flat-square" alt="Apache-2.0 License" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20%7C%20100%25%20Safe-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2021" /></a>
   <a href="docs/EU_CRA_COMPLIANCE.md"><img src="https://img.shields.io/badge/EU%20CRA%202027-CE--Marking%20Ready-0D47A1?style=flat-square" alt="EU CRA 2027 Ready" /></a>
@@ -21,7 +21,7 @@
   <a href="#5-minute-quickstart-zero-saas-zero-llm-keys">Quickstart</a> ·
   <a href="#architecture-overview">Architecture</a> ·
   <a href="#live-verification--measured-benchmarks">Benchmarks</a> ·
-  <a href="#xonoxitron-deterministic-ai-security-stack">Ecosystem</a> ·
+  <a href="#xonoxitron-sovereign-cyberdefense-suite">Ecosystem</a> ·
   <a href="#documentation--governance">Docs</a> ·
   <a href="llms.txt"><code>llms.txt</code></a>
 </p>
@@ -97,10 +97,13 @@ cargo build --release --bin ironforge
 ./target/release/ironforge doctor examples/vulnerable_repo --sarif /tmp/doctor.sarif
 ./target/release/ironforge doctor examples/clean_repo
 
-# 2. Gate 2 polyglot SBM/v1 (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++) + diff-aware CI & PR Markdown summary
+# 2. Gate 2 polyglot SBM/v1 (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++) + optional CAISSON --extra-sbm + PR Markdown
 ./target/release/ironforge scan examples/clean_repo
 ./target/release/ironforge scan examples/vulnerable_repo --format sarif
 ./target/release/ironforge verify . --diff-base main --format markdown --sarif /tmp/verify.sarif --sbom-out /tmp/sbom.cdx.json
+
+# 2b. Optional offline threat-intel enrichment via BORESIGHT (zero cloud)
+# ironforge verify . --sarif /tmp/if.sarif && boresight enrich /tmp/if.sarif --fail-on kev
 
 # 3. Deterministic CycloneDX 1.6 SBOM generation & strict schema/digest verification
 ./target/release/ironforge sbom examples/clean_repo --deterministic --out /tmp/clean.cdx.json
@@ -112,10 +115,11 @@ cargo build --release --bin ironforge
 # 5. Gate 3 Spec Authority (NO_AI_AUTHORED_SPECS) + parallel 100-variant Mutant-PoC + 8/8 Vacuity
 ./target/release/ironforge verify-patch --mutations 100 --out-prooflock /tmp/proof.lock.json
 
-# 6. Built-in 9-suite multi-core benchmark suite (reproduce v0.3.0 speedups locally or in CI)
+# 6. Built-in 9-suite multi-core benchmark suite (reproduce release speedups locally or in CI)
 ./target/release/ironforge bench --json
 
 # 7. Mint a 2-of-3 RFC 9591 FROST IntentSeal/v1 + sign & verify a DSSE BuildTrustBundle/v1
+#    (optionally pinning CAISSON C7 WASI declassifiers via --caisson-declassifier or --caisson-manifest)
 ./target/release/ironforge seal init --scheme frost --out /tmp/frost.json --out-pubkey /tmp/frost.pub
 ./target/release/ironforge seal init --scheme ed25519 --out /tmp/plane-b.json --out-pubkey /tmp/plane-b.pub
 ./target/release/ironforge bundle create \
@@ -145,11 +149,11 @@ IRONFORGE is organized as a strict `#![forbid(unsafe_code)]` Rust workspace of *
 | Crate | Path | `no_std` | Responsibility |
 |---|---|:-:|---|
 | **`intentseal-verify`** | [`crates/intentseal-verify`](crates/intentseal-verify) | Yes (`alloc`) | Shared Protocol #1 verifier: RFC 8785 JCS canonicalization, `IntentSeal/v1` Ed25519 / FROST $M$-of-$N$ quorum & expiry/nonce verification. |
-| **`ironforge-protocol`** | [`crates/ironforge-protocol`](crates/ironforge-protocol) | No | Canonical schemas & JCS/BLAKE3 serialization for `context.lock`, `SBM/v1`, `proof.lock`, `BuildTrustBundle/v1`, OCSF `ObservedEdge`, EU CRA 2027 dossiers, OASIS SARIF 2.1.0, and `ironforge.toml`. |
+| **`ironforge-protocol`** | [`crates/ironforge-protocol`](crates/ironforge-protocol) | No | Canonical schemas & JCS/BLAKE3 serialization for `context.lock`, `SBM/v1` (incl. `CAISSON` external SBM merge), `proof.lock`, `BuildTrustBundle/v1` (incl. `caisson://declassifier/<id>` pins), OCSF `ObservedEdge`, EU CRA 2027 dossiers, OASIS SARIF 2.1.0, and `ironforge.toml`. |
 | **`ironforge-cleanroom`** | [`crates/ironforge-cleanroom`](crates/ironforge-cleanroom) | No | Gate 1: Fused SWAR + SIMD BLAKE3 TR39 Unicode defense (`2.65 GB/s` clean / `58.6 MB/s` hostile, 1.6 KiB L1 tables), single-walk `CleanroomRepoIndex`, MCP `tools/list` Merkle pinning, build-control locks, zero-copy `PkgGate` (npm/PyPI/Cargo/`go.mod` + SRI/SHA-256 hashes), Plane-A/B diff membrane. |
-| **`ironforge-ledger`** | [`crates/ironforge-ledger`](crates/ironforge-ledger) | No | Gate 2: Multi-core `SBM/v1` extraction (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++/IaC/OpenAPI) with cross-file import/alias resolver, BLAKE3 incremental cache (`3.60 ms` warm), borrowed-token LSH clones, Flat-CSR bit-parallel + sink-pull Datalog (`6.64 ms`), `--git-window`, barrier probes. |
-| **`ironforge-prooflock`** | [`crates/ironforge-prooflock`](crates/ironforge-prooflock) | No | Gate 3: Spec Authority Gate (`NO_AI_AUTHORED_SPECS`), reusable pipe-drainer subprocess & persistent NDJSON worker Tier-1 Mutant-PoC oracle (`4.15 ms` worker / `27.62 ms` spawn), Spec-Mutant vacuity checker, offline `proof.lock` & formal certificate verifier. |
-| **`ironforge-cli`** | [`crates/ironforge-cli`](crates/ironforge-cli) | No | Single static `ironforge` binary delivering `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` (`--json`, `--format sarif|markdown`, `--diff-base`, `--sbom-out`, `--cache-dir`, `ironforge.toml`). |
+| **`ironforge-ledger`** | [`crates/ironforge-ledger`](crates/ironforge-ledger) | No | Gate 2: Multi-core `SBM/v1` extraction (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++/IaC/OpenAPI) with cross-file import/alias resolver, external `CAISSON` `SBM/v1` Datalog ingestion, BLAKE3 incremental cache (`3.60 ms` warm), borrowed-token LSH clones, Flat-CSR bit-parallel + sink-pull Datalog (`6.64 ms`), `--git-window`, barrier probes. |
+| **`ironforge-prooflock`** | [`crates/ironforge-prooflock`](crates/ironforge-prooflock) | No | Gate 3: Spec Authority Gate (`NO_AI_AUTHORED_SPECS`, incl. signed `BORESIGHT` CTI property packs), reusable pipe-drainer subprocess & persistent NDJSON worker Tier-1 Mutant-PoC oracle (`4.15 ms` worker / `27.62 ms` spawn), Spec-Mutant vacuity checker, offline `proof.lock` & formal certificate verifier (incl. `caisson-dual-lineage-v1`). |
+| **`ironforge-cli`** | [`crates/ironforge-cli`](crates/ironforge-cli) | No | Single static `ironforge` binary delivering `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` (`--json`, `--format sarif|markdown`, `--diff-base`, `--extra-sbm`, `--caisson-declassifier`, `--caisson-manifest`, `--sbom-out`, `--cache-dir`, `ironforge.toml`). |
 
 ---
 
@@ -185,17 +189,17 @@ All results below were measured live on the optimized release binary (`./target/
 | **1,000-Function Clone Family Detection** (`50×5` + `750` diverse) | `1,181.44 ms` | `10.54 ms` | **`8.06 ms`** (`7.60 ms` min) | `124,069 fns/s` | **`1.31×`** / **`146.6×`** |
 | **1,000-Component Deterministic CycloneDX 1.6 SBOM** (NEW) | — | — | **`7.44 ms`** (`6.90 ms` min) | `134,409 comps/s` | Validated + canonical JCS |
 
-### Workspace Test Suite (`cargo test --workspace --locked` — **363 / 363 Passed, 0 Failed**)
+### Workspace Test Suite (`cargo test --workspace --locked` — **371 / 371 Passed, 0 Failed**)
 
 | Crate | Tests Passed | Key Verified Properties |
 |---|---:|---|
 | `intentseal-verify` (`#![no_std]` + `alloc`) | **34 / 34** | Bulk-slice RFC 8785 JCS (`float_roundtrip`, ASCII/UTF-16 §3.2.3, `MAX_JCS_DEPTH=128`), native SIMD BLAKE3 `#![no_std]` golden vectors, `IntentSeal/v1` (Ed25519, multisig, 2-of-3 FROST), malleable sig & clock-overflow guards + **`proptest` JCS fuzzers** (**`31/31`** under `--no-default-features`) |
-| `ironforge-protocol` | **40 / 40** | `BuildTrustBundle/v1` DSSE PAE golden vectors & backward-compatible optional `sbom_digest`, `mcp_root`, `agent_checksum`, `ContextLockV1`, `ObservedEdgeV1`, `ProofLockV1`, deterministic UUIDv5 CycloneDX 1.6 + strict `validate()`/`is_valid_purl`, SPDX 3.0 AI-BOM, EU CRA 2027, SARIF 2.1.0, `ironforge.toml` + **CycloneDX/BLAKE3 `proptest`s** |
+| `ironforge-protocol` | **42 / 42** | `BuildTrustBundle/v1` DSSE PAE golden vectors & backward-compatible optional `sbom_digest`, `caisson://declassifier/<id>` pinning on `CaplockHandoff`, `SbmManifestV1::merge_external_sbm` determinism & stratified fail-closed pruning, `mcp_root`, `agent_checksum`, `ContextLockV1`, `ObservedEdgeV1`, `ProofLockV1`, deterministic UUIDv5 CycloneDX 1.6 + strict `validate()`/`is_valid_purl`, SPDX 3.0 AI-BOM, EU CRA 2027, SARIF 2.1.0, `ironforge.toml` + **CycloneDX/BLAKE3 `proptest`s** |
 | `ironforge-cleanroom` (Gate 1) | **91 / 91** | Fused SWAR + SIMD BLAKE3 TR39 (`2.65 GB/s`), **exhaustive `1,112,064`-scalar L1 confusable parity**, single-walk `CleanroomRepoIndex`, MCP rug pulls, build locks, *Clinejection* CI quarantine, zero-copy `PkgGate` (npm/PyPI/Cargo/`go.mod` + SRI/SHA-256 hashes) + **`proptest` fuzzers** |
-| `ironforge-ledger` (Gate 2) | **99 / 99** | Parallel polyglot extraction (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++), cross-file import/alias resolver, Flat-CSR bit-parallel + sink-pull Datalog (**256-case differential oracle** vs textbook `BTreeSet` for both pull & forward thresholds), two-level BLAKE3 incremental cache (**256-case adversarial/symlink/overflow fuzzer**), borrowed-token LSH clones, `--git-window`, barrier probes |
-| `ironforge-prooflock` (Gate 3) | **59 / 59** | `NO_AI_AUTHORED_SPECS` ban, CTI/`BULKHEAD` expiry guards, shared `diff_util` spec/magic auditors, reusable pipe-drainer pool (grandchild-fd-leak resilience) + `PersistentSubprocessPatchTarget` NDJSON worker pool (crash/hang/flood respawn + bit-identical `oracle_receipt_digest`), `8/8` vacuity, Tier-2/3 certs + **`proptest` fuzzers** |
-| `ironforge-cli` | **40 / 40** | End-to-end live binary tests for all 11 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, `bench`), SARIF 2.1.0, diff-aware `verify --diff-base` (legacy-debt ignore, shallow-clone hints, build-file block), GFM Markdown PR summary escaping, symlink-refusing file writes, cold-vs-warm `--cache-dir` parity, `bundle --sbom-out`, and `1` vs `4` thread `bench` determinism |
-| **Total Workspace** | **363 / 363** | **`+83` new tests over `v0.2.0` · `31/31` `#![no_std]` · `0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
+| `ironforge-ledger` (Gate 2) | **100 / 100** | Parallel polyglot extraction (Py/TS/JS/Rust/Go/Java/Kotlin/C/C++), cross-file import/alias resolver, `CAISSON` external `SBM/v1` Datalog ingestion & warm cache isolation, Flat-CSR bit-parallel + sink-pull Datalog (**256-case differential oracle** vs textbook `BTreeSet` for both pull & forward thresholds), two-level BLAKE3 incremental cache (**256-case adversarial/symlink/overflow fuzzer**), borrowed-token LSH clones, `--git-window`, barrier probes |
+| `ironforge-prooflock` (Gate 3) | **61 / 61** | `NO_AI_AUTHORED_SPECS` ban, signed `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` ingestion/round-trip, CTI/`BULKHEAD` expiry guards, shared `diff_util` spec/magic auditors, reusable pipe-drainer pool (grandchild-fd-leak resilience) + `PersistentSubprocessPatchTarget` NDJSON worker pool (crash/hang/flood respawn + bit-identical `oracle_receipt_digest`), `8/8` vacuity, Tier-2/3 certs incl. `"caisson-dual-lineage-v1"` + **`proptest` fuzzers** |
+| `ironforge-cli` | **43 / 43** | End-to-end live binary tests for all 11 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, `bench`), `--caisson-declassifier` & `--caisson-manifest` bundle pins, `--extra-sbm` symlink-safe merge & Datalog blocking, SARIF 2.1.0, diff-aware `verify --diff-base` (legacy-debt ignore, shallow-clone hints, build-file block), GFM Markdown PR summary escaping, symlink-refusing file writes, cold-vs-warm `--cache-dir` parity, `bundle --sbom-out`, and `1` vs `4` thread `bench` determinism |
+| **Total Workspace** | **371 / 371** | **`+8` new `v0.4.0` harmonization tests over `v0.3.0` · `31/31` `#![no_std]` · `0` warnings · `0` `unsafe` · `0` non-test `.unwrap()`/`.expect()`/`panic!`** |
 
 ### Measured Release Binary Transcript — `ironforge demo` (`22 ms` Total)
 
@@ -238,22 +242,56 @@ All results below were measured live on the optimized release binary (`./target/
 
 ---
 
-## `xonoxitron` Deterministic AI-Security Stack
+## `xonoxitron` Sovereign Cyberdefense Suite
 
-**IRONFORGE**, **CAPLOCK**, and **BULKHEAD** each run **100% standalone** on Day 1 and compose seamlessly across the full autonomous-software lifecycle over four open Apache-2.0 wire contracts (`IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, and `KillSignal/v1` / `OCSF ObservedEdge`):
+All five repositories run **100% standalone** on Day 1 (offline-capable, zero mandatory SaaS, zero runtime LLMs in any blocking security path) and compose seamlessly across the full vulnerability and autonomous-agent lifecycle over open wire contracts (`IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`, `BeeShieldManifest`/`.bee`, `CaissonDeclassifierManifest/v1`, OCSF `ObservedEdgeV1`, OASIS SARIF 2.1.0, and CycloneDX 1.6):
+
+```mermaid
+flowchart TB
+    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, 15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM Enricher"]
+
+    subgraph BUILD["Pre-Deploy & Out-of-Band Synthesis Planes (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+    end
+
+    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    end
+
+    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+
+    BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
+    BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
+    BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
+    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+
+    OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
+    OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
+    OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
+    IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
+    CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
+    CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
+
+    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
+    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
+    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
+```
 
 | Repository | Plane | License | Core Role |
 | :--- | :--- | :---: | :--- |
-| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | Build & Merge Control Plane | Apache-2.0 | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Datalog boundary ledger, Mutant-PoC ProofLock, RFC 9591 FROST `IntentSeal/v1`, and signed EU CRA 2027 `BuildTrustBundle/v1` |
-| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `3 µs` offline Biscuit capability tokens, `FIDES` `(C,I)` dynamic taint gate, `<50 ms` recursive epoch revocation, `CHeaT` tripwires, and keyless LLM inference broker |
-| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | Linux eBPF Host Containment Plane | Apache-2.0 | Verifier-safe eBPF CO-RE 64B causal flight recorder, sub-200ms Airlock Dinic min-cut, live RAM-KEV ELF reachability, JIT-LLM malware sniffer, and `<24h` atomic EU CRA forensics |
+| 🎯 [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) | Offline Threat Intelligence & Enrichment | MIT | 100% local offensive/defensive intel engine powered by ASMIE `v0.4.0` (`15,316` H1 reports, `11` feeds, `6,354` CVEs, `1,863` KEV, `74,840` Int8 `ARAG v1` vectors, MCP `2025-06-18`, offline SARIF/SBOM/OCSF enricher, and curated KEV/CTI/PoV seed exporter) |
+| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) *(this repository)* | Pre-Deploy Build & Merge Control Plane | Apache-2.0 | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Flat-CSR Datalog `SBM/v1` ledger, Gate 3 `NO_AI_AUTHORED_SPECS` ProofLock, RFC 9591 FROST `IntentSeal/v1`, deterministic CycloneDX 1.6 SBOM, and signed EU CRA 2027 `BuildTrustBundle/v1` |
+| 🧱 [**`xonoxitron/caisson`**](https://github.com/xonoxitron/caisson) | Compiled LangSec Guard & Declassifier Foundry | Apache-2.0 | Out-of-band split-plane dual-lineage foundry (jailed `ftlc-caisson` + `--facts` certifier + 200-mutant PoV + outer Clang ASan/WASI MVP + `wasmparser` + FROST `IntentSeal/v1`) producing signed `BULKHEAD` `EnvoyWasm` `.bee` shields and `CAPLOCK` C7 zero-import WASI declassifiers |
+| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | Cross-OS L7 Authority & IFC Mesh | Apache-2.0 | `0.28 us` offline Biscuit tokens, single/batch `EBDP/v1`, `54 ns` `FIDES` `(C,I)` dynamic taint gate + pinned C7 declassifiers, `32 ns` wait-free epoch revocation + gossip sync, `5.67 GB/s` `CHeaT` tripwires, `140 ns` GCRA velocity breaker, hash-chained OCSF ledger, and keyless LLM/MCP broker |
+| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | Linux eBPF Host Containment Plane | Apache-2.0 | Verifier-safe static eBPF CO-RE 64B causal flight recorder (`48B` peak stack, 0 Ring-0 kmods), `5-283 us` Airlock Dinic min-cut + Split-Isolation, `22 ms` cached ELF RAM-KEV, JIT-LLM malware sniffer, `.bee` admission/shadow-gate/`<10 ms` watchdog, `10.1M/s` SIEM compression, and `<24h` atomic EU CRA forensics |
 
-1. **`IntentSeal/v1`** — Consumes out-of-band FIDO2/FROST human quorum seals for build-control file edits, Tier-0 $N$-PR boundary waivers, and externally anchored security specs.
-2. **`BuildTrustBundle/v1`** — Emits signed `in-toto` / Sigstore OCI bundles carrying Cognitive-SLSA provenance, `CAPLOCK` pinned MCP Merkle roots & Tier-0 sinks, `BULKHEAD` expected service edges & RAM-KEV symbol maps, and the **EU CRA Dec 11, 2027** compliance dossier.
-3. **`LineageTaint/v1` (`16B X-Caplock-Lineage`)** — Bridged between `CAPLOCK` and `BULKHEAD` for runtime enforcement of pinned manifests.
-4. **`OCSF ObservedEdge` Feedback Loop** — Ingests runtime edges and sanitized exploit reproducers from `BULKHEAD` into `ironforge-ledger` and `ironforge-prooflock` to close async-bus/reflection blind spots permanently.
-
-Related security & bare-metal projects by [`@xonoxitron`](https://github.com/xonoxitron): [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) · [`boresight`](https://github.com/xonoxitron/boresight) · [`metamorph`](https://github.com/xonoxitron/metamorph) · [`asmie`](https://github.com/xonoxitron/asmie) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio)
+Related bare-metal & security projects by [`@xonoxitron`](https://github.com/xonoxitron): [`asmie`](https://github.com/xonoxitron/asmie) · [`metamorph`](https://github.com/xonoxitron/metamorph) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio) · [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel)
 
 ---
 

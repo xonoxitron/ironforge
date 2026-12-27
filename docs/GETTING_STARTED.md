@@ -96,7 +96,7 @@ Run unified Gate 1 + Gate 2 checks, verify a patch with Gate 3 (`verify-patch`),
 
 ---
 
-## 4. Enterprise `v0.3.0` Workflows: Diff-Aware CI, Deterministic CycloneDX 1.6 SBOM, PR Markdown, SARIF 2.1.0 & Warm Cache
+## 4. Enterprise Workflows: Diff-Aware CI, Deterministic CycloneDX 1.6 SBOM, PR Markdown, SARIF 2.1.0 & Warm Cache
 
 ### Diff-Aware Incremental PR CI + Sticky Markdown Summary + SARIF 2.1.0
 Run `ironforge verify --diff-base <REF>` in PR CI so legacy debt in untouched files never blocks a clean PR, while any new cumulative Tier-0 flow, barrier weakening, clone AuthZ drift, or unsealed build-control file mutation blocks merge—emitting SARIF 2.1.0, a sticky GitHub-Flavored Markdown PR summary (`$GITHUB_STEP_SUMMARY`), and a deterministic CycloneDX 1.6 SBOM in a single pass:
@@ -186,10 +186,32 @@ docker compose run --rm plane-b-verifier
 
 ---
 
-## 6. Integrating With CAPLOCK & BULKHEAD
+## 6. Composing the Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
 
-IRONFORGE runs 100% standalone, and interoperates natively over open Apache-2.0 wire contracts:
+IRONFORGE runs **100% standalone** on Day 1, and composes natively with all four sibling repositories (`BORESIGHT`, `CAISSON`, `CAPLOCK`, and `BULKHEAD`) over open wire contracts with zero runtime LLMs in any blocking path:
 
+- **`BORESIGHT` (Pillar 0 — Offline Threat Intelligence & Enrichment):**
+  - Enrich IRONFORGE SARIF 2.1.0 or deterministic CycloneDX 1.6 SBOM artifacts offline against CISA KEV, 6.3K+ CVEs, and 15.3K+ HackerOne precedents in one command:
+    ```bash
+    ironforge verify . --sarif /tmp/if.sarif && boresight enrich /tmp/if.sarif --fail-on kev
+    ```
+  - Operator-signed `BORESIGHT` CTI property packs (`xonoxitron.ironforge.cti-pack.v1`) feed directly into IRONFORGE Gate 3 (`SignedCtiPack`) while strictly preserving `NO_AI_AUTHORED_SPECS`.
+- **`CAISSON` (Pillar 2 — Dual-Lineage LangSec Guard & C7 Declassifier Foundry):**
+  - Fold `CAISSON` AST-extracted C/C++ `SBM/v1` manifests (`CAISSON_LANGSEC_GUARD` / `CAISSON_C7_DECLASSIFIER`) directly into IRONFORGE Gate 2 Datalog evaluation:
+    ```bash
+    ironforge scan . --extra-sbm dist/caisson-c7.sbm.json --json
+    ```
+  - Pin `CAISSON`-compiled zero-import C7 WASI declassifiers into `BuildTrustBundle/v1` (`caplock_handoff.pinned_mcp_manifests["caisson://declassifier/<id>"]`) without changing the wire schema:
+    ```bash
+    ironforge bundle create \
+      --repo examples/clean_repo \
+      --subject oci://registry.acme/payments-api:v4.12.0 \
+      --subject-sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 \
+      --sign-key /tmp/plane-b.json \
+      --caisson-declassifier json-c7-v1=blake3:<64-hex> \
+      --out /tmp/build-trust-bundle.dsse.json
+    ```
+  - Verify `CAISSON` offline dual-lineage formal certificates (`certificate_format: "caisson-dual-lineage-v1"`) natively in Gate 3 `proof.lock`.
 - **`IntentSeal/v1`** (`crates/intentseal-verify`): Supply out-of-band FIDO2/FROST quorum seals when intentionally editing locked build/CI files, ratifying a new Tier-0 boundary anchor $C_{\text{anchor}}$, or anchoring security specifications.
-- **`CAPLOCK` handoff**: Consume `predicate.caplock_handoff` from `BuildTrustBundle/v1` to pin live MCP `tools/list` BLAKE3 roots and default-deny Tier-0 `EBDP/v1` sinks.
-- **`BULKHEAD` handoff**: Consume `predicate.bulkhead_handoff` to pre-seed expected service edges, multi-tenant `shared_daemon_profile` immutability weights, and RAM-KEV symbol maps; stream `OCSF ObservedEdge` records back into `ironforge-ledger` to close async-bus and dynamic-reflection edges.
+- **`CAPLOCK` (Pillar 3 — Cross-OS L7 Capability & IFC Mesh):** Consume `predicate.caplock_handoff` from `BuildTrustBundle/v1` to pin live MCP `tools/list` BLAKE3 roots, `caisson://declassifier/<id>` C7 declassifier digests, and default-deny Tier-0 `EBDP/v1` sinks.
+- **`BULKHEAD` (Pillar 4 — Linux eBPF Host Containment Plane):** Consume `predicate.bulkhead_handoff` to pre-seed expected service edges, multi-tenant `shared_daemon_profile` immutability weights, and RAM-KEV symbol maps; stream `OCSF ObservedEdgeV1` records back into `ironforge-ledger` to close async-bus and dynamic-reflection edges.

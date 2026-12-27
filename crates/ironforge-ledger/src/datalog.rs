@@ -526,6 +526,81 @@ impl DatalogEngine {
         }
     }
 
+    /// Folds an external [`SbmManifestV1`] (e.g., `CAISSON` AST-extracted C/C++ LangSec guards
+    /// and C7 WASI declassifiers) directly into the Datalog EDB so fixed-point reachability,
+    /// stratified barrier dominance, Soufflé `.dl`/`.facts` export, and cumulative delta
+    /// evaluation treat external boundary facts identically to natively extracted code.
+    pub fn ingest_external_sbm(&mut self, external: &SbmManifestV1) -> Result<(), LedgerError> {
+        external.validate()?;
+
+        for entry in &external.entries {
+            self.entries
+                .entry(entry.id.clone())
+                .or_insert_with(|| entry.clone());
+        }
+        for barrier in &external.barriers {
+            self.barriers
+                .entry(barrier.id.clone())
+                .or_insert_with(|| barrier.clone());
+        }
+        for sink in &external.sinks {
+            self.sinks
+                .entry(sink.id.clone())
+                .or_insert_with(|| sink.clone());
+        }
+        for esc in &external.opaque_escapes {
+            self.opaque_escape_defs
+                .entry(esc.id.clone())
+                .or_insert_with(|| esc.clone());
+        }
+        if !external.clone_families.is_empty() {
+            self.load_clone_families(&external.clone_families);
+        }
+        if !external.observed_edges.is_empty() {
+            self.ingest_observed_edges(&external.observed_edges)?;
+        }
+
+        for gf in &external.guarded_flows {
+            let node_id = format!(
+                "ext_sbm::guarded::{}::{}::{}",
+                gf.entry_id, gf.barrier_id, gf.sink_id
+            );
+            match gf.source_kind {
+                FlowSourceKind::Static => {
+                    self.add_entry_handler(&gf.entry_id, &node_id);
+                    self.add_node_barrier(&node_id, &gf.barrier_id);
+                    self.add_node_sink(&node_id, &gf.sink_id);
+                }
+                FlowSourceKind::OtelRuntime => {
+                    let src_node = format!("ext_sbm::entry::{}", gf.entry_id);
+                    self.add_entry_handler(&gf.entry_id, &src_node);
+                    self.add_observed_call_edge(&src_node, &node_id);
+                    self.add_node_barrier(&node_id, &gf.barrier_id);
+                    self.add_node_sink(&node_id, &gf.sink_id);
+                }
+            }
+        }
+
+        for uf in &external.unguarded_flows {
+            match uf.source_kind {
+                FlowSourceKind::Static => {
+                    let node_id = format!("ext_sbm::unguarded::{}::{}", uf.entry_id, uf.sink_id);
+                    self.add_entry_handler(&uf.entry_id, &node_id);
+                    self.add_node_sink(&node_id, &uf.sink_id);
+                }
+                FlowSourceKind::OtelRuntime => {
+                    self.observed_direct_edges.insert((
+                        uf.entry_id.clone(),
+                        uf.sink_id.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Ingests and stitches `BULKHEAD` runtime [`ObservedEdgeV1`] telemetry into the Datalog EDB,
     /// closing async Kafka/Redis/NATS queue and dynamic-reflection static blind spots!
     ///

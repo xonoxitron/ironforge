@@ -151,6 +151,7 @@ impl LoadedConfig {
             clones,
             observed_edges,
             compromised_barriers: Vec::new(),
+            extra_sbms: Vec::new(),
             include_all_functions_in_clones: l.include_all_functions_in_clones,
         }
     }

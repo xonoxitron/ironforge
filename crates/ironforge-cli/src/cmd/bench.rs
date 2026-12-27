@@ -951,9 +951,10 @@ fn bench_sbom_cyclonedx(num_pkgs: usize, iterations: usize) -> Result<BenchSuite
     }
 
     let lock_digest = ironforge_protocol::blake3_digest(b"bench-pkggate-lock");
+    let pkg_version = env!("CARGO_PKG_VERSION");
     let warm = build_cyclonedx_from_dependencies(
         "bench-enterprise-app",
-        "0.3.0",
+        pkg_version,
         "2026-12-26T00:00:00Z",
         true,
         true,
@@ -966,7 +967,7 @@ fn bench_sbom_cyclonedx(num_pkgs: usize, iterations: usize) -> Result<BenchSuite
         let t0 = Instant::now();
         let built = build_cyclonedx_from_dependencies(
             "bench-enterprise-app",
-            "0.3.0",
+            pkg_version,
             "2026-12-26T00:00:00Z",
             true,
             true,

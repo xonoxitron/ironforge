@@ -72,6 +72,11 @@ pub struct ScanArgs {
     #[arg(long)]
     pub observed_edges: Option<PathBuf>,
 
+    /// Optional external `SBM/v1` manifest JSON file(s) (e.g., `CAISSON` AST-extracted C/C++
+    /// manifests) folded deterministically into Gate 2 Datalog & JCS digest.
+    #[arg(long = "extra-sbm")]
+    pub extra_sbms: Vec<PathBuf>,
+
     /// Path to an out-of-band `IntentSeal/v1` JSON waiver (`IRONFORGE_BOUNDARY_WAIVER`).
     #[arg(long)]
     pub waiver: Option<PathBuf>,
@@ -167,6 +172,8 @@ struct ScanOutputJson {
     clone_authz_drift_count: usize,
     opaque_escapes: usize,
     observed_edges_stitched: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    extra_sbms_merged: usize,
     fixpoint_iterations: usize,
     elapsed_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,7 +223,10 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         Vec::new()
     };
     let observed_count = observed_edges.len();
+    let extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
+    let extra_sbms_count = extra_sbms.len();
     let mut scan_opts = loaded_cfg.to_ledger_scan_options(observed_edges);
+    scan_opts.extra_sbms = extra_sbms;
     if !args.no_cache {
         scan_opts.extract.cache_dir = Some(
             args.cache_dir
@@ -580,6 +590,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         clone_authz_drift_count: report.clone_analysis.drift_findings.len(),
         opaque_escapes: report.manifest.opaque_escapes.len(),
         observed_edges_stitched: observed_count,
+        extra_sbms_merged: extra_sbms_count,
         fixpoint_iterations: report.datalog.fixpoint_iterations,
         elapsed_ms,
         souffle_dir: args
@@ -616,6 +627,10 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
     }
 
     Ok(i32::from(!output_json.passed))
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 fn load_anchor_state(path: &Path, repo_uri: Option<String>) -> Result<AnchorState> {

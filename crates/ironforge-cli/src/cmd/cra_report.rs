@@ -96,6 +96,7 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
         None,
         None,
         false,
+        &[],
     )?;
 
     let (eu_cra_report, bundle_signature_verified) = if let Some(ref bundle_path) = args.bundle {

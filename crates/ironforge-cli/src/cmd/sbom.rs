@@ -45,7 +45,7 @@ pub struct SbomArgs {
     #[arg(long)]
     pub product_name: Option<String>,
 
-    /// Override root product component version (defaults to `"0.3.0"`).
+    /// Override root product component version (defaults to current IRONFORGE CLI version).
     #[arg(long)]
     pub product_version: Option<String>,
 

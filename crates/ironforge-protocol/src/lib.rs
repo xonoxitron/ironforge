@@ -40,8 +40,8 @@ pub use crate::bundle::{
     BuildTrustBundleStatement, BulkheadHandoff, CaplockHandoff, CognitiveSlsa, DsseEnvelope,
     DsseKeyResolver, DsseSignature, EuCra2027Dossier, ExpectedServiceEdge, KevSymbolEntry,
     ProofLockRef, SharedDaemonProfile, StaticDsseKeyResolver, Subject, VerifiedBundle,
-    AGENT_CHECKSUM_DOMAIN_SEP, BUILD_TRUST_BUNDLE_PREDICATE_V1, DSSE_IN_TOTO_PAYLOAD_TYPE,
-    IN_TOTO_STATEMENT_V1,
+    AGENT_CHECKSUM_DOMAIN_SEP, BUILD_TRUST_BUNDLE_PREDICATE_V1, CAISSON_DECLASSIFIER_URI_PREFIX,
+    DSSE_IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1,
 };
 pub use crate::config::{
     CleanroomConfigSection, IronforgeConfig, LedgerClonesConfigSection, LedgerConfigSection,
@@ -87,7 +87,8 @@ pub use crate::sbm::{
     ObservedEdgeV1, ObservedSinkKind, SbmBarrier, SbmCloneFamily, SbmEntry, SbmGuardedFlow,
     SbmManifestV1, SbmOpaqueEscape, SbmSink, SbmUnguardedFlow, SinkTier,
     OCSF_CLASS_DETECTION_FINDING, OCSF_CLASS_NETWORK_ACTIVITY, OCSF_CLASS_PROCESS_ACTIVITY,
-    OCSF_OBSERVED_EDGE_SCHEMA_V1, OCSF_VERSION_V1_3_0, SBM_SCHEMA_V1,
+    OCSF_OBSERVED_EDGE_SCHEMA_V1, OCSF_VERSION_V1_3_0, SBM_BARRIER_CAISSON_C7_DECLASSIFIER,
+    SBM_BARRIER_CAISSON_LANGSEC_GUARD, SBM_SCHEMA_V1,
 };
 
 /// Re-exported `IntentSeal/v1` schema identifier from [`intentseal_verify`].
@@ -1442,5 +1443,221 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: IronforgeConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn caisson_declassifier_pin_helper_commits_to_mcp_root_and_preserves_golden_bundle() {
+        let mut stmt = golden_bundle_statement();
+        // Omitting CAISSON declassifiers keeps GOLDEN_BUNDLE_JCS 100% byte-identical.
+        assert_eq!(
+            canonicalize_jcs(&stmt).expect("golden jcs"),
+            GOLDEN_BUNDLE_JCS
+        );
+        assert_eq!(
+            stmt.predicate
+                .caplock_handoff
+                .caisson_declassifier_pins()
+                .count(),
+            0
+        );
+
+        let wasm_digest = blake3_digest(b"caisson-c7-zero-import-wasi-declassifier");
+        let pin_uri = stmt
+            .predicate
+            .caplock_handoff
+            .insert_caisson_declassifier_pin("json-c7-v1.0", &wasm_digest)
+            .expect("insert caisson declassifier pin");
+        assert_eq!(pin_uri, "caisson://declassifier/json-c7-v1.0");
+        assert_eq!(
+            stmt.predicate
+                .caplock_handoff
+                .pinned_mcp_manifests
+                .get(&pin_uri)
+                .map(String::as_str),
+            Some(wasm_digest.as_str())
+        );
+        let pins: Vec<(&str, &str)> = stmt
+            .predicate
+            .caplock_handoff
+            .caisson_declassifier_pins()
+            .collect();
+        assert_eq!(pins, vec![("json-c7-v1.0", wasm_digest.as_str())]);
+
+        // Pin rolls cleanly into mcp_root, agent_checksum, and DSSE sign/verify!
+        let new_mcp_root =
+            compute_mcp_root(&stmt.predicate.caplock_handoff.pinned_mcp_manifests).expect("mcp");
+        assert_ne!(new_mcp_root, GOLDEN_MCP_ROOT);
+        let model_id = &stmt.predicate.cognitive_slsa.allowed_model_digests[0];
+        let new_checksum = compute_agent_checksum(&stmt, model_id).expect("checksum");
+        assert_ne!(new_checksum, GOLDEN_AGENT_CHECKSUM);
+
+        let sk = SigningKey::from_bytes(&[0x33; 32]);
+        let env = sign_bundle_dsse(&stmt, &sk).expect("sign");
+        let mut resolver = StaticDsseKeyResolver::new();
+        resolver.insert_verifying_key(sk.verifying_key().to_bytes());
+        let verified = verify_bundle_dsse(&env, &resolver).expect("verify");
+        assert_eq!(verified.statement, stmt);
+
+        // Reject invalid declassifier IDs and invalid BLAKE3 digests.
+        let too_long = "a".repeat(129);
+        for bad_id in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a..b",
+            "foo/bar",
+            "bad id",
+            "bad:id",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    stmt.predicate
+                        .caplock_handoff
+                        .insert_caisson_declassifier_pin(bad_id, &wasm_digest),
+                    Err(ProtocolError::InvalidCaissonDeclassifierId { .. })
+                ),
+                "expected InvalidCaissonDeclassifierId for `{bad_id}`"
+            );
+        }
+        for bad_digest in [
+            "",
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "blake3:short",
+            "blake3:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(
+                matches!(
+                    stmt.predicate
+                        .caplock_handoff
+                        .insert_caisson_declassifier_pin("valid-id", bad_digest),
+                    Err(ProtocolError::InvalidDigestFormat { .. })
+                ),
+                "expected InvalidDigestFormat for `{bad_digest}`"
+            );
+        }
+    }
+
+    #[test]
+    fn sbm_manifest_merge_external_sbm_is_deterministic_idempotent_and_fail_closed() {
+        let mut base = SbmManifestV1::new("1111111111111111111111111111111111111111");
+        base.entries.push(SbmEntry {
+            id: "entry::api::refund".to_string(),
+            trust_zone: "EXTERNAL_OR_MCP".to_string(),
+            route: "POST /v2/refund".to_string(),
+            file: "src/refund.rs".to_string(),
+        });
+        base.barriers.push(SbmBarrier {
+            id: "barrier::api::admin".to_string(),
+            kind: "AUTHZ_MIDDLEWARE".to_string(),
+            ast_digest: blake3_digest(b"admin"),
+            policy_digest: blake3_digest(b"policy"),
+        });
+        base.sinks.push(SbmSink {
+            id: "sink::api::ledger".to_string(),
+            tier: SinkTier::Tier0Billing,
+            resource: "billing:ledger:mutate".to_string(),
+            iac_arn: String::new(),
+        });
+        base.guarded_flows.push(SbmGuardedFlow {
+            entry_id: "entry::api::refund".to_string(),
+            barrier_id: "barrier::api::admin".to_string(),
+            sink_id: "sink::api::ledger".to_string(),
+            source_kind: FlowSourceKind::Static,
+        });
+
+        let mut caisson_ext = SbmManifestV1::new("2222222222222222222222222222222222222222");
+        caisson_ext.entries.push(SbmEntry {
+            id: "entry::caisson::c_parser".to_string(),
+            trust_zone: "EXTERNAL_OR_MCP".to_string(),
+            route: "WASI caisson_parse_json".to_string(),
+            file: "guards/c7_json.cpp".to_string(),
+        });
+        caisson_ext.barriers.push(SbmBarrier {
+            id: "barrier::caisson::c7_json".to_string(),
+            kind: SBM_BARRIER_CAISSON_C7_DECLASSIFIER.to_string(),
+            ast_digest: blake3_digest(b"c7-ast"),
+            policy_digest: blake3_digest(b"c7-facts"),
+        });
+        caisson_ext.barriers.push(SbmBarrier {
+            id: "barrier::caisson::http_guard".to_string(),
+            kind: SBM_BARRIER_CAISSON_LANGSEC_GUARD.to_string(),
+            ast_digest: blake3_digest(b"guard-ast"),
+            policy_digest: blake3_digest(b"guard-facts"),
+        });
+        caisson_ext.sinks.push(SbmSink {
+            id: "sink::caisson::upstream_json".to_string(),
+            tier: SinkTier::Tier1Standard,
+            resource: "wasi:emit:canonical_json".to_string(),
+            iac_arn: String::new(),
+        });
+        caisson_ext.guarded_flows.push(SbmGuardedFlow {
+            entry_id: "entry::caisson::c_parser".to_string(),
+            barrier_id: "barrier::caisson::c7_json".to_string(),
+            sink_id: "sink::caisson::upstream_json".to_string(),
+            source_kind: FlowSourceKind::Static,
+        });
+
+        let mut m1 = base.clone();
+        m1.merge_external_sbm(&caisson_ext).expect("merge");
+        let d1 = m1.compute_digest().expect("digest 1");
+        assert_eq!(m1.entries.len(), 2);
+        assert_eq!(m1.barriers.len(), 3);
+        assert_eq!(m1.sinks.len(), 2);
+        assert_eq!(m1.guarded_flows.len(), 2);
+        assert_eq!(m1.commit_sha, "1111111111111111111111111111111111111111");
+
+        // Idempotence: merging identical manifest again yields identical JCS digest.
+        m1.merge_external_sbm(&caisson_ext).expect("re-merge");
+        assert_eq!(m1.compute_digest().expect("digest 1b"), d1);
+
+        // Order-independence: reversing vectors in external yields bit-identical JCS & digest.
+        let mut reversed_ext = caisson_ext.clone();
+        reversed_ext.barriers.reverse();
+        let mut m2 = base.clone();
+        m2.merge_external_sbm(&reversed_ext)
+            .expect("merge reversed");
+        assert_eq!(m2.compute_digest().expect("digest 2"), d1);
+        assert_eq!(
+            m2.to_canonical_jcs().expect("jcs 2"),
+            m1.to_canonical_jcs().expect("jcs 1")
+        );
+
+        // Stratified fail-closed pruning: adding an unguarded bypass for an existing guarded
+        // `(entry_id, sink_id)` prunes the shadowed guarded flow!
+        let mut bypass_ext = SbmManifestV1::new("3333333333333333333333333333333333333333");
+        bypass_ext.unguarded_flows.push(SbmUnguardedFlow {
+            entry_id: "entry::api::refund".to_string(),
+            sink_id: "sink::api::ledger".to_string(),
+            source_kind: FlowSourceKind::Static,
+        });
+        m1.merge_external_sbm(&bypass_ext).expect("merge bypass");
+        assert!(m1
+            .unguarded_flows
+            .iter()
+            .any(|f| f.entry_id == "entry::api::refund" && f.sink_id == "sink::api::ledger"));
+        assert!(!m1
+            .guarded_flows
+            .iter()
+            .any(|f| f.entry_id == "entry::api::refund" && f.sink_id == "sink::api::ledger"));
+
+        // Invalid schema or empty IDs rejected atomically without mutating `self`.
+        let before = m1.clone();
+        let mut bad_schema = caisson_ext.clone();
+        bad_schema.schema = "ironforge.sbm/v0".to_string();
+        assert!(matches!(
+            m1.merge_external_sbm(&bad_schema),
+            Err(ProtocolError::InvalidSchema { .. })
+        ));
+        assert_eq!(m1, before);
+
+        let mut empty_id = caisson_ext;
+        empty_id.barriers[0].id = "   ".to_string();
+        assert!(matches!(
+            m1.merge_external_sbm(&empty_id),
+            Err(ProtocolError::InvalidSbm(_))
+        ));
+        assert_eq!(m1, before);
     }
 }

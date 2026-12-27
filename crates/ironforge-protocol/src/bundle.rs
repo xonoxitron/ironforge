@@ -28,6 +28,10 @@ pub const DSSE_IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 /// NUL-terminated domain separator used to derive deterministic `CAPLOCK` `agent_checksum`.
 pub const AGENT_CHECKSUM_DOMAIN_SEP: &[u8] = b"caplock.checksum.v1\0";
 
+/// Canonical URI prefix for `CAISSON`-compiled C7 zero-import WASI declassifiers pinned inside
+/// [`CaplockHandoff::pinned_mcp_manifests`] (rolls seamlessly into `mcp_root` and `agent_checksum`).
+pub const CAISSON_DECLASSIFIER_URI_PREFIX: &str = "caisson://declassifier/";
+
 /// Top-level `in-toto` Statement v1 envelope for `BuildTrustBundle/v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildTrustBundleStatement {
@@ -88,12 +92,62 @@ pub struct CognitiveSlsa {
 /// `IRONFORGE` → `CAPLOCK` handoff pinning MCP manifests, Tier-0 sinks, and `IntentSeal` refs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaplockHandoff {
-    /// Deterministic map of MCP server URI to `tools/list` BLAKE3 Merkle root.
+    /// Deterministic map of MCP server URI (or `caisson://declassifier/<id>`) to BLAKE3 digest.
     pub pinned_mcp_manifests: BTreeMap<String, String>,
     /// Tier-0 mutating sinks requiring single-use `EBDP/v1` permits.
     pub tier0_ebdp_sinks: Vec<String>,
     /// Transparency log references (e.g., `"rekor://491827341"`) for ratified `IntentSeal/v1` waivers.
     pub intentseal_refs: Vec<String>,
+}
+
+impl CaplockHandoff {
+    /// Validates and pins a `CAISSON`-compiled C7 WASI declassifier `.wasm` BLAKE3 digest under
+    /// `"caisson://declassifier/<declassifier_id>"` inside [`Self::pinned_mcp_manifests`].
+    ///
+    /// Because `pinned_mcp_manifests` commits directly into [`compute_mcp_root`] and
+    /// [`compute_agent_checksum`], pinning a C7 declassifier cryptographically binds it inside
+    /// `BuildTrustBundle/v1` without altering the wire schema or existing golden vectors when
+    /// omitted.
+    pub fn insert_caisson_declassifier_pin(
+        &mut self,
+        declassifier_id: &str,
+        wasm_blake3: &str,
+    ) -> Result<String, ProtocolError> {
+        let id = declassifier_id.trim();
+        if id.is_empty()
+            || id.len() > 128
+            || id == "."
+            || id == ".."
+            || id.contains("..")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(ProtocolError::InvalidCaissonDeclassifierId {
+                declassifier_id: declassifier_id.to_string(),
+            });
+        }
+        let digest = wasm_blake3.trim();
+        if !is_valid_prefixed_digest(digest, BLAKE3_PREFIX) {
+            return Err(ProtocolError::InvalidDigestFormat {
+                field: "caplock_handoff.pinned_mcp_manifests[caisson://declassifier/<id>]",
+                value: wasm_blake3.to_string(),
+            });
+        }
+        let uri = format!("{CAISSON_DECLASSIFIER_URI_PREFIX}{id}");
+        self.pinned_mcp_manifests
+            .insert(uri.clone(), digest.to_string());
+        Ok(uri)
+    }
+
+    /// Iterates over all `CAISSON` C7 declassifier `(declassifier_id, wasm_blake3)` entries
+    /// pinned inside [`Self::pinned_mcp_manifests`].
+    pub fn caisson_declassifier_pins(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pinned_mcp_manifests.iter().filter_map(|(k, v)| {
+            k.strip_prefix(CAISSON_DECLASSIFIER_URI_PREFIX)
+                .map(|id| (id, v.as_str()))
+        })
+    }
 }
 
 /// Multi-tenant shared daemon profile preventing collateral min-cut self-DoS inside `BULKHEAD`.

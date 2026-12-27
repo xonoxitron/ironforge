@@ -1,5 +1,7 @@
 //! Security-Boundary Manifest (`SBM/v1`) and OCSF `ObservedEdge` (`ocsf.bulkhead.observed_edge/v1`)
-//! wire schemas shared between `BULKHEAD` and `IRONFORGE` Gate 2 (`ironforge-ledger`).
+//! wire schemas shared between `BULKHEAD`, `CAISSON`, and `IRONFORGE` Gate 2 (`ironforge-ledger`).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use intentseal_verify::canonicalize_jcs;
 use serde::{Deserialize, Serialize};
@@ -9,6 +11,12 @@ use crate::error::ProtocolError;
 
 /// Canonical schema identifier for `SBM/v1` (Security-Boundary Manifest).
 pub const SBM_SCHEMA_V1: &str = "ironforge.sbm/v1";
+
+/// Canonical `SBM/v1` barrier kind emitted by `CAISSON` for compiled LangSec edge guards.
+pub const SBM_BARRIER_CAISSON_LANGSEC_GUARD: &str = "CAISSON_LANGSEC_GUARD";
+
+/// Canonical `SBM/v1` barrier kind emitted by `CAISSON` for C7 zero-import WASI declassifiers.
+pub const SBM_BARRIER_CAISSON_C7_DECLASSIFIER: &str = "CAISSON_C7_DECLASSIFIER";
 
 /// Canonical schema identifier for `BULKHEAD` → `IRONFORGE` OCSF `ObservedEdge` telemetry.
 pub const OCSF_OBSERVED_EDGE_SCHEMA_V1: &str = "ocsf.bulkhead.observed_edge/v1";
@@ -194,7 +202,7 @@ pub fn encode_observed_edges_ndjson(edges: &[ObservedEdge]) -> Result<String, Pr
 }
 
 /// Provenance source of a flow edge inside `SBM/v1` and Soufflé Datalog relations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FlowSourceKind {
     /// Statically extracted from source AST, OpenAPI/GraphQL/MCP, or IaC manifests.
     #[serde(rename = "static")]
@@ -394,5 +402,193 @@ impl SbmManifestV1 {
     pub fn compute_digest(&self) -> Result<String, ProtocolError> {
         let jcs = self.to_canonical_jcs()?;
         Ok(blake3_digest(jcs.as_bytes()))
+    }
+
+    /// Validates canonical `SBM/v1` schema invariants, non-empty record identifiers, and any
+    /// embedded [`ObservedEdge`] records.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.schema != SBM_SCHEMA_V1 {
+            return Err(ProtocolError::InvalidSchema {
+                expected: SBM_SCHEMA_V1,
+                actual: self.schema.clone(),
+            });
+        }
+        if self.entries.iter().any(|e| e.id.trim().is_empty()) {
+            return Err(ProtocolError::InvalidSbm("entries[].id must be non-empty"));
+        }
+        if self.barriers.iter().any(|b| b.id.trim().is_empty()) {
+            return Err(ProtocolError::InvalidSbm("barriers[].id must be non-empty"));
+        }
+        if self.sinks.iter().any(|s| s.id.trim().is_empty()) {
+            return Err(ProtocolError::InvalidSbm("sinks[].id must be non-empty"));
+        }
+        if self.guarded_flows.iter().any(|f| {
+            f.entry_id.trim().is_empty()
+                || f.barrier_id.trim().is_empty()
+                || f.sink_id.trim().is_empty()
+        }) {
+            return Err(ProtocolError::InvalidSbm(
+                "guarded_flows[] requires non-empty entry_id, barrier_id, and sink_id",
+            ));
+        }
+        if self
+            .unguarded_flows
+            .iter()
+            .any(|f| f.entry_id.trim().is_empty() || f.sink_id.trim().is_empty())
+        {
+            return Err(ProtocolError::InvalidSbm(
+                "unguarded_flows[] requires non-empty entry_id and sink_id",
+            ));
+        }
+        if self
+            .opaque_escapes
+            .iter()
+            .any(|esc| esc.id.trim().is_empty())
+        {
+            return Err(ProtocolError::InvalidSbm(
+                "opaque_escapes[].id must be non-empty",
+            ));
+        }
+        for edge in &self.observed_edges {
+            edge.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Deterministically merges an external [`SbmManifestV1`] (for example, a `CAISSON`
+    /// AST-extracted C/C++ LangSec or C7 declassifier manifest) into `self`.
+    ///
+    /// Validates both manifests atomically before mutating `self`, deduplicates and canonically
+    /// sorts every relation in exact `DatalogEngine::materialize_manifest` order, and preserves
+    /// fail-closed stratified negation by pruning any `guarded_flows` entry shadowed by an
+    /// `unguarded_flows` path on the same `(entry_id, sink_id)` pair.
+    pub fn merge_external_sbm(&mut self, external: &Self) -> Result<(), ProtocolError> {
+        self.validate()?;
+        external.validate()?;
+
+        let mut entries_map: BTreeMap<String, SbmEntry> = BTreeMap::new();
+        for e in self.entries.iter().chain(external.entries.iter()) {
+            entries_map.entry(e.id.clone()).or_insert_with(|| e.clone());
+        }
+
+        let mut barriers_map: BTreeMap<String, SbmBarrier> = BTreeMap::new();
+        for b in self.barriers.iter().chain(external.barriers.iter()) {
+            barriers_map
+                .entry(b.id.clone())
+                .or_insert_with(|| b.clone());
+        }
+
+        let mut sinks_map: BTreeMap<String, SbmSink> = BTreeMap::new();
+        for s in self.sinks.iter().chain(external.sinks.iter()) {
+            sinks_map.entry(s.id.clone()).or_insert_with(|| s.clone());
+        }
+
+        let mut unguarded_set: BTreeSet<(String, String, FlowSourceKind)> = BTreeSet::new();
+        let mut unguarded_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        for uf in self
+            .unguarded_flows
+            .iter()
+            .chain(external.unguarded_flows.iter())
+        {
+            unguarded_pairs.insert((uf.entry_id.clone(), uf.sink_id.clone()));
+            unguarded_set.insert((uf.entry_id.clone(), uf.sink_id.clone(), uf.source_kind));
+        }
+
+        let mut guarded_set: BTreeSet<(String, String, String, FlowSourceKind)> = BTreeSet::new();
+        for gf in self
+            .guarded_flows
+            .iter()
+            .chain(external.guarded_flows.iter())
+        {
+            if !unguarded_pairs.contains(&(gf.entry_id.clone(), gf.sink_id.clone())) {
+                guarded_set.insert((
+                    gf.entry_id.clone(),
+                    gf.barrier_id.clone(),
+                    gf.sink_id.clone(),
+                    gf.source_kind,
+                ));
+            }
+        }
+
+        let mut clone_set: BTreeSet<(String, String, bool)> = BTreeSet::new();
+        for cf in self
+            .clone_families
+            .iter()
+            .chain(external.clone_families.iter())
+        {
+            clone_set.insert((cf.fn_id.clone(), cf.family_hash.clone(), cf.has_barrier));
+        }
+
+        let mut escapes_map: BTreeMap<String, SbmOpaqueEscape> = BTreeMap::new();
+        for esc in self
+            .opaque_escapes
+            .iter()
+            .chain(external.opaque_escapes.iter())
+        {
+            escapes_map
+                .entry(esc.id.clone())
+                .or_insert_with(|| esc.clone());
+        }
+
+        let mut merged_edges: Vec<ObservedEdge> = Vec::with_capacity(
+            self.observed_edges
+                .len()
+                .saturating_add(external.observed_edges.len()),
+        );
+        for edge in self
+            .observed_edges
+            .iter()
+            .chain(external.observed_edges.iter())
+        {
+            if !merged_edges.contains(edge) {
+                merged_edges.push(edge.clone());
+            }
+        }
+        merged_edges.sort_by(|a, b| {
+            a.trace_id
+                .cmp(&b.trace_id)
+                .then_with(|| a.source_proc.cmp(&b.source_proc))
+                .then_with(|| a.sink_uri.cmp(&b.sink_uri))
+                .then_with(|| a.observed_at_ms.cmp(&b.observed_at_ms))
+                .then_with(|| a.source_entry_hint.cmp(&b.source_entry_hint))
+                .then_with(|| a.count.cmp(&b.count))
+        });
+
+        if self.commit_sha.trim().is_empty() && !external.commit_sha.trim().is_empty() {
+            self.commit_sha = external.commit_sha.clone();
+        }
+        self.entries = entries_map.into_values().collect();
+        self.barriers = barriers_map.into_values().collect();
+        self.sinks = sinks_map.into_values().collect();
+        self.unguarded_flows = unguarded_set
+            .into_iter()
+            .map(|(entry_id, sink_id, source_kind)| SbmUnguardedFlow {
+                entry_id,
+                sink_id,
+                source_kind,
+            })
+            .collect();
+        self.guarded_flows = guarded_set
+            .into_iter()
+            .map(
+                |(entry_id, barrier_id, sink_id, source_kind)| SbmGuardedFlow {
+                    entry_id,
+                    barrier_id,
+                    sink_id,
+                    source_kind,
+                },
+            )
+            .collect();
+        self.clone_families = clone_set
+            .into_iter()
+            .map(|(fn_id, family_hash, has_barrier)| SbmCloneFamily {
+                fn_id,
+                family_hash,
+                has_barrier,
+            })
+            .collect();
+        self.opaque_escapes = escapes_map.into_values().collect();
+        self.observed_edges = merged_edges;
+        Ok(())
     }
 }

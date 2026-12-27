@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -22,11 +22,11 @@ categories = ["development-tools", "cryptography", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.3.0", default-features = false }
-ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.3.0" }
-ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.3.0" }
-ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.3.0" }
-ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.3.0" }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.4.0", default-features = false }
+ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.4.0" }
+ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.4.0" }
+ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.4.0" }
+ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.4.0" }
 
 # Core Serialization & RFC 8785 JCS (no_std + alloc compatible by default)
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

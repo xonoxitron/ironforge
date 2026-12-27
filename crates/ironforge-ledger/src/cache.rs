@@ -647,6 +647,8 @@ struct CanonicalScanOpts<'a> {
     clones_guarded_pct: u8,
     observed_edges: &'a [ObservedEdgeV1],
     compromised_barriers: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_sbm_digests: Vec<String>,
     include_all_functions_in_clones: bool,
 }
 
@@ -659,6 +661,17 @@ fn compute_scan_options_hash(options: &LedgerScanOptions, commit_sha: &str) -> [
     compromised.sort_unstable();
     compromised.dedup();
 
+    let mut extra_sbm_digests: Vec<String> = options
+        .extra_sbms
+        .iter()
+        .map(|sbm| {
+            sbm.compute_digest()
+                .unwrap_or_else(|_| format!("invalid:{}", sbm.schema))
+        })
+        .collect();
+    extra_sbm_digests.sort_unstable();
+    extra_sbm_digests.dedup();
+
     let canonical = CanonicalScanOpts {
         commit_sha,
         clones_shingle_size: options.clones.shingle_size,
@@ -668,6 +681,7 @@ fn compute_scan_options_hash(options: &LedgerScanOptions, commit_sha: &str) -> [
         clones_guarded_pct: options.clones.guarded_threshold_pct,
         observed_edges: &options.observed_edges,
         compromised_barriers: compromised,
+        extra_sbm_digests,
         include_all_functions_in_clones: options.include_all_functions_in_clones,
     };
     let mut hasher = blake3::Hasher::new();

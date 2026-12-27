@@ -2052,3 +2052,303 @@ fn spec_authority_enforces_clock_expiry_and_relying_party_origin() {
         Err(ProofLockError::IntentSeal(_))
     ));
 }
+
+#[test]
+fn caisson_dual_lineage_formal_certificate_accepted_and_invalid_formats_rejected() {
+    assert!(ironforge_prooflock::ALLOWED_FORMAL_CERT_FORMATS.contains(&"caisson-dual-lineage-v1"));
+
+    let cert_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let lock_sk = SigningKey::from_bytes(&[0x78; 32]);
+    let mut cert_keys = TrustedKeyStore::new();
+    cert_keys.insert_verifying_key(cert_sk.verifying_key().to_bytes());
+    let mut lock_keys = TrustedKeyStore::new();
+    lock_keys.insert_verifying_key(lock_sk.verifying_key().to_bytes());
+
+    let pinned_caisson = blake3_digest(b"caisson-foundry-v0.1.0-dual-lineage");
+    let mut allowed_verifiers = BTreeSet::new();
+    allowed_verifiers.insert(pinned_caisson.clone());
+
+    let mut cert = FormalCertificateV1 {
+        schema: FORMAL_CERT_SCHEMA_V1.to_string(),
+        target_id: "caisson::c7::json_declassifier".to_string(),
+        target_ast_digest: blake3_digest(b"caisson-cpp23-safe-dialect-ast"),
+        tier: ProofTier::Tier2OptionalPluginAutoverus,
+        certificate_format: "caisson-dual-lineage-v1".to_string(),
+        proof_hash: blake3_digest(b"ftlc-facts-plus-clang-wasi-0bit-parity"),
+        verifier_name: "caisson-dual-lineage".to_string(),
+        verifier_version_digest: pinned_caisson,
+        spec_origin: SpecOrigin {
+            kind: SpecOriginKind::IntentSealHumanSpec,
+            spec_digest: blake3_digest(b"human-quorum-langsec-grammar"),
+            intentseal_rekor_uuid: Some("rekor://logIndex/901234567".to_string()),
+        },
+        precondition_shims_emitted: false,
+        offline_check_ms: 11,
+        verifier_key_id: None,
+        sig: None,
+    };
+    cert.sign(&cert_sk).expect("sign caisson cert");
+
+    let cert_digest = cert
+        .verify(Some(&cert_keys), Some(&allowed_verifiers))
+        .expect("caisson-dual-lineage-v1 certificate must verify");
+    assert!(cert_digest.starts_with("blake3:"));
+
+    let mut builder = ProofLockBuilder::new("cafebabe00112233445566778899aabbccddeeff");
+    builder
+        .add_formal_certificate(&cert, Some(&cert_keys), Some(&allowed_verifiers))
+        .expect("add caisson cert");
+    let proof_lock = builder.build().expect("build proof.lock");
+    verify_proof_lock_with_certificates(
+        &proof_lock,
+        std::slice::from_ref(&cert),
+        Some(&cert_keys),
+        Some(&allowed_verifiers),
+    )
+    .expect("cross-verify proof.lock with caisson certificate");
+
+    let signed_lock = sign_proof_lock(&proof_lock, &lock_sk).expect("sign proof.lock");
+    let verified_lock =
+        verify_signed_proof_lock(&signed_lock, &lock_keys).expect("verify signed proof.lock");
+    assert_eq!(verified_lock.tier2_entry_count, 1);
+    assert!(verified_lock.proof_lock_ref.verified);
+
+    // Unsupported formats must be rejected by both FormalCertificateV1::verify and verify_proof_lock.
+    for bad_fmt in [
+        "",
+        "caisson-dual-lineage-v0",
+        "caisson-dual-lineage-v2",
+        "caisson-unverified",
+    ] {
+        let mut bad_cert = cert.clone();
+        bad_cert.certificate_format = bad_fmt.to_string();
+        assert!(
+            matches!(
+                bad_cert.verify(None, None),
+                Err(ProofLockError::InvalidFormalCertificate { .. })
+            ),
+            "expected InvalidFormalCertificate for `{bad_fmt}`"
+        );
+
+        let mut bad_lock = proof_lock.clone();
+        bad_lock.entries[0].certificate_format = Some(bad_fmt.to_string());
+        assert!(
+            verify_proof_lock(&bad_lock).is_err(),
+            "expected verify_proof_lock error for `{bad_fmt}`"
+        );
+    }
+
+    // AI-authored spec origin on a CAISSON cert is STILL unconditionally forbidden!
+    let mut ai_cert = cert;
+    ai_cert.spec_origin.kind = SpecOriginKind::AiAuthored;
+    assert!(matches!(
+        ai_cert.verify(None, None),
+        Err(ProofLockError::ForbiddenAiAuthoredSpec { .. })
+    ));
+}
+
+#[test]
+fn boresight_cti_pack_v1_signed_ingestion_and_no_ai_spec_enforcement() {
+    let operator_sk = SigningKey::from_bytes(&[0x88; 32]);
+    let mut roots = SpecTrustRoots::new();
+    roots
+        .cti_publisher_keys
+        .insert_verifying_key(operator_sk.verifying_key().to_bytes());
+
+    // Canonical BORESIGHT `xonoxitron.ironforge.cti-pack.v1` exported offline and signed by operator.
+    let boresight_export = serde_json::json!({
+        "schema": "xonoxitron.ironforge.cti-pack.v1",
+        "source_engine": "boresight/0.6.0",
+        "pack_id": "boresight-ssrf-imds-2026-01",
+        "corpus_kind": "SIGNED_CTI_PROPERTY_PACK",
+        "source_uri": "boresight://cti-pack/ssrf-imds-v1",
+        "cve_ids": ["CVE-2026-41022"],
+        "cwe_ids": ["CWE-918"],
+        "property_class_hint": "UrlHostAllowlist",
+        "bypass_vectors": [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://api.service.example@169.254.169.254/"
+        ],
+        "owasp_wstg_checks": ["WSTG-INPV-19"]
+    });
+    let canonical_spec_jcs =
+        ironforge_protocol::canonicalize_jcs_value(&boresight_export).expect("jcs");
+    let spec_bytes = canonical_spec_jcs.as_bytes();
+    let spec_digest = blake3_digest(spec_bytes);
+
+    let mut pack = SignedCtiPack {
+        pack_id: "boresight-ssrf-imds-2026-01".to_string(),
+        corpus_kind: CtiCorpusKind::SignedCtiPropertyPack,
+        source_uri: "boresight://cti-pack/ssrf-imds-v1".to_string(),
+        cve_ids: vec!["CVE-2026-41022".to_string()],
+        publisher_key_id: String::new(),
+        spec_digest: spec_digest.clone(),
+        issued_at_unix: 1_798_234_800,
+        sig: String::new(),
+    };
+    pack.sign(&operator_sk).expect("operator signs cti pack");
+
+    // Wire JSON round-trip of SignedCtiPack.
+    let pack_json = serde_json::to_string(&pack).expect("serialize pack");
+    let parsed_pack: SignedCtiPack = serde_json::from_str(&pack_json).expect("deserialize pack");
+    assert_eq!(parsed_pack, pack);
+
+    let policy = SpecAuthorityPolicy {
+        now_unix_sec: Some(1_798_235_000),
+        ..SpecAuthorityPolicy::default()
+    };
+    let verified = verify_spec_authority(
+        "egress::validate_url_host",
+        spec_bytes,
+        &SpecAuthoritySubmission::SignedCtiCorpus {
+            pack: parsed_pack.clone(),
+        },
+        &roots,
+        &policy,
+    )
+    .expect("signed BORESIGHT CTI pack must verify under NO_AI_AUTHORED_SPECS");
+    assert_eq!(verified.root_kind, AuthorizedSpecRootKind::SignedCtiCorpus);
+    assert_eq!(
+        verified.spec_origin.kind,
+        SpecOriginKind::SignedCtiPropertyPack
+    );
+    assert_eq!(verified.spec_origin.spec_digest, spec_digest);
+    assert!(verified
+        .authority_summary
+        .contains("boresight://cti-pack/ssrf-imds-v1"));
+
+    // Also verify CISA_KEV corpus kind from BORESIGHT (`boresight://cve/CVE-2024-2961`).
+    let mut kev_pack = SignedCtiPack {
+        pack_id: "boresight-kev-cve-2024-2961".to_string(),
+        corpus_kind: CtiCorpusKind::CisaKev,
+        source_uri: "boresight://cve/CVE-2024-2961".to_string(),
+        cve_ids: vec!["CVE-2024-2961".to_string()],
+        publisher_key_id: String::new(),
+        spec_digest: spec_digest.clone(),
+        issued_at_unix: 1_798_234_800,
+        sig: String::new(),
+    };
+    kev_pack.sign(&operator_sk).expect("sign kev pack");
+    verify_spec_authority(
+        "egress::validate_url_host",
+        spec_bytes,
+        &SpecAuthoritySubmission::SignedCtiCorpus { pack: kev_pack },
+        &roots,
+        &policy,
+    )
+    .expect("BORESIGHT CISA_KEV CTI pack must verify");
+
+    // End-to-end: bind verified BORESIGHT CTI pack into a signed ProofLockV1!
+    let oracle = MutantOracle::new(MutantOracleConfig {
+        mutation_count: 60,
+        ..MutantOracleConfig::default()
+    })
+    .expect("oracle");
+    let baseline = FnPatchTarget::new(|_| TargetOutcome::accepted("ssrf vulnerable"));
+    let fixed = FnPatchTarget::new(canonical_url_host_allowlist_validator);
+    let mutant_rep = oracle
+        .verify_patch(
+            "egress::validate_url_host",
+            PropertyClass::UrlHostAllowlist,
+            "http://169.254.169.254/latest/meta-data/",
+            &["https://api.service.example/v1/health"],
+            &baseline,
+            &fixed,
+        )
+        .expect("mutant oracle");
+    let vacuity_rep = verify_mutant_oracle_non_vacuous(
+        &oracle,
+        "egress::validate_url_host",
+        &PropertyClass::UrlHostAllowlist,
+        "http://169.254.169.254/latest/meta-data/",
+        &["https://api.service.example/v1/health"],
+        &baseline,
+        &fixed,
+    );
+    let magic_rep = audit_patch_diff("+let ok = true;\n", &[], &MagicAuditConfig::default());
+    let mut builder = ProofLockBuilder::new("0123456789abcdef0123456789abcdef01234567");
+    builder
+        .add_tier1_entry(
+            "egress::validate_url_host",
+            blake3_digest(b"ast::validate_url_host"),
+            &verified,
+            &magic_rep,
+            &mutant_rep,
+            &vacuity_rep,
+        )
+        .expect("add tier1 entry from BORESIGHT CTI pack");
+    let lock = builder.build().expect("build proof.lock");
+    let signed_lock = sign_proof_lock(&lock, &operator_sk).expect("sign proof.lock");
+    let verified_lock =
+        verify_signed_proof_lock(&signed_lock, &roots.cti_publisher_keys).expect("verify lock");
+    assert_eq!(verified_lock.tier1_entry_count, 1);
+
+    // Negative 1: Unsigned BORESIGHT pack is unconditionally rejected.
+    let mut unsigned_pack = parsed_pack.clone();
+    unsigned_pack.sig.clear();
+    assert!(verify_spec_authority(
+        "egress::validate_url_host",
+        spec_bytes,
+        &SpecAuthoritySubmission::SignedCtiCorpus {
+            pack: unsigned_pack
+        },
+        &roots,
+        &policy,
+    )
+    .is_err());
+
+    // Negative 2: 1-byte tampered BORESIGHT payload fails digest verification.
+    let mut tampered_bytes = spec_bytes.to_vec();
+    tampered_bytes.push(b' ');
+    assert!(matches!(
+        verify_spec_authority(
+            "egress::validate_url_host",
+            &tampered_bytes,
+            &SpecAuthoritySubmission::SignedCtiCorpus {
+                pack: parsed_pack.clone()
+            },
+            &roots,
+            &policy,
+        ),
+        Err(ProofLockError::SpecDigestMismatch { .. })
+    ));
+
+    // Negative 3: Untrusted publisher key is rejected.
+    assert!(verify_spec_authority(
+        "egress::validate_url_host",
+        spec_bytes,
+        &SpecAuthoritySubmission::SignedCtiCorpus { pack: parsed_pack },
+        &SpecTrustRoots::new(),
+        &policy,
+    )
+    .is_err());
+
+    // Negative 4: AI-authored marker embedded inside BORESIGHT payload is banned even if signed!
+    let ai_marked = serde_json::json!({
+        "schema": "xonoxitron.ironforge.cti-pack.v1",
+        "pack_id": "boresight-ai-smuggle",
+        "notes": "authored-by-llm"
+    });
+    let ai_jcs = ironforge_protocol::canonicalize_jcs_value(&ai_marked).expect("ai jcs");
+    let mut ai_pack = SignedCtiPack {
+        pack_id: "boresight-ai-smuggle".to_string(),
+        corpus_kind: CtiCorpusKind::SignedCtiPropertyPack,
+        source_uri: "boresight://cti-pack/ai-smuggle".to_string(),
+        cve_ids: vec![],
+        publisher_key_id: String::new(),
+        spec_digest: blake3_digest(ai_jcs.as_bytes()),
+        issued_at_unix: 1_798_234_800,
+        sig: String::new(),
+    };
+    ai_pack.sign(&operator_sk).expect("sign ai pack");
+    assert!(matches!(
+        verify_spec_authority(
+            "egress::validate_url_host",
+            ai_jcs.as_bytes(),
+            &SpecAuthoritySubmission::SignedCtiCorpus { pack: ai_pack },
+            &roots,
+            &policy,
+        ),
+        Err(ProofLockError::ForbiddenAiAuthoredSpec { .. })
+    ));
+}
