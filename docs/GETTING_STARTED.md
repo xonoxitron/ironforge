@@ -186,15 +186,14 @@ docker compose run --rm plane-b-verifier
 
 ---
 
-## 6. Composing the Unified 9-Pillar `xonoxitron` Cybersecurity Suite
+## 6. Composing the Unified 8-Pillar `xonoxitron` Cybersecurity Suite
 
-**`🔥 IRONFORGE`** runs **100% standalone** on Day 1, and composes natively with all sibling repositories across the 9-pillar suite (`⚡ ASMIE`, `🎯 BORESIGHT`, `💀 METAMORPH`, `🛡️ BOUNTY-REPORT-STUDIO`, `🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`) over open wire contracts with zero runtime LLMs in any blocking path (see the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 complete recipes):
+**`🔥 IRONFORGE`** runs **100% standalone** on Day 1, and composes natively with all sibling repositories across the 8-pillar suite (`⚡ ASMIE`, `🎯 BORESIGHT`, `💀 METAMORPH`, `🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`) over open wire contracts with zero runtime LLMs in any blocking path (see the [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 complete recipes):
 
-- **`🎯 BORESIGHT` (Pillar 0B - Offline Threat Intelligence & Enrichment) & `🛡️ BOUNTY-REPORT-STUDIO` (Pillar 0D - Disclosure Workbench):**
-  - Enrich IRONFORGE SARIF 2.1.0 or deterministic CycloneDX 1.6 SBOM artifacts offline against CISA KEV, 6.3K+ CVEs, and 15.3K+ HackerOne precedents, or import SARIF directly into redacted disclosure dossiers:
+- **`🎯 BORESIGHT` (Pillar 0B - Offline Threat Intelligence & Enrichment):**
+  - Enrich IRONFORGE SARIF 2.1.0 or deterministic CycloneDX 1.6 SBOM artifacts offline against CISA KEV, 6.3K+ CVEs, and 15.3K+ HackerOne precedents in one command:
     ```bash
     ironforge verify . --sarif /tmp/if.sarif && boresight enrich /tmp/if.sarif --fail-on kev
-    bounty-studio import-sarif /tmp/if.sarif --program hackerone -o /tmp/draft.json
     ```
   - Operator-signed `BORESIGHT` CTI property packs (`xonoxitron.ironforge.cti-pack.v1`) feed directly into IRONFORGE Gate 3 (`SignedCtiPack`) while strictly preserving `NO_AI_AUTHORED_SPECS`.
 - **`🏗️ CAISSON` (Pillar 2 - Watertight LangSec Parser & Wasm Sandbox Foundry):**

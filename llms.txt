@@ -89,11 +89,11 @@ All 11 subcommands support global `--json` for deterministic machine-readable CI
 
 ## Documentation
 
-- [README.md](https://github.com/xonoxitron/ironforge/blob/main/README.md): Overview, Mermaid pipeline architecture, quickstart, `v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0` live benchmarks (`371/371` tests), and unified 9-pillar suite links.
-- [ARCHITECTURE.md](https://github.com/xonoxitron/ironforge/blob/main/ARCHITECTURE.md): Two-plane topology, TCB boundaries, crate dependency graph, Datalog relations, 9-pillar suite architecture, and latency budget.
+- [README.md](https://github.com/xonoxitron/ironforge/blob/main/README.md): Overview, Mermaid pipeline architecture, quickstart, `v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0` live benchmarks (`371/371` tests), and unified 8-pillar suite links.
+- [ARCHITECTURE.md](https://github.com/xonoxitron/ironforge/blob/main/ARCHITECTURE.md): Two-plane topology, TCB boundaries, crate dependency graph, Datalog relations, 8-pillar suite architecture, and latency budget.
 - [THREAT_MODEL.md](https://github.com/xonoxitron/ironforge/blob/main/THREAT_MODEL.md): 2027 adversary model, explicit trust boundaries, R1-R6 hardening matrix, and irreducible residual risks.
-- [docs/GETTING_STARTED.md](https://github.com/xonoxitron/ironforge/blob/main/docs/GETTING_STARTED.md): Local build, 5-minute observe-only workflow, Docker Compose Plane-A/Plane-B isolation, and Unified 9-Pillar suite wiring (`ASMIE`/`BORESIGHT`/`METAMORPH`/`BOUNTY-REPORT-STUDIO`/`IRONFORGE`/`CAISSON`/`CAPLOCK`/`BULKHEAD`/`SHEARWALL`).
-- [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md): 6 copy-paste-ready cross-repo recipes combining all 9 `xonoxitron` pillars or high-ROI subsets.
+- [docs/GETTING_STARTED.md](https://github.com/xonoxitron/ironforge/blob/main/docs/GETTING_STARTED.md): Local build, 5-minute observe-only workflow, Docker Compose Plane-A/Plane-B isolation, and Unified 8-Pillar suite wiring (`ASMIE`/`BORESIGHT`/`METAMORPH`/`IRONFORGE`/`CAISSON`/`CAPLOCK`/`BULKHEAD`/`SHEARWALL`).
+- [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md): 6 copy-paste-ready cross-repo recipes combining all 8 `xonoxitron` pillars or high-ROI subsets.
 - [docs/EU_CRA_COMPLIANCE.md](https://github.com/xonoxitron/ironforge/blob/main/docs/EU_CRA_COMPLIANCE.md): Regulation (EU) 2024/2847 Annex I & Article 13 compliance matrix and procurement verification workflow.
 - [SECURITY.md](https://github.com/xonoxitron/ironforge/blob/main/SECURITY.md): TCB security scope, GitHub Private Vulnerability Reporting, and EU CRA Article 14 disclosure SLAs.
 - [CONTRIBUTING.md](https://github.com/xonoxitron/ironforge/blob/main/CONTRIBUTING.md): Non-negotiable TCB determinism, `#![no_std]`, and PR quality gates.
@@ -123,15 +123,14 @@ cargo build --release --locked --bin ironforge
 
 ## Ecosystem
 
-Part of Matteo Pisani's (`@xonoxitron`) Unified 9-Pillar Cybersecurity Suite (`🔥 IRONFORGE` is Pillar 1). Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS) and composes seamlessly over open wire contracts (`xonoxitron.metamorph.prior-art.v1`, `xonoxitron.caisson.pov-seed.v1`, OASIS SARIF 2.1.0, `IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1` / `ContainmentTrigger/v1`, `BeeShieldManifest`/`.bee`, `CaissonDeclassifierManifest/v1`, OCSF `ObservedEdgeV1`, `shearwall.snapshot/v1`, CycloneDX 1.6). `ASMIE`, `BORESIGHT`, `METAMORPH`, and `BOUNTY-REPORT-STUDIO` operate strictly outside the zero-LLM deterministic runtime defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`, `SHEARWALL`):
+Part of Matteo Pisani's (`@xonoxitron`) Unified 8-Pillar Cybersecurity Suite (`🔥 IRONFORGE` is Pillar 1). Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS) and composes seamlessly over open wire contracts (`xonoxitron.metamorph.prior-art.v1`, `xonoxitron.caisson.pov-seed.v1`, OASIS SARIF 2.1.0, `IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1` / `ContainmentTrigger/v1`, `BeeShieldManifest`/`.bee`, `CaissonDeclassifierManifest/v1`, OCSF `ObservedEdgeV1`, `shearwall.snapshot/v1`, CycloneDX 1.6). `ASMIE`, `BORESIGHT`, and `METAMORPH` operate strictly outside the zero-LLM deterministic runtime defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`, `SHEARWALL`):
 
 - Pillar 0A: ⚡ [xonoxitron/asmie](https://github.com/xonoxitron/asmie) (`v0.5.0`, MIT): Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE).
 - Pillar 0B: 🎯 [xonoxitron/boresight](https://github.com/xonoxitron/boresight) (`v0.6.0`, MIT): Offline threat intelligence, int8 vector search & SARIF enricher.
 - Pillar 0C: 💀 [xonoxitron/metamorph](https://github.com/xonoxitron/metamorph) (`v3.2.0`, Apache-2.0): Autonomous zero-day research & PoV factory.
-- Pillar 0D: 🛡️ [xonoxitron/bounty-report-studio](https://github.com/xonoxitron/bounty-report-studio) (`v1.3.0`, MIT): Zero-dep offline Bug Bounty & Vulnerability Disclosure Workbench.
 - Pillar 1: 🔥 [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge) (`v0.4.0`, Apache-2.0) *(this repository)*: Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry.
 - Pillar 2: 🏗️ [xonoxitron/caisson](https://github.com/xonoxitron/caisson) (`v0.1.1`, Apache-2.0): Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI).
 - Pillar 3: 🔐 [xonoxitron/caplock](https://github.com/xonoxitron/caplock) (`v0.4.0`, Apache-2.0): Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker.
 - Pillar 4: ⚓ [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead) (`v0.4.0`, Apache-2.0): Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV.
 - Pillar 5: 🧱 [xonoxitron/shearwall](https://github.com/xonoxitron/shearwall) (`v0.1.0`, Apache-2.0): Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance.
-- Playbooks: [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) - 6 copy-paste-ready architectures combining all 9 pillars or subsets.
+- Playbooks: [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) - 6 copy-paste-ready architectures combining all 8 pillars or subsets.
