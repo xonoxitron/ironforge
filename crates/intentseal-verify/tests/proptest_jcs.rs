@@ -45,7 +45,7 @@ fn arb_unicode_key() -> impl Strategy<Value = String> {
         prop::char::range('\u{0000}', '\u{007F}'),
         // BMP Latin / Cyrillic / Greek
         prop::char::range('\u{0080}', '\u{04FF}'),
-        // High BMP (above surrogates 0xE000..=0xFFFF — critical for UTF-16 vs UTF-8 ordering!)
+        // High BMP (above surrogates 0xE000..=0xFFFF - critical for UTF-16 vs UTF-8 ordering!)
         prop::char::range('\u{E000}', '\u{FFFD}'),
         // Astral plane (encoded as surrogate pairs 0xD800..=0xDFFF in UTF-16, sorts BEFORE 0xE000!)
         prop::char::range('\u{10000}', '\u{10FFFF}'),

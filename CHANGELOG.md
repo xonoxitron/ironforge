@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Security & Audit Hardening (Zero Silent Skips, Zero Cheats)
+- **Fail-Closed `PkgGate` Missing Metadata Diagnostics (`ironforge-cleanroom/src/pkggate.rs`, `ironforge-protocol/src/sarif.rs`):**
+  - Eliminated silent `PkgGate` passes when `.ironforge/pkggate-metadata.json` is absent or incomplete: added `PkgGateFindingKind::MetadataMissing` (`PKGGATE_METADATA_MISSING`, `Severity::Medium`), `PkgGateReport::metadata_present`, and `PkgGateReport::unverified_dependencies_count`.
+  - Emits explicit warning diagnostics (`DoctorGrade::Warn`) by default and **fails closed** (`DoctorGrade::Fail`, exit code `1`) under `--strict` / `cleanroom.strict = true` CI policy; populated `examples/clean_repo/.ironforge/pkggate-metadata.json` with verified metadata for `express@4.21.2` and `zod@3.24.1`.
+- **Zero-Silent-Skip Non-UTF-8 & Byte-Level Trojan-Source Detection (`ironforge-ledger/src/extractor/mod.rs`, `ironforge-ledger/src/cache.rs`):**
+  - Replaced silent `.ok()?` drops on unreadable or non-UTF-8 source files with deterministic `SkippedFileRecord` / `SkippedFileKind` tracking (`ExtractedGraph::skipped_files`) and raw-byte UTF-8 Trojan Source Bidi (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`) + Unicode Tag (`U+E0000..=U+E007F`) scanning (`contains_hostile_unicode_bytes`).
+  - Surfaced `LEDGER_UNREADABLE_OR_NON_UTF8_SOURCE` across CLI JSON, SARIF 2.1.0, and HTML reports (failing closed on `NonUtf8Source` / hostile Bidi/Tag bytes in `scan`, `verify`, and `report`), with full warm/cold parity in BLAKE3 binary cache schema v4 (`EXTRACTOR_CACHE_SCHEMA_VER = 4`).
+- **Fail-Closed `verify-patch` Diff Requirement (`ironforge-cli/src/cmd/verify_patch.rs`):**
+  - Stopped `ironforge verify-patch` from silently verifying a built-in synthetic fixture when `--diff` is omitted: missing `--diff` now fails cleanly with clear usage unless explicit `--demo` (`--demo-fixture`) is passed.
+- **Dynamic Version-Accurate `--builder-id` (`ironforge-cli/src/cmd/{bundle,cra_report,demo}.rs`):**
+  - Replaced stale `@v0.1.0` default Plane-B builder URIs with `concat!("https://github.com/xonoxitron/ironforge/plane-b-runner@v", env!("CARGO_PKG_VERSION"))` (`@v0.5.0`).
+- **Frozen `SHEARWALL v0.2.0` `ironforge.toml` Wire Alignment (`ironforge-protocol/src/config.rs`):**
+  - Preserved strict `#[serde(deny_unknown_fields)]` across `IronforgeConfig` and every nested table while adding optional `[shearwall]` (`kb_corpus_blake3`, `snapshot_blake3`, `tier`, `profile`, `min_posture_score_bps`, `block_critical_sarif`, `block_cisa_kev`, `rust_forbid_unsafe`, `c_cxx_flags`, `linker_flags`) with deterministic range and BLAKE3 digest validation.
+
+### Added
+- **Bi-Directional OASIS SARIF 2.1.0 Ingestion (`ironforge-protocol/src/sarif_ingest.rs`, `ironforge import-sarif`, `--import-sarif`):**
+  - Ingests real OASIS SARIF 2.1.0 logs from `SHEARWALL`, `METAMORPH`, `BORESIGHT`, Semgrep, and CodeQL directly into `IRONFORGE`'s Datalog SBM and build-gate verification pipeline (`verify`, `scan`, `bundle create`, `cra-report`, `report`, and top-level `ironforge import-sarif`).
+  - Preserves `CRITICAL` `security-severity` / CVSS v4.0 scores, extracted CVEs, CISA KEV flags, EPSS, `partialFingerprints` (`primaryLocationLineHash`, `shearwallControlFingerprint/v1`), and `SHEARWALL` invocation posture metadata (`kbCorpusBlake3`, `snapshotBlake3`, `postureGrade`, `overallScoreBps`), projecting blocking findings into schema-valid external `SBM/v1` flows (`--out-sbm`).
+- **Native Zero-Dep Stdio JSON-RPC 2.0 MCP Server (`ironforge mcp`, `ironforge-cli/src/cmd/mcp.rs`):**
+  - Pure-Rust `#![forbid(unsafe_code)]` stdio MCP server (`2025-11-25` & `2025-06-18` negotiation, `4 MiB` bounded line framing, strict `--root` workspace path confinement) exposing 8 tools (`scan_context`, `verify_prooflock`, `check_pkggate`, `import_sarif`, `verify_trust_bundle`, `init_policy`, `verify_repo`, `generate_sbom`) and 3 read-only resources (`ironforge://policy/schema`, `ironforge://rules/catalog`, `ironforge://presets/list`).
+- **Zero-Friction Onboarding & Dark/Light HTML+SVG Dossier (`ironforge init`, `ironforge report --html`, `--html-out`):**
+  - Added `ironforge init --preset auto|rust|node|python|c|mcu` generating validated `ironforge.toml` + 100% 40-char Node-24 SHA-pinned `.github/workflows/ironforge-gate.yml` (with optional `--with-context-lock`).
+  - Added `ironforge report --html <PATH>` (and `--html-out <PATH>` on `verify` / `cra-report`) rendering a self-contained, zero-JS, zero-CDN, XSS-escaped Dark/Light HTML5 + inline SVG Build-Trust & Security-Boundary Flow Graph report.
+- **Supply-Chain CI/CD Hygiene & Expanded Verification (`371 -> 381` Tests, `+10` New):**
+  - Pinned 100% of GitHub Actions in `.github/workflows/{ci,security-audit,release}.yml` to 40-char Node-24 commit SHAs with `persist-credentials: false`, eliminated all `U+2014` em-dashes repository-wide, and verified `381/381` workspace tests (`31/31` `#![no_std]` on `intentseal-verify`) with zero warnings and zero new external crates.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added (100% Additive-Optional Unified 7-Tool Cybersecurity Suite Harmonization)
@@ -110,11 +138,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Strict RFC 8785 JCS canonicalization (rejecting non-finite `f32`/`f64`, normalizing `-0.0 -> 0`, UTF-16 §3.2.3 key ordering, `MAX_JCS_DEPTH=128`), `IntentSeal/v1` verification across `ED25519_SINGLE`, `ED25519_THRESHOLD_MULTISIG` (with duplicate-pubkey rejection), and real RFC 9591 2-of-3 `FROST_ED25519_SHA512`, plus malleable `(R, S+L)` / small-order key rejection and `u64::MAX` overflow-safe expiry/clock-skew checks (`19/19` `--no-default-features`, `22/22` full).
 - **Canonical Wire Contracts & EU CRA 2027 (`crates/ironforge-protocol`):**
   - `BuildTrustBundle/v1` (`in-toto` Statement v1 + DSSE v1.0 PAE signing/verification with multi-sig key-rotation fallback & dedup, `mcp_root`, `agent_checksum`), `ContextLockV1` (path-containment & duplicate-key guards), `SbmManifestV1`, `ObservedEdgeV1` (OCSF NDJSON/array), `ProofLockV1` (`NO_AI_AUTHORED_SPECS`), deterministic CycloneDX 1.6 SBOM, SPDX 3.0 AI-BOM, and 6-check EU CRA Annex I compliance evaluator.
-- **Gate 1 — Hermetic Context & Two-Plane CI Cleanroom (`crates/ironforge-cleanroom`):**
+- **Gate 1 - Hermetic Context & Two-Plane CI Cleanroom (`crates/ironforge-cleanroom`):**
   - TR39 Unicode Tag/Bidi/zero-width/fullwidth/homoglyph/Markdown-image sanitizer, BLAKE3 Merkle `context.lock` pinner with symlink/containment defense, MCP `tools/list` rug-pull detector (`.mcp.json` & `.vscode/mcp.json`), hardened build-control diff lock with `IntentSeal/v1` out-of-band Tier-0 verification, *Clinejection* Two-Plane CI quarantine auditor (YAML anchors/merges/block scalars/`workflow_run`), and per-version 14-day `PkgGate` slopsquatting/typosquatting/maintainer-drift/`postinstall` inspector.
-- **Gate 2 — Cumulative $N$-PR Security-Boundary Ledger (`crates/ironforge-ledger`):**
+- **Gate 2 - Cumulative $N$-PR Security-Boundary Ledger (`crates/ironforge-ledger`):**
   - Comment/string-safe polyglot `SBM/v1` extractor (Python, TypeScript/JS, Rust, Go, OpenAPI, Terraform, Kubernetes YAML), pure-Rust stratified semi-naive fixed-point Datalog engine + injective Soufflé `.dl`/`.facts` exporter, cumulative $N$-PR delta vs $C_{\text{anchor}}$ defeating 5-PR split backdoors & ARN/waiver bait-and-switch, `BULKHEAD` `ObservedEdgeV1` runtime stitching, normalized $k$-shingle MinHash + Jaccard clone-family AuthZ-drift detection, and 6-principal differential behavioral boundary probes.
-- **Gate 3 — Externally-Anchored Adversarial Proof-Gate (`crates/ironforge-prooflock`):**
+- **Gate 3 - Externally-Anchored Adversarial Proof-Gate (`crates/ironforge-prooflock`):**
   - Spec Authority Gate enforcing `NO_AI_AUTHORED_SPECS` across all 4 authorized roots (`IntentSeal/v1`, signed CTI packs, verified `BULKHEAD` reproducers, deterministic reference oracles), comment/multi-line-safe spec-diff tamper guard, condition-only magic-literal & overfitted patch diff auditor, Tier-1 `60–200` variant `ChaCha20Rng` property-mutation differential oracle across 9 property classes, `8/8` Spec-Mutant Vacuity Killer, and Ed25519-signed `proof.lock` + offline Tier-2/3 formal certificate verifier.
 - **Enterprise CLI & Realistic Fixtures (`crates/ironforge-cli`, `examples/`):**
   - Single static `ironforge` binary with Molten-Steel `owo-colors` UX and global `--json` across all 9 subcommands (`doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `verify`, `demo`), `0600` secret keyset protection, plus `examples/vulnerable_repo/` and `examples/clean_repo/`.
@@ -122,7 +150,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `ARCHITECTURE.md`, `THREAT_MODEL.md`, `llms.txt` (`llmstxt.org`), `docs/EU_CRA_COMPLIANCE.md`, `docs/GETTING_STARTED.md`, `docs/assets/logo.svg`, `.github/workflows/{ci,release,security-audit}.yml`, `deny.toml`, `Makefile`, multi-stage `Dockerfile`, and Plane-A/Plane-B `docker-compose.yml`.
   - **200 / 200** workspace tests passing (`19/19` `#![no_std]`), zero `unsafe`, zero non-test panics, zero `fmt`/`clippy`/`rustdoc` warnings.
 
-[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/xonoxitron/ironforge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/xonoxitron/ironforge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/xonoxitron/ironforge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xonoxitron/ironforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xonoxitron/ironforge/compare/v0.1.0...v0.2.0

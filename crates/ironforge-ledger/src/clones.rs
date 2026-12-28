@@ -426,7 +426,7 @@ pub fn strip_comments(source: &str) -> String {
             continue;
         }
 
-        // Hash comment `#` (Python / YAML / Terraform / shell) — skip Rust attributes `#[` and `#![`
+        // Hash comment `#` (Python / YAML / Terraform / shell) - skip Rust attributes `#[` and `#![`
         if b == b'#' {
             let is_rust_attr = (i + 1 < len && bytes[i + 1] == b'[')
                 || (i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[');

@@ -4,7 +4,7 @@
 //! `(Entry, Barrier, Sink, CallEdge, ObservedEdge)` using stratified bottom-up semi-naive
 //! fixed-point iteration over flat CSR adjacency tables, active-subgraph pruning, node-major
 //! bit-parallel `u64` propagation, factored post-barrier sink-node backward pull (with striped
-//! forward bit-parallel fallback), and zero-`HashSet` canonical bitset projection — guaranteeing
+//! forward bit-parallel fallback), and zero-`HashSet` canonical bitset projection - guaranteeing
 //! 100% deterministic UTF-8 lexicographic output with `#![forbid(unsafe_code)]`.
 //!
 //! ## Derived Relations (IDB)
@@ -60,7 +60,7 @@ const MAX_SNODE_SINK_MASK_WORDS: usize = 65_536;
 const FORWARD_FALLBACK_STRIPE_PAIRS: usize = 4096;
 
 /// Canonical Soufflé `.dl` program equivalent to the pure-Rust fixed-point solver.
-pub const SOUFFLE_PROGRAM_DL: &str = r#"// IRONFORGE Gate 2 — Cumulative N-PR Security-Boundary Ledger (Souffle Datalog)
+pub const SOUFFLE_PROGRAM_DL: &str = r#"// IRONFORGE Gate 2 - Cumulative N-PR Security-Boundary Ledger (Souffle Datalog)
 // Generated deterministically by `ironforge-ledger` (Zero-LLM TCB).
 
 .decl entry(id: symbol, trust_zone: symbol, route: symbol, file: symbol)

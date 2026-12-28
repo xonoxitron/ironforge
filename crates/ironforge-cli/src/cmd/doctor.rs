@@ -1,4 +1,4 @@
-//! `ironforge doctor` — Gate 1 Cleanroom diagnostic audit.
+//! `ironforge doctor` - Gate 1 Cleanroom diagnostic audit.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -105,7 +105,7 @@ pub fn run(args: &DoctorArgs, json_mode: bool) -> Result<i32> {
         OutputFormat::Markdown => {
             println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
             println!(
-                "## IRONFORGE Gate 1 Cleanroom — **{}**",
+                "## IRONFORGE Gate 1 Cleanroom - **{}**",
                 if report.passed { "PASS" } else { "FAIL" }
             );
             println!();

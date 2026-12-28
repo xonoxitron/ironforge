@@ -8,13 +8,17 @@ use clap::ValueEnum;
 use ironforge_cleanroom::{DoctorModule, DoctorReport, Severity};
 use ironforge_ledger::{
     BarrierMutationKind, BarrierProbeReport, CloneDriftFinding, CumulativeDeltaReport,
-    ExtractedBarrierDetail,
+    ExtractedBarrierDetail, SkippedFileRecord,
 };
 use ironforge_prooflock::{
     MagicAuditFindingKind, MagicAuditReport, MagicAuditSeverity, MutantOracleReport, VacuityReport,
 };
-use ironforge_protocol::{SarifLog, SarifRunBuilder, SarifSeverity, SbmManifestV1};
+use ironforge_protocol::{
+    IngestedSarifReport, SarifLog, SarifPolicyEvaluation, SarifRunBuilder, SarifSeverity,
+    SbmManifestV1,
+};
 
+use crate::cmd::import_sarif::append_ingested_sarif_findings;
 use crate::keys;
 
 /// Output format for CLI commands supporting human, JSON, OASIS SARIF 2.1.0, and GFM Markdown.
@@ -350,6 +354,34 @@ pub fn append_ledger_findings(
     }
 }
 
+/// Appends Gate 2 non-UTF-8 / unreadable skipped source file findings into a [`SarifRunBuilder`].
+pub fn append_skipped_file_findings(
+    builder: &mut SarifRunBuilder,
+    skipped_files: &[SkippedFileRecord],
+) {
+    for sf in skipped_files {
+        let sev = if sf.has_bidi_or_tag_bytes {
+            SarifSeverity::Critical
+        } else {
+            SarifSeverity::High
+        };
+        builder.add_finding(
+            "LEDGER_UNREADABLE_OR_NON_UTF8_SOURCE",
+            Some(sev),
+            format!(
+                "Skipped source file `{}` ({}): {}",
+                sf.file,
+                sf.kind.as_str(),
+                sf.detail
+            ),
+            sanitize_sarif_file_path(&sf.file, None),
+            Some(1),
+            None,
+            &format!("skipped:{}:{}", sf.file, sf.kind.as_str()),
+        );
+    }
+}
+
 /// Converts a Gate 2 scan report into a complete OASIS SARIF 2.1.0 log.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -359,7 +391,9 @@ pub fn scan_to_sarif(
     barriers_detail: &[ExtractedBarrierDetail],
     clone_drift: &[CloneDriftFinding],
     barrier_probes: &[BarrierProbeReport],
+    skipped_files: &[SkippedFileRecord],
     cumulative_delta: Option<&CumulativeDeltaReport>,
+    imported_sarif: Option<(&IngestedSarifReport, &SarifPolicyEvaluation)>,
     include_passing_probes: bool,
 ) -> SarifLog {
     let mut builder = SarifRunBuilder::new("gate2-ledger")
@@ -374,6 +408,10 @@ pub fn scan_to_sarif(
         cumulative_delta,
         include_passing_probes,
     );
+    append_skipped_file_findings(&mut builder, skipped_files);
+    if let Some((rep, eval)) = imported_sarif {
+        append_ingested_sarif_findings(&mut builder, rep, eval);
+    }
     builder.build_log()
 }
 
@@ -388,7 +426,9 @@ pub fn verify_to_sarif(
     barriers_detail: &[ExtractedBarrierDetail],
     clone_drift: &[CloneDriftFinding],
     barrier_probes: &[BarrierProbeReport],
+    skipped_files: &[SkippedFileRecord],
     cumulative_delta: Option<&CumulativeDeltaReport>,
+    imported_sarif: Option<(&IngestedSarifReport, &SarifPolicyEvaluation)>,
     include_passing_probes: bool,
 ) -> SarifLog {
     let mut builder = SarifRunBuilder::new("verify-gates-1-and-2")
@@ -417,6 +457,10 @@ pub fn verify_to_sarif(
         cumulative_delta,
         include_passing_probes,
     );
+    append_skipped_file_findings(&mut builder, skipped_files);
+    if let Some((rep, eval)) = imported_sarif {
+        append_ingested_sarif_findings(&mut builder, rep, eval);
+    }
     builder.build_log()
 }
 

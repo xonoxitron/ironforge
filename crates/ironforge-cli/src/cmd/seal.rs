@@ -1,4 +1,4 @@
-//! `ironforge seal init|sign|verify` — Ed25519 & Real RFC 9591 FROST 2-of-3 `IntentSeal/v1` CLI.
+//! `ironforge seal init|sign|verify` - Ed25519 & Real RFC 9591 FROST 2-of-3 `IntentSeal/v1` CLI.
 
 use std::fs;
 use std::path::PathBuf;

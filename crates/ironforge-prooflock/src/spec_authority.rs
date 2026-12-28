@@ -910,7 +910,7 @@ pub struct SpecDiffAuditReport {
 /// Rejects:
 /// - Deleting a locked spec file
 /// - Injecting vacuous preconditions (`assume(false)`, `assume!(false)`, `requires(false)`,
-///   `admit()`, `sorry`, `axiom`, `if false`, `assert!(true)`) — **NEVER** waivable!
+///   `admit()`, `sorry`, `axiom`, `if false`, `assert!(true)`) - **NEVER** waivable!
 /// - Injecting exact-PoC bypass/skip guards (`if input == "exact_poc"`)
 /// - Removing assertions/invariants, commenting them out, adding `#[ignore]`/`.skip(`, or
 ///   relaxing `&&` to `||` in security predicates

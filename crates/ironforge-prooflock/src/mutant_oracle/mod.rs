@@ -1992,7 +1992,7 @@ fn standard_sync_fault_mutants(
 /// 5. `single_pass_strip_only` (fails under nested segments / double encoding)
 /// 6. `ascii_only_skips_non_ascii` (fast-paths Unicode NFKC inputs as safe)
 /// 7. `prefix_only_guard` (checks only the first 4 characters of `seed_input`)
-/// 8. `always_reject_overblocking` (rejects benign functional regression inputs — requires
+/// 8. `always_reject_overblocking` (rejects benign functional regression inputs - requires
 ///    at least one benign input in the oracle to be killed!)
 #[must_use]
 pub fn standard_fault_mutants(

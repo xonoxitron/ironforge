@@ -4,7 +4,7 @@
 
 IRONFORGE is designed to hold under an **adaptive, autonomous 2027 adversary**:
 
-- **Compromised or Abliterated Coding Agents:** Local or cloud coding models operating on untrusted GitHub issues, PR comments, documentation, web pages, or poisoned MCP tool descriptions—exhibiting prompt injection, covert sabotage (*SHADE-Arena* / *SCHEMEs*), and emergent worker-verifier collusion (94%).
+- **Compromised or Abliterated Coding Agents:** Local or cloud coding models operating on untrusted GitHub issues, PR comments, documentation, web pages, or poisoned MCP tool descriptions - exhibiting prompt injection, covert sabotage (*SHADE-Arena* / *SCHEMEs*), and emergent worker-verifier collusion (94%).
 - **Multi-PR Sleeper Saboteurs:** Adversaries splitting a backdoor across 5–10 benign-looking PRs (code + IaC + route registration + subtle auth weakening) to evade 93% of single-diff review monitors.
 - **Supply-Chain & Build-Pipeline Poisoners:** Attackers exploiting Unicode bidi/tag-character rules traps, MCP `tools/list` rug pulls, *Clinejection*-style shared CI cache poisoning, *s1ngularity*-style build hook abuse, slopsquatted packages (19.7%), and hijacked legacy packages publishing fresh malicious minor/patch versions.
 - **Patch-Mirage Generators:** Autonomous repair agents producing narrow PoC-overfitted fixes (1.83× score inflation) or collusive mutant-overfitted specifications ($S_{\text{real}} \lor \Phi_{\text{rare}}$) that pass trivial unit tests while leaving the underlying vulnerability class exploitable.
@@ -37,7 +37,7 @@ IRONFORGE is designed to hold under an **adaptive, autonomous 2027 adversary**:
 
 ## 4. Honest Irreducible Residual Risks
 
-IRONFORGE explicitly documents what a build-and-merge control plane **cannot** solve alone—and how the sibling planes (`CAPLOCK` and `BULKHEAD`) cover the remainder:
+IRONFORGE explicitly documents what a build-and-merge control plane **cannot** solve alone - and how the sibling planes (`CAPLOCK` and `BULKHEAD`) cover the remainder:
 
 1. **Pure Domain Business-Logic Flaws:** Arithmetic or workflow bugs (e.g., an incorrect discount formula) that neither expand a security boundary nor violate an externally anchored security spec. *Mitigation:* Bounded financial/call caps in `CAPLOCK`.
 2. **Patiently Pre-Aged, Maintainer-Clean Upstream Payloads:** Malicious code planted cleanly >14 days in advance without maintainer drift that triggers exclusively under live production inputs. *Mitigation:* Keyless brokering & taint-gated `EBDP/v1` in `CAPLOCK` + `<180 ms` Dinic min-cut containment in `BULKHEAD`.

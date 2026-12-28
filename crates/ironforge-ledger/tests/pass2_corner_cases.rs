@@ -99,11 +99,60 @@ fn extractor_empty_binary_non_utf8_and_nul_byte_files() {
         .expect("extract must not fail on empty/binary/NUL files");
 
     // empty.py, spaces.ts, nul_utf8.py are valid UTF-8 code files; empty.yaml/json don't match OpenAPI/K8s;
-    // binary.py & binary.rs are invalid UTF-8 and skipped.
+    // binary.py & binary.rs are invalid UTF-8 and explicitly recorded in `skipped_files` (never silently dropped!).
     assert_eq!(graph.files_scanned, 3);
+    assert_eq!(graph.skipped_files.len(), 2);
+    assert!(graph.skipped_files.iter().any(
+        |s| s.file == "binary.py" && s.kind == ironforge_ledger::SkippedFileKind::NonUtf8Source
+    ));
+    assert!(graph.skipped_files.iter().any(
+        |s| s.file == "binary.rs" && s.kind == ironforge_ledger::SkippedFileKind::NonUtf8Source
+    ));
     assert!(graph.entries.is_empty());
     assert!(graph.sinks.is_empty());
     assert!(graph.functions.iter().any(|f| f.name == "ok"));
+}
+
+#[test]
+fn extractor_non_utf8_source_detects_bidi_and_tag_bytes_and_preserves_cache_parity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tmp.path().join(".ironforge/cache");
+
+    // Smuggle invalid UTF-8 byte (0xFF) alongside a UTF-8 Trojan Source Bidi RLO (U+202E = E2 80 AE).
+    let mut poisoned = b"# comment \xFF ".to_vec();
+    poisoned.extend_from_slice("\u{202E}admin_bypass\u{202C}\n".as_bytes());
+    fs::write(tmp.path().join("smuggled.py"), &poisoned).expect("write smuggled.py");
+
+    // Clean Python file alongside it.
+    fs::write(tmp.path().join("ok.py"), "def clean():\n    return 1\n").expect("write ok.py");
+
+    let cold = extract_repository(tmp.path(), "sha-nonutf8", &ExtractOptions::default())
+        .expect("cold extract");
+    assert_eq!(cold.skipped_files.len(), 1);
+    assert_eq!(cold.skipped_files[0].file, "smuggled.py");
+    assert_eq!(
+        cold.skipped_files[0].kind,
+        ironforge_ledger::SkippedFileKind::NonUtf8Source
+    );
+    assert!(
+        cold.skipped_files[0].has_bidi_or_tag_bytes,
+        "byte-level Bidi check must fire even on non-UTF-8 files"
+    );
+
+    // Warm cached extraction MUST match cold extraction bit-for-bit!
+    let cached_opts = ExtractOptions {
+        cache_dir: Some(cache_dir),
+        ..ExtractOptions::default()
+    };
+    let (warm1, _) =
+        ironforge_ledger::extract_repository_cached(tmp.path(), "sha-nonutf8", &cached_opts)
+            .expect("warm1");
+    let (warm2, stats2) =
+        ironforge_ledger::extract_repository_cached(tmp.path(), "sha-nonutf8", &cached_opts)
+            .expect("warm2");
+    assert!(stats2.full_snapshot_hit);
+    assert_eq!(warm1.skipped_files, cold.skipped_files);
+    assert_eq!(warm2.skipped_files, cold.skipped_files);
 }
 
 #[test]

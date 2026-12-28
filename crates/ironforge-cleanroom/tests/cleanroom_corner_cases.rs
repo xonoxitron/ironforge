@@ -924,7 +924,7 @@ jobs:
         .iter()
         .filter(|f| f.rule_id == QuarantineRuleId::UntrustedExpressionInShell)
         .collect();
-    // Expect: issue.body, github.head_ref, env.PR — and NEVER env.PRODUCTION!
+    // Expect: issue.body, github.head_ref, env.PR - and NEVER env.PRODUCTION!
     assert_eq!(expr_findings.len(), 3, "findings: {expr_findings:?}");
     assert!(!expr_findings
         .iter()

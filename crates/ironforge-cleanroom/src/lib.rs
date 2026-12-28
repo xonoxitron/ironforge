@@ -4,19 +4,19 @@
 //! any AI-authored diff enters semantic boundary analysis or release signing.
 //!
 //! ## Modules
-//! - [`tr39`] — TR39 Unicode sanitizer & confusable/steganography detector (`U+E0000..=U+E007F`
+//! - [`tr39`] - TR39 Unicode sanitizer & confusable/steganography detector (`U+E0000..=U+E007F`
 //!   Tags, Bidi Trojan Source overrides/isolates, zero-width invisibles, variation selectors,
 //!   Cyrillic/Greek/Mathematical mixed-script homoglyphs, and external Markdown image URIs).
-//! - [`context_lock`] — `context.lock` (`ironforge.context.lock/v1`) BLAKE3 Merkle pinner,
+//! - [`context_lock`] - `context.lock` (`ironforge.context.lock/v1`) BLAKE3 Merkle pinner,
 //!   MCP `tools/list` RFC 8785 JCS rug-pull detector, and `IntentSeal/v1` build/CI mutation gate.
-//! - [`quarantine`] — Two-Plane CI Quarantine auditor catching *Clinejection* / *AIShellJack*,
+//! - [`quarantine`] - Two-Plane CI Quarantine auditor catching *Clinejection* / *AIShellJack*,
 //!   `pull_request_target` untrusted checkouts, shared build-cache poisoning, and Plane-A secret leaks.
-//! - [`pkggate`] — Per-version 14-day release-age quarantine, maintainer ownership-drift alerts,
+//! - [`pkggate`] - Per-version 14-day release-age quarantine, maintainer ownership-drift alerts,
 //!   Damerau-Levenshtein typosquatting & AI slopsquatting heuristics, and `postinstall` / `setup.py` /
 //!   `build.rs` lifecycle-hook inspection (*s1ngularity/Nx* defense).
-//! - [`repo_index`] — Unified single-walk [`CleanroomRepoIndex`] indexing rules, build-control,
+//! - [`repo_index`] - Unified single-walk [`CleanroomRepoIndex`] indexing rules, build-control,
 //!   CI, package, and MCP files in one bounded traversal.
-//! - [`doctor`] — Unified `run_doctor(repo_path, options)` entry point producing a structured
+//! - [`doctor`] - Unified `run_doctor(repo_path, options)` entry point producing a structured
 //!   [`DoctorReport`] ready for `ironforge doctor`.
 
 #![forbid(unsafe_code)]

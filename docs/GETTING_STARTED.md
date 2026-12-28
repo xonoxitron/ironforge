@@ -41,14 +41,14 @@ make release
 
 IRONFORGE is designed to deliver immediate ground-truth risk visibility in under five minutes without breaking existing workflows:
 
-### Step 0 — Run the Live Post-Human Software Factory Demo
+### Step 0 - Run the Live Post-Human Software Factory Demo
 See all 3 gates (Cleanroom, Cumulative N-PR Datalog Ledger, ProofLock) and signed Plane-B `BuildTrustBundle/v1` + EU CRA 2027 attestation in action in under 50 ms:
 
 ```bash
 ./target/release/ironforge demo
 ```
 
-### Step 1 — Run `ironforge doctor`
+### Step 1 - Run `ironforge doctor`
 Audit your repository for upstream AI supply-chain hazards:
 - Invisible Unicode TR39 traps (`BIDI_OVERRIDE`, Unicode Tag characters `U+E0000..U+E007F`, zero-width joiners) in `.cursorrules`, `CLAUDE.md`, `AGENTS.md`, or prompts
 - Unpinned remote MCP server configurations
@@ -61,7 +61,7 @@ Audit your repository for upstream AI supply-chain hazards:
 ./target/release/ironforge doctor examples/clean_repo
 ```
 
-### Step 2 — Run `ironforge scan`
+### Step 2 - Run `ironforge scan`
 Inspect cumulative $N$-PR security-boundary drift, unguarded sibling copy-paste clones, `BULKHEAD` `ObservedEdgeV1` runtime telemetry, and 6-principal behavioral boundary probes:
 
 ```bash
@@ -69,19 +69,19 @@ Inspect cumulative $N$-PR security-boundary drift, unguarded sibling copy-paste 
 ./target/release/ironforge scan examples/vulnerable_repo
 ```
 
-### Step 3 — Pin & Verify `context.lock`
+### Step 3 - Pin & Verify `context.lock`
 Generate or verify a canonical RFC 8785 JCS `context.lock` with BLAKE3 Merkle roots:
 
 ```bash
 ./target/release/ironforge lock examples/clean_repo --verify
 ```
 
-### Step 4 — Verify & Emit Signed `BuildTrustBundle/v1` + EU CRA 2027 Report
+### Step 4 - Verify & Emit Signed `BuildTrustBundle/v1` + EU CRA 2027 Report
 Run unified Gate 1 + Gate 2 checks, verify a patch with Gate 3 (`verify-patch`), sign an `in-toto` DSSE v1.0 `BuildTrustBundle/v1`, and emit the EU CRA 2027 dossier:
 
 ```bash
 ./target/release/ironforge verify examples/clean_repo
-./target/release/ironforge verify-patch --mutations 100 --out-prooflock /tmp/proof.lock.json
+./target/release/ironforge verify-patch --demo --mutations 100 --out-prooflock /tmp/proof.lock.json
 ./target/release/ironforge seal init --scheme ed25519 --out /tmp/plane-b.json --out-pubkey /tmp/plane-b.pub
 ./target/release/ironforge bundle create \
   --repo examples/clean_repo \
@@ -99,7 +99,7 @@ Run unified Gate 1 + Gate 2 checks, verify a patch with Gate 3 (`verify-patch`),
 ## 4. Enterprise Workflows: Diff-Aware CI, Deterministic CycloneDX 1.6 SBOM, PR Markdown, SARIF 2.1.0 & Warm Cache
 
 ### Diff-Aware Incremental PR CI + Sticky Markdown Summary + SARIF 2.1.0
-Run `ironforge verify --diff-base <REF>` in PR CI so legacy debt in untouched files never blocks a clean PR, while any new cumulative Tier-0 flow, barrier weakening, clone AuthZ drift, or unsealed build-control file mutation blocks merge—emitting SARIF 2.1.0, a sticky GitHub-Flavored Markdown PR summary (`$GITHUB_STEP_SUMMARY`), and a deterministic CycloneDX 1.6 SBOM in a single pass:
+Run `ironforge verify --diff-base <REF>` in PR CI so legacy debt in untouched files never blocks a clean PR, while any new cumulative Tier-0 flow, barrier weakening, clone AuthZ drift, or unsealed build-control file mutation blocks merge - emitting SARIF 2.1.0, a sticky GitHub-Flavored Markdown PR summary (`$GITHUB_STEP_SUMMARY`), and a deterministic CycloneDX 1.6 SBOM in a single pass:
 
 ```yaml
 - name: IRONFORGE Diff-Aware Gates 1 + 2 Verification
@@ -111,7 +111,7 @@ Run `ironforge verify --diff-base <REF>` in PR CI so legacy debt in untouched fi
       --sbom-out sbom.cyclonedx-1.6.json
 - name: Upload SARIF to GitHub Code Scanning
   if: always()
-  uses: github/codeql-action/upload-sarif@v3
+  uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
   with:
     sarif_file: ironforge.sarif
 ```

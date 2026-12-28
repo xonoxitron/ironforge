@@ -1,0 +1,26 @@
+[
+  {
+    "ecosystem": "npm",
+    "name": "express",
+    "version": "4.21.2",
+    "published_at": "2024-12-07T00:00:00Z",
+    "package_created_at": "2010-12-29T00:00:00Z",
+    "trusted_publisher": true,
+    "maintainers": ["expressjs-release-bot"],
+    "previous_maintainers": ["expressjs-release-bot"],
+    "repository_url": "https://github.com/expressjs/express",
+    "previous_repository_url": "https://github.com/expressjs/express"
+  },
+  {
+    "ecosystem": "npm",
+    "name": "zod",
+    "version": "3.24.1",
+    "published_at": "2024-12-10T00:00:00Z",
+    "package_created_at": "2020-03-07T00:00:00Z",
+    "trusted_publisher": true,
+    "maintainers": ["colinhacks"],
+    "previous_maintainers": ["colinhacks"],
+    "repository_url": "https://github.com/colinhacks/zod",
+    "previous_repository_url": "https://github.com/colinhacks/zod"
+  }
+]

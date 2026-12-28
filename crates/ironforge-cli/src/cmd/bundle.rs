@@ -1,4 +1,4 @@
-//! `ironforge bundle create|verify` — Signed `in-toto` DSSE v1.0 `BuildTrustBundle/v1` CLI.
+//! `ironforge bundle create|verify` - Signed `in-toto` DSSE v1.0 `BuildTrustBundle/v1` CLI.
 //!
 //! Emits bundles directly consumable by `CAPLOCK` and `BULKHEAD` in Phase 4 live interop.
 
@@ -120,9 +120,17 @@ pub struct BundleCreateArgs {
     /// Optional Plane-B builder URI.
     #[arg(
         long,
-        default_value = "https://github.com/xonoxitron/ironforge/plane-b-runner@v0.1.0"
+        default_value = concat!(
+            "https://github.com/xonoxitron/ironforge/plane-b-runner@v",
+            env!("CARGO_PKG_VERSION")
+        )
     )]
     pub builder_id: String,
+
+    /// Optional external OASIS SARIF 2.1.0 report(s) (`SHEARWALL`/`METAMORPH`/`BORESIGHT`/Semgrep/CodeQL)
+    /// enforced fail-closed prior to signing `BuildTrustBundle/v1`.
+    #[arg(long = "import-sarif", alias = "sarif-in")]
+    pub import_sarif: Vec<PathBuf>,
 
     /// Optional target process path recorded in `bulkhead_handoff.expected_service_edges`.
     #[arg(long)]
@@ -278,7 +286,7 @@ pub fn assemble_bundle_from_repo(
         .with_context(|| format!("TR39 scan failed on `{}`", repo_path.display()))?;
     if reject_tr39_violations && !tr39.clean {
         bail!(
-            "TR39 hostile Unicode violations detected ({} finding(s)) — refusing to attest dirty rules",
+            "TR39 hostile Unicode violations detected ({} finding(s)) - refusing to attest dirty rules",
             tr39.findings.len()
         );
     }
@@ -516,6 +524,19 @@ fn run_create(args: &BundleCreateArgs, json_mode: bool) -> Result<i32> {
 
     let caisson_pins =
         parse_caisson_declassifier_args(&args.caisson_declassifiers, &args.caisson_manifests)?;
+
+    if let Some(sarif_rep) =
+        crate::cmd::import_sarif::load_and_merge_sarif_files(&args.import_sarif)?
+    {
+        let sarif_eval =
+            sarif_rep.evaluate_policy(&ironforge_protocol::SarifIngestPolicy::default());
+        if !sarif_eval.passed {
+            bail!(
+                "refusing to seal BuildTrustBundle/v1: ingested SARIF 2.1.0 policy failed ({})",
+                sarif_eval.blocking_reasons.join("; ")
+            );
+        }
+    }
 
     let assembled = assemble_bundle_from_repo(
         &args.repo,

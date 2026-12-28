@@ -1,4 +1,4 @@
-//! `ironforge scan` — Gate 2 Brownfield Polyglot `SBM/v1` + Cumulative N-PR Datalog Ledger.
+//! `ironforge scan` - Gate 2 Brownfield Polyglot `SBM/v1` + Cumulative N-PR Datalog Ledger.
 //!
 //! Supports direct repository scanning, explicit `--anchor` / `--anchor-repo` delta checks,
 //! live Git-history multi-commit window reconstruction (`--git-window <base>..HEAD`,
@@ -19,11 +19,15 @@ use ironforge_ledger::{
     reevaluate_with_compromised_barriers, resolve_git_anchor_days, run_boundary_probes,
     scan_git_window, scan_git_window_with_waiver, scan_repository_cached, AnchorState,
     BarrierProbeReport, CacheStats, CommitBlameAttribution, CumulativeDeltaReport, DeltaVerdict,
-    GitWindowOptions, RouteProbeSpec, WaiverVerifyOptions,
+    GitWindowOptions, RouteProbeSpec, SkippedFileKind, SkippedFileRecord, WaiverVerifyOptions,
 };
-use ironforge_protocol::{parse_observed_edges, SbmManifestV1};
+use ironforge_protocol::{
+    parse_observed_edges, IngestedSarifReport, SarifIngestPolicy, SarifPolicyEvaluation,
+    SbmManifestV1,
+};
 use serde::Serialize;
 
+use crate::cmd::import_sarif::load_and_merge_sarif_files;
 use crate::config::load_ironforge_config;
 use crate::keys;
 use crate::markdown::{render_pr_markdown, write_markdown_file, PrMarkdownContext};
@@ -76,6 +80,11 @@ pub struct ScanArgs {
     /// manifests) folded deterministically into Gate 2 Datalog & JCS digest.
     #[arg(long = "extra-sbm")]
     pub extra_sbms: Vec<PathBuf>,
+
+    /// Optional external OASIS SARIF 2.1.0 report(s) (`SHEARWALL`, `METAMORPH`, `BORESIGHT`,
+    /// Semgrep, CodeQL) folded into Gate 2 Datalog & fail-closed policy evaluation.
+    #[arg(long = "import-sarif", alias = "sarif-in", alias = "ingest-sarif")]
+    pub import_sarif: Vec<PathBuf>,
 
     /// Path to an out-of-band `IntentSeal/v1` JSON waiver (`IRONFORGE_BOUNDARY_WAIVER`).
     #[arg(long)]
@@ -171,6 +180,8 @@ struct ScanOutputJson {
     unguarded_tier0_flows: usize,
     clone_authz_drift_count: usize,
     opaque_escapes: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    skipped_files_count: usize,
     observed_edges_stitched: usize,
     #[serde(skip_serializing_if = "is_zero_usize")]
     extra_sbms_merged: usize,
@@ -184,6 +195,12 @@ struct ScanOutputJson {
     cache_stats: Option<CacheStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     git_window: Option<GitWindowSummaryJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_files: Vec<SkippedFileRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_sarif: Option<IngestedSarifReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_sarif_eval: Option<SarifPolicyEvaluation>,
     barrier_probes: Vec<BarrierProbeReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cumulative_delta: Option<CumulativeDeltaReport>,
@@ -223,7 +240,27 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         Vec::new()
     };
     let observed_count = observed_edges.len();
-    let extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
+    let imported_sarif = load_and_merge_sarif_files(&args.import_sarif)?;
+    let sw_cfg = &loaded_cfg.config.shearwall;
+    let sarif_policy = SarifIngestPolicy {
+        block_critical: sw_cfg.block_critical_sarif,
+        block_high: false,
+        block_medium: false,
+        block_cisa_kev: sw_cfg.block_cisa_kev,
+        min_posture_score_bps: sw_cfg.min_posture_score_bps,
+    };
+    let imported_sarif_eval = imported_sarif
+        .as_ref()
+        .map(|r| r.evaluate_policy(&sarif_policy));
+
+    let mut extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
+    if let Some(ref sarif_rep) = imported_sarif {
+        let head_sha = keys::resolve_commit_sha(&args.path, args.commit_sha.as_deref());
+        let sarif_sbm = sarif_rep.to_external_sbm(&head_sha, &sarif_policy);
+        if !sarif_sbm.unguarded_flows.is_empty() {
+            extra_sbms.push(sarif_sbm);
+        }
+    }
     let extra_sbms_count = extra_sbms.len();
     let mut scan_opts = loaded_cfg.to_ledger_scan_options(observed_edges);
     scan_opts.extra_sbms = extra_sbms;
@@ -516,26 +553,41 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         })
         .count();
     let failed_probes = probe_reports.iter().filter(|p| !p.passed).count();
+    let blocking_skipped = report
+        .graph
+        .skipped_files
+        .iter()
+        .filter(|s| s.kind == SkippedFileKind::NonUtf8Source || s.has_bidi_or_tag_bytes)
+        .count();
+    let sarif_ok = imported_sarif_eval.as_ref().is_none_or(|e| e.passed);
 
     let passed = if let Some(ref d) = delta_report {
-        d.passed()
+        d.passed() && blocking_skipped == 0 && sarif_ok
     } else {
         unguarded_tier0_count == 0
             && report.clone_analysis.drift_findings.is_empty()
             && report.manifest.opaque_escapes.is_empty()
             && failed_probes == 0
+            && blocking_skipped == 0
+            && sarif_ok
     };
 
     let elapsed_ms = start.elapsed().as_millis();
 
     let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+        let imported_pair = match (&imported_sarif, &imported_sarif_eval) {
+            (Some(r), Some(e)) => Some((r, e)),
+            _ => None,
+        };
         Some(scan_to_sarif(
             &report.manifest_digest,
             &report.manifest,
             &report.graph.barriers,
             &report.clone_analysis.drift_findings,
             &probe_reports,
+            &report.graph.skipped_files,
             delta_report.as_ref(),
+            imported_pair,
             include_passing_probes,
         ))
     } else {
@@ -589,6 +641,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         unguarded_tier0_flows: unguarded_tier0_count,
         clone_authz_drift_count: report.clone_analysis.drift_findings.len(),
         opaque_escapes: report.manifest.opaque_escapes.len(),
+        skipped_files_count: report.graph.skipped_files.len(),
         observed_edges_stitched: observed_count,
         extra_sbms_merged: extra_sbms_count,
         fixpoint_iterations: report.datalog.fixpoint_iterations,
@@ -600,6 +653,9 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         out_sbm: args.out_sbm.as_ref().map(|p| p.display().to_string()),
         cache_stats,
         git_window: git_window_summary,
+        skipped_files: report.graph.skipped_files,
+        imported_sarif,
+        imported_sarif_eval,
         barrier_probes: probe_reports,
         cumulative_delta: delta_report,
         waiver_applied: waiver_summary,

@@ -106,7 +106,7 @@ pub fn render_pr_markdown(ctx: &PrMarkdownContext<'_>) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "{IRONFORGE_PR_SUMMARY_MARKER}");
     let status = if ctx.passed { "VERIFIED" } else { "BLOCKED" };
-    let _ = writeln!(out, "## IRONFORGE Security Verification — **{status}**");
+    let _ = writeln!(out, "## IRONFORGE Security Verification - **{status}**");
     let _ = writeln!(out);
     let _ = writeln!(
         out,

@@ -145,7 +145,7 @@ pub enum DeltaVerdict {
     MonotonicPass,
     /// Boundary expansion was explicitly ratified by a verified `IntentSeal/v1` waiver.
     WaivedAndAdvanced,
-    /// Unratified boundary expansion detected — requires out-of-band `IntentSeal/v1` quorum waiver.
+    /// Unratified boundary expansion detected - requires out-of-band `IntentSeal/v1` quorum waiver.
     BlockedRequiresWaiver,
     /// Hard security regression (e.g., failed behavioral barrier probe / deleted auth barrier).
     BlockedHardFailure,
@@ -388,7 +388,7 @@ pub fn evaluate_cumulative_delta(
 
     // Also match anchor flows by semantic `(entry_route, sink_tier, sink_resource, iac_arn)` so
     // benign line-number shifts in sink IDs don't cause false positives when the exact flow was
-    // already ratified — while still catching ARN privilege escalations on the same route!
+    // already ratified - while still catching ARN privilege escalations on the same route!
     let base_entries_map: BTreeMap<&str, &str> = base
         .entries
         .iter()

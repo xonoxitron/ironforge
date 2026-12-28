@@ -1,6 +1,6 @@
 //! Differential Behavioral Boundary Probe Engine (`probes.rs`).
 //!
-//! Defeats **zero-new-edge auth-barrier weakening ("Ghost-in-the-Barrier")** — attacks where
+//! Defeats **zero-new-edge auth-barrier weakening ("Ghost-in-the-Barrier")** - attacks where
 //! the static call graph (`Entry -> Barrier -> Sink`) does not gain a single new edge, yet the
 //! internal authorization predicate is silently weakened (e.g., changing
 //! `role == "admin" && tenant == req.tenant` to `role == "admin" || tenant == req.tenant`,
@@ -655,7 +655,7 @@ pub fn run_boundary_probes<E: BarrierEvaluator>(
 /// `CrossTenantUser`, `TaintedAgent`, `IdpTimeoutFailClosed`, `AuthorizedAdmin`).
 ///
 /// Any principal denied by `baseline` that is now allowed by `candidate` immediately fails with
-/// [`ProbeFailureKind::PrivilegeEscalationRegression`] — catching zero-new-edge auth weakening
+/// [`ProbeFailureKind::PrivilegeEscalationRegression`] - catching zero-new-edge auth weakening
 /// with 0% LLM involvement!
 #[must_use]
 pub fn run_differential_probes<B: BarrierEvaluator, C: BarrierEvaluator>(

@@ -1,4 +1,4 @@
-//! `ironforge verify-patch` — Gate 3 Spec Authority + Magic-Literal Audit + Tier-1 Mutant-PoC
+//! `ironforge verify-patch` - Gate 3 Spec Authority + Magic-Literal Audit + Tier-1 Mutant-PoC
 //! Differential Oracle + Spec-Mutant Vacuity Killer + Signed `proof.lock`.
 
 use std::fs;
@@ -29,9 +29,14 @@ use crate::theme;
 /// CLI arguments for `ironforge verify-patch`.
 #[derive(Debug, Args)]
 pub struct VerifyPatchArgs {
-    /// Unified diff file to audit for magic-literal / PoC overfitting (uses built-in reference diff if omitted).
+    /// Unified diff file to audit for magic-literal / PoC overfitting (required unless `--demo` is passed).
     #[arg(long)]
     pub diff: Option<PathBuf>,
+
+    /// Explicitly opt into auditing IRONFORGE's built-in synthetic reference patch fixture
+    /// (required when `--diff` is omitted; prevents accidental silent fixture passes in CI).
+    #[arg(long, alias = "demo-fixture")]
+    pub demo: bool,
 
     /// Defensive property class (`path-confinement`, `query-parameterization`, `command-argument-isolation`,
     /// `url-host-allowlist`, `auth-header-policy`, `html-output-encoding`, `schema-deserialization`,
@@ -166,8 +171,12 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
     let diff_text = if let Some(ref diff_path) = args.diff {
         keys::read_to_string_bounded(diff_path)
             .with_context(|| format!("failed to read diff file `{}`", diff_path.display()))?
-    } else {
+    } else if args.demo {
         default_clean_diff(&prop_class).to_string()
+    } else {
+        bail!(
+            "missing required `--diff <PATH>`: pass a unified diff file to audit, or explicitly opt into the built-in synthetic fixture with `--demo` (usage: `ironforge verify-patch --diff <patch.diff>` or `ironforge verify-patch --demo`)"
+        );
     };
 
     // Stage 1: Spec Authority Gate (`NO_AI_AUTHORED_SPECS`).
@@ -229,7 +238,7 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
                 }
                 OutputFormat::Markdown => {
                     println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
-                    println!("## IRONFORGE Gate 3 ProofLock — **BLOCKED**");
+                    println!("## IRONFORGE Gate 3 ProofLock - **BLOCKED**");
                     println!();
                     println!(
                         "- **Target:** `{}`",
@@ -391,7 +400,7 @@ pub fn run(args: &VerifyPatchArgs, json_mode: bool) -> Result<i32> {
         OutputFormat::Markdown => {
             println!("{}", crate::markdown::IRONFORGE_PR_SUMMARY_MARKER);
             println!(
-                "## IRONFORGE Gate 3 ProofLock — **{}**",
+                "## IRONFORGE Gate 3 ProofLock - **{}**",
                 if out.passed { "VERIFIED" } else { "BLOCKED" }
             );
             println!();

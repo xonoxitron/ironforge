@@ -1,4 +1,4 @@
-//! `ironforge cra-report` — CycloneDX-1.6 SBOM + SPDX-3.0-AI AIBOM + EU CRA 2027 Annex I Report.
+//! `ironforge cra-report` - CycloneDX-1.6 SBOM + SPDX-3.0-AI AIBOM + EU CRA 2027 Annex I Report.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,15 @@ pub struct CraReportArgs {
     /// `eu-cra-2027-report.json` will be written.
     #[arg(long)]
     pub out: Option<PathBuf>,
+
+    /// Optional external OASIS SARIF 2.1.0 report(s) (`SHEARWALL`/`METAMORPH`/`BORESIGHT`/Semgrep/CodeQL)
+    /// folded into the EU CRA compliance dossier.
+    #[arg(long = "import-sarif", alias = "sarif-in")]
+    pub import_sarif: Vec<PathBuf>,
+
+    /// Optional output path for a self-contained Dark/Light HTML+SVG EU CRA 2027 dossier.
+    #[arg(long)]
+    pub html_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,12 +65,16 @@ struct CraReportJson {
     bundle_signature_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     out_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html_out: Option<String>,
     sbom_ref: String,
     aibom_ref: String,
     sbom_components: usize,
     aibom_ai_packages: usize,
     aibom_mcp_tools: usize,
     ce_marking_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_sarif: Option<ironforge_protocol::IngestedSarifReport>,
     elapsed_ms: u128,
     eu_cra_report: EuCraComplianceReport,
     sbom: CycloneDx16Sbom,
@@ -77,7 +90,10 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && *s != ".")
         .unwrap_or("service");
-    let subject_uri = format!("oci://registry.local/{repo_name}:v0.1.0");
+    let subject_uri = format!(
+        "oci://registry.local/{repo_name}:v{}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let assembled = assemble_bundle_from_repo(
         &args.repo,
@@ -88,7 +104,10 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
         None,
         &[],
         &[],
-        "https://github.com/xonoxitron/ironforge/plane-b-runner@v0.1.0",
+        concat!(
+            "https://github.com/xonoxitron/ironforge/plane-b-runner@v",
+            env!("CARGO_PKG_VERSION")
+        ),
         None,
         false,
         &[],
@@ -98,6 +117,11 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
         false,
         &[],
     )?;
+
+    let imported_sarif = crate::cmd::import_sarif::load_and_merge_sarif_files(&args.import_sarif)?;
+    let imported_sarif_eval = imported_sarif
+        .as_ref()
+        .map(|r| r.evaluate_policy(&ironforge_protocol::SarifIngestPolicy::default()));
 
     let (eu_cra_report, bundle_signature_verified) = if let Some(ref bundle_path) = args.bundle {
         let (statement, sig_verified) = load_statement_from_file(
@@ -132,17 +156,49 @@ pub fn run(args: &CraReportArgs, json_mode: bool) -> Result<i32> {
     }
 
     let elapsed_ms = start.elapsed().as_millis();
+
+    if let Some(ref html_path) = args.html_out {
+        let sha = keys::resolve_commit_sha(&args.repo, None);
+        let empty_sbm = ironforge_protocol::SbmManifestV1::new(&sha);
+        let sbm_digest = empty_sbm.compute_digest()?;
+        let repo_label = args.repo.display().to_string();
+        let html_ctx = crate::html::HtmlReportContext {
+            repo_path: &repo_label,
+            commit_sha: &sha,
+            passed: eu_cra_report.ce_marking_ready
+                && imported_sarif_eval.as_ref().is_none_or(|e| e.passed),
+            gate1: None,
+            unsealed_build_mutations: &[],
+            gate2_passed: true,
+            manifest_digest: &sbm_digest,
+            manifest: &empty_sbm,
+            clone_drift: &[],
+            barrier_probes: &[],
+            skipped_files: &[],
+            cumulative_delta: None,
+            imported_sarif: imported_sarif.as_ref(),
+            imported_sarif_eval: imported_sarif_eval.as_ref(),
+            eu_cra: Some(&eu_cra_report),
+            sbom_ref: Some(&sbom_ref),
+            elapsed_ms,
+        };
+        let html_body = crate::html::render_build_trust_html(&html_ctx);
+        crate::html::write_html_file(html_path, &html_body)?;
+    }
+
     let out_json = CraReportJson {
         repo_path: args.repo.display().to_string(),
         bundle_path: args.bundle.as_ref().map(|p| p.display().to_string()),
         bundle_signature_verified,
         out_dir: args.out.as_ref().map(|p| p.display().to_string()),
+        html_out: args.html_out.as_ref().map(|p| p.display().to_string()),
         sbom_ref,
         aibom_ref,
         sbom_components: assembled.sbom.components.len(),
         aibom_ai_packages: assembled.aibom.ai_packages.len(),
         aibom_mcp_tools: assembled.aibom.mcp_tools.len(),
         ce_marking_ready: eu_cra_report.ce_marking_ready,
+        imported_sarif,
         elapsed_ms,
         eu_cra_report,
         sbom: assembled.sbom,

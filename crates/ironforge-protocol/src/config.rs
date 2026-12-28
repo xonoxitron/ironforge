@@ -63,6 +63,9 @@ pub struct IronforgeConfig {
     /// SARIF 2.1.0 export settings.
     #[serde(default)]
     pub sarif: SarifConfigSection,
+    /// Optional `SHEARWALL` posture & compiler-hardening provenance integration section.
+    #[serde(default)]
+    pub shearwall: ShearwallConfigSection,
 }
 
 impl Default for IronforgeConfig {
@@ -75,6 +78,7 @@ impl Default for IronforgeConfig {
             ledger: LedgerConfigSection::default(),
             prooflock: ProofLockConfigSection::default(),
             sarif: SarifConfigSection::default(),
+            shearwall: ShearwallConfigSection::default(),
         }
     }
 }
@@ -295,6 +299,60 @@ pub struct SarifConfigSection {
     pub include_passing_probes: bool,
 }
 
+/// Optional `[shearwall]` section of `ironforge.toml` emitted by `SHEARWALL` (`v0.2.0+`) or
+/// configured by operators for SARIF 2.1.0 posture gating and provenance binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShearwallConfigSection {
+    /// Optional `SHEARWALL` knowledge-base corpus BLAKE3 digest (`64-hex` or `blake3:<64-hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_corpus_blake3: Option<String>,
+    /// Optional `SHEARWALL` snapshot BLAKE3 digest (`64-hex` or `blake3:<64-hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_blake3: Option<String>,
+    /// Optional compute tier label (e.g., `"T0"`, `"T2"`, `"T4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Optional hardening profile slug (e.g., `"l2-hardened"`, `"l3-paranoid"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional minimum `SHEARWALL` overall posture score in basis points (`0..=10000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_posture_score_bps: Option<u32>,
+    /// Fail closed when ingested SARIF 2.1.0 contains any `CRITICAL` finding (default: `true`).
+    #[serde(default = "default_true")]
+    pub block_critical_sarif: bool,
+    /// Fail closed when ingested SARIF 2.1.0 contains any CISA KEV finding (default: `true`).
+    #[serde(default = "default_true")]
+    pub block_cisa_kev: bool,
+    /// Optional compiler hardening directive: enforce `#![forbid(unsafe_code)]` for Rust targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_forbid_unsafe: Option<bool>,
+    /// Optional recommended C/C++ hardening compiler flags from `SHEARWALL`.
+    #[serde(default)]
+    pub c_cxx_flags: Vec<String>,
+    /// Optional recommended linker hardening flags from `SHEARWALL`.
+    #[serde(default)]
+    pub linker_flags: Vec<String>,
+}
+
+impl Default for ShearwallConfigSection {
+    fn default() -> Self {
+        Self {
+            kb_corpus_blake3: None,
+            snapshot_blake3: None,
+            tier: None,
+            profile: None,
+            min_posture_score_bps: None,
+            block_critical_sarif: true,
+            block_cisa_kev: true,
+            rust_forbid_unsafe: None,
+            c_cxx_flags: Vec::new(),
+            linker_flags: Vec::new(),
+        }
+    }
+}
+
 impl IronforgeConfig {
     /// Validates all schema and immutable TCB guardrails.
     ///
@@ -366,6 +424,29 @@ impl IronforgeConfig {
                 return Err(ProtocolError::InvalidConfig(format!(
                     "pkggate.metadata_path `{meta}` must be a safe repo-relative path"
                 )));
+            }
+        }
+        if let Some(bps) = self.shearwall.min_posture_score_bps {
+            if bps > 10_000 {
+                return Err(ProtocolError::InvalidConfig(format!(
+                    "shearwall.min_posture_score_bps must be in 0..=10000, got `{bps}`"
+                )));
+            }
+        }
+        for (field, val) in [
+            (
+                "shearwall.kb_corpus_blake3",
+                &self.shearwall.kb_corpus_blake3,
+            ),
+            ("shearwall.snapshot_blake3", &self.shearwall.snapshot_blake3),
+        ] {
+            if let Some(raw) = val {
+                let hex_part = raw.strip_prefix("blake3:").unwrap_or(raw.as_str());
+                if !crate::digest::is_valid_lowercase_hex(hex_part, 64) {
+                    return Err(ProtocolError::InvalidConfig(format!(
+                        "{field} must be 64 lowercase hex chars (optional `blake3:` prefix), got `{raw}`"
+                    )));
+                }
             }
         }
         Ok(())

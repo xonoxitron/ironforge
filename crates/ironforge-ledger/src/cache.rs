@@ -51,9 +51,10 @@ use crate::error::LedgerError;
 use crate::extractor::imports::FileImport;
 use crate::extractor::{
     collect_repo_file_paths, extract_repository_cold, extract_single_file,
-    read_regular_file_bytes_bounded, CallEdge, EntryBinding, ExtractOptions,
-    ExtractedBarrierDetail, ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, ExtractorState,
-    FileExtractOutput, PendingRoute, SinkCategory, SinkSensitivityTier, SourceLanguage,
+    read_regular_file_checked, CallEdge, EntryBinding, ExtractOptions, ExtractedBarrierDetail,
+    ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, ExtractorState, FileExtractOutput,
+    PendingRoute, ReadFileOutcome, SinkCategory, SinkSensitivityTier, SkippedFileKind,
+    SkippedFileRecord, SourceLanguage,
 };
 use crate::{build_scan_report, LedgerScanOptions, LedgerScanReport};
 
@@ -61,7 +62,7 @@ use crate::{build_scan_report, LedgerScanOptions, LedgerScanReport};
 pub const CACHE_MAGIC: [u8; 8] = *b"IFEC0001";
 
 /// Binary cache schema version (bumped whenever extractor, sink, or import-resolver semantics change).
-pub const EXTRACTOR_CACHE_SCHEMA_VER: u32 = 3;
+pub const EXTRACTOR_CACHE_SCHEMA_VER: u32 = 4;
 
 /// Hard upper bound on cache file size read or written (64 MiB).
 pub const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -126,8 +127,8 @@ pub fn extract_repository_cached(
         || walk_and_hash_repo_files(repo_root, options),
         || load_verified_cache(cache_dir, &cache_path),
     );
-    let hashed_files = hashed_res?;
-    let repo_tree_blake3 = compute_repo_tree_blake3(&hashed_files);
+    let (hashed_files, skipped_files) = hashed_res?;
+    let repo_tree_blake3 = compute_repo_tree_blake3(&hashed_files, &skipped_files);
 
     let mut stats = CacheStats::default();
     let mut cache_dir_usable = true;
@@ -167,6 +168,7 @@ pub fn extract_repository_cached(
         extract_with_indexed_file_cache(
             &commit_sha,
             hashed_files,
+            skipped_files,
             verified
                 .as_ref()
                 .filter(|v| v.header.extract_opts_hash == extract_opts_hash),
@@ -231,8 +233,8 @@ pub fn scan_repository_cached(
         || walk_and_hash_repo_files(repo_root, &options.extract),
         || load_verified_cache(cache_dir, &cache_path),
     );
-    let hashed_files = hashed_res?;
-    let repo_tree_blake3 = compute_repo_tree_blake3(&hashed_files);
+    let (hashed_files, skipped_files) = hashed_res?;
+    let repo_tree_blake3 = compute_repo_tree_blake3(&hashed_files, &skipped_files);
 
     let mut stats = CacheStats::default();
     let mut cache_dir_usable = true;
@@ -305,6 +307,7 @@ pub fn scan_repository_cached(
         extract_with_indexed_file_cache(
             &commit_sha,
             hashed_files,
+            skipped_files,
             verified
                 .as_ref()
                 .filter(|v| v.header.extract_opts_hash == extract_opts_hash),
@@ -344,26 +347,39 @@ struct HashedRepoFile {
 fn walk_and_hash_repo_files(
     repo_root: &Path,
     options: &ExtractOptions,
-) -> Result<Vec<HashedRepoFile>, LedgerError> {
+) -> Result<(Vec<HashedRepoFile>, Vec<SkippedFileRecord>), LedgerError> {
     let paths = collect_repo_file_paths(repo_root, options)?;
     let max_bytes = options.max_file_bytes as u64;
 
-    let hashed: Vec<Option<HashedRepoFile>> = paths
+    let scanned: Vec<Result<HashedRepoFile, SkippedFileRecord>> = paths
         .into_par_iter()
         .map(|(rel_path, abs_path, ext_lower)| {
-            let bytes = read_regular_file_bytes_bounded(&abs_path, max_bytes)?;
-            let content = String::from_utf8(bytes).ok()?;
-            let file_blake3 = *blake3::hash(content.as_bytes()).as_bytes();
-            Some(HashedRepoFile {
-                rel_path,
-                ext_lower,
-                file_blake3,
-                content,
-            })
+            match read_regular_file_checked(&rel_path, &abs_path, max_bytes) {
+                ReadFileOutcome::Utf8(content) => {
+                    let file_blake3 = *blake3::hash(content.as_bytes()).as_bytes();
+                    Ok(HashedRepoFile {
+                        rel_path,
+                        ext_lower,
+                        file_blake3,
+                        content,
+                    })
+                }
+                ReadFileOutcome::Skipped(record) => Err(record),
+            }
         })
         .collect();
 
-    Ok(hashed.into_iter().flatten().collect())
+    let mut hashed = Vec::new();
+    let mut skipped = Vec::new();
+    for item in scanned {
+        match item {
+            Ok(hf) => hashed.push(hf),
+            Err(rec) => skipped.push(rec),
+        }
+    }
+    skipped.sort();
+    skipped.dedup();
+    Ok((hashed, skipped))
 }
 
 /// Level-2 indexed file cache extractor:
@@ -374,6 +390,7 @@ fn walk_and_hash_repo_files(
 fn extract_with_indexed_file_cache(
     commit_sha: &str,
     hashed_files: Vec<HashedRepoFile>,
+    skipped_files: Vec<SkippedFileRecord>,
     verified: Option<&VerifiedCacheFile>,
 ) -> (ExtractedGraph, Option<Vec<u8>>, usize, usize, bool) {
     let mut index_corrupt = false;
@@ -555,6 +572,9 @@ fn extract_with_indexed_file_cache(
             blob_cursor = blob_cursor.saturating_add(blob_len);
         }
         let mut ctx = ExtractorState::new(commit_sha.to_string());
+        for rec in skipped_files {
+            ctx.record_skipped_file(rec);
+        }
         for pf in processed {
             if let Some(ref blob) = pf.encoded_blob {
                 files_w.write_bytes_raw(blob.as_slice());
@@ -567,6 +587,9 @@ fn extract_with_indexed_file_cache(
         (graph, files_w.finish(), hits, misses, index_corrupt)
     } else {
         let mut ctx = ExtractorState::new(commit_sha.to_string());
+        for rec in skipped_files {
+            ctx.record_skipped_file(rec);
+        }
         for pf in processed {
             ctx.merge_file_output(pf.output);
         }
@@ -695,13 +718,22 @@ fn compute_scan_options_hash(options: &LedgerScanOptions, commit_sha: &str) -> [
     *hasher.finalize().as_bytes()
 }
 
-fn compute_repo_tree_blake3(files: &[HashedRepoFile]) -> [u8; 32] {
+fn compute_repo_tree_blake3(files: &[HashedRepoFile], skipped: &[SkippedFileRecord]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"ironforge.repo_tree.v3\0");
+    hasher.update(b"ironforge.repo_tree.v4\0");
     for hf in files {
         hasher.update(hf.rel_path.as_bytes());
         hasher.update(&[0u8]);
         hasher.update(&hf.file_blake3);
+    }
+    hasher.update(&[0xFFu8]);
+    for sf in skipped {
+        hasher.update(sf.file.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(sf.kind.as_str().as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(sf.detail.as_bytes());
+        hasher.update(&[u8::from(sf.has_bidi_or_tag_bytes)]);
     }
     *hasher.finalize().as_bytes()
 }
@@ -709,7 +741,7 @@ fn compute_repo_tree_blake3(files: &[HashedRepoFile]) -> [u8; 32] {
 fn cache_snapshot_path(cache_dir: &Path, extract_opts_hash: &[u8; 32]) -> PathBuf {
     let hex_full = hex::encode(extract_opts_hash);
     let prefix16 = &hex_full[..16];
-    cache_dir.join(format!("scan-v3-{prefix16}.bin"))
+    cache_dir.join(format!("scan-v4-{prefix16}.bin"))
 }
 
 fn blake3_bytes(data: &[u8]) -> [u8; 32] {
@@ -1627,6 +1659,62 @@ fn read_file_extract_output(r: &mut BinReader<'_>) -> Option<FileExtractOutput> 
     })
 }
 
+fn encode_skipped_file_kind(k: SkippedFileKind) -> u8 {
+    match k {
+        SkippedFileKind::NonUtf8Source => 0,
+        SkippedFileKind::ExceedsMaxBytes => 1,
+        SkippedFileKind::SymlinkRefused => 2,
+        SkippedFileKind::NonRegularFile => 3,
+        SkippedFileKind::IoError => 4,
+    }
+}
+
+fn decode_skipped_file_kind(b: u8) -> Option<SkippedFileKind> {
+    match b {
+        0 => Some(SkippedFileKind::NonUtf8Source),
+        1 => Some(SkippedFileKind::ExceedsMaxBytes),
+        2 => Some(SkippedFileKind::SymlinkRefused),
+        3 => Some(SkippedFileKind::NonRegularFile),
+        4 => Some(SkippedFileKind::IoError),
+        _ => None,
+    }
+}
+
+fn write_skipped_file_record(w: &mut BinWriter, s: &SkippedFileRecord) {
+    w.write_str(&s.file);
+    w.write_u8(encode_skipped_file_kind(s.kind));
+    w.write_str(&s.detail);
+    match s.byte_len {
+        Some(n) => {
+            w.write_bool(true);
+            w.write_u64(n);
+        }
+        None => {
+            w.write_bool(false);
+        }
+    }
+    w.write_bool(s.has_bidi_or_tag_bytes);
+}
+
+fn read_skipped_file_record(r: &mut BinReader<'_>) -> Option<SkippedFileRecord> {
+    let file = r.read_string()?;
+    let kind = decode_skipped_file_kind(r.read_u8()?)?;
+    let detail = r.read_string()?;
+    let byte_len = if r.read_bool()? {
+        Some(r.read_u64()?)
+    } else {
+        None
+    };
+    let has_bidi_or_tag_bytes = r.read_bool()?;
+    Some(SkippedFileRecord {
+        file,
+        kind,
+        detail,
+        byte_len,
+        has_bidi_or_tag_bytes,
+    })
+}
+
 fn write_extracted_graph(w: &mut BinWriter, g: &ExtractedGraph) {
     w.write_str(&g.commit_sha);
     w.write_vec(&g.entries, write_sbm_entry);
@@ -1651,6 +1739,7 @@ fn write_extracted_graph(w: &mut BinWriter, g: &ExtractedGraph) {
         w.write_str(b);
     });
     w.write_u32(g.files_scanned as u32);
+    w.write_vec(&g.skipped_files, write_skipped_file_record);
 }
 
 fn read_extracted_graph(r: &mut BinReader<'_>) -> Option<ExtractedGraph> {
@@ -1678,6 +1767,7 @@ fn read_extracted_graph(r: &mut BinReader<'_>) -> Option<ExtractedGraph> {
         opaque_escapes: r.read_vec(read_sbm_escape)?,
         node_escapes: r.read_vec(|r| Some((r.read_string()?, r.read_string()?)))?,
         files_scanned: r.read_u32()? as usize,
+        skipped_files: r.read_vec(read_skipped_file_record)?,
     })
 }
 

@@ -5,25 +5,25 @@
 //! runtime LLMs into the Trusted Computing Base.
 //!
 //! ## Modules
-//! - [`spec_authority`] — **Spec Authority Gate (`NO_AI_AUTHORED_SPECS`)** & locked-spec diff
+//! - [`spec_authority`] - **Spec Authority Gate (`NO_AI_AUTHORED_SPECS`)** & locked-spec diff
 //!   tamper guard. Bans AI-authored specifications unconditionally and anchors every security
 //!   invariant to one of four roots: out-of-band human / FROST quorum `IntentSeal/v1`
 //!   (`IRONFORGE_SPEC_LOCK`), signed external CTI Property Packs, verified `BULKHEAD` sanitized
 //!   reproducers, or deterministic memory-safety reference oracles.
-//! - [`magic_audit`] — **Magic-Literal & Overfitted Patch Auditor**. Deterministic diff analyzer
+//! - [`magic_audit`] - **Magic-Literal & Overfitted Patch Auditor**. Deterministic diff analyzer
 //!   rejecting hardcoded seed literals, single-input equality guards, narrow exact-match regexes,
 //!   disabled security assertions, and collusive rare-branch disjunctions.
-//! - [`mutant_oracle`] — **Tier-1 Deterministic Property-Mutation Differential Oracle &
+//! - [`mutant_oracle`] - **Tier-1 Deterministic Property-Mutation Differential Oracle &
 //!   Spec-Mutant Vacuity Killer**. Generates 60–200 encoding, canonicalization, parser-differential,
 //!   and numeric-boundary variants via seeded `ChaCha20Rng`, evaluates pre-fix baseline and patched
 //!   targets via [`PatchTarget`] (in-process closures or timeout-bounded subprocesses), and proves
 //!   non-vacuity with [`verify_spec_non_vacuous`].
-//! - [`proof_lock`] — **Signed `ProofLockV1` & Offline Tier-2/3 Formal Certificate Verifier**.
+//! - [`proof_lock`] - **Signed `ProofLockV1` & Offline Tier-2/3 Formal Certificate Verifier**.
 //!   Builds, Ed25519-signs, and verifies `ironforge.proof.lock/v1` manifests and detached
 //!   AutoVerus/VERT/Carcara/Lean 4/`CAISSON` dual-lineage offline certificates, outputting a
 //!   [`ironforge_protocol::ProofLockRef`].
-//! - [`crypto`] — Strict Ed25519 (`verify_strict`) + RFC 8785 JCS signing and [`TrustedKeyStore`].
-//! - [`error`] — Unified deterministic [`ProofLockError`] enum.
+//! - [`crypto`] - Strict Ed25519 (`verify_strict`) + RFC 8785 JCS signing and [`TrustedKeyStore`].
+//! - [`error`] - Unified deterministic [`ProofLockError`] enum.
 
 #![forbid(unsafe_code)]
 

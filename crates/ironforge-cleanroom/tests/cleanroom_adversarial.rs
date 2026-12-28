@@ -1219,6 +1219,21 @@ fn doctor_clean_hermetic_repo_passes_with_zero_findings() {
     );
     write_repo_file(
         dir.path(),
+        ".ironforge/pkggate-metadata.json",
+        r#"[
+  {
+    "ecosystem": "cargo",
+    "name": "serde",
+    "version": "1.0",
+    "published_at": "2024-06-01T00:00:00Z",
+    "trusted_publisher": true,
+    "maintainers": ["dtolnay"],
+    "previous_maintainers": ["dtolnay"]
+  }
+]"#,
+    );
+    write_repo_file(
+        dir.path(),
         "build.rs",
         "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
     );
@@ -1240,6 +1255,45 @@ fn doctor_clean_hermetic_repo_passes_with_zero_findings() {
     assert_eq!(report.summary.total, 0);
     assert!(report.context_lock_present);
     assert!(report.context_drift.as_ref().is_some_and(|d| d.in_sync));
+}
+
+#[test]
+fn pkggate_missing_metadata_warns_and_fails_closed_under_strict_policy() {
+    let dir = TempDir::new().expect("tempdir");
+    write_repo_file(dir.path(), "CLAUDE.md", "# Clean Rules\n");
+    write_repo_file(
+        dir.path(),
+        "package.json",
+        r#"{"name":"demo","version":"1.0.0","dependencies":{"express":"4.21.2"}}"#,
+    );
+
+    let generated = generate_context_lock(dir.path(), &ContextLockOptions::default())
+        .expect("generate context.lock");
+    write_context_lock(&dir.path().join(CONTEXT_LOCK_FILENAME), &generated.lock)
+        .expect("write context.lock");
+
+    // Default mode MUST NOT silently pass: emits explicit PKGGATE_METADATA_MISSING warning.
+    let warn_rep = run_doctor(dir.path(), &DoctorOptions::default()).expect("default doctor");
+    assert_eq!(warn_rep.grade, DoctorGrade::Warn);
+    assert!(!warn_rep.pkggate.metadata_present);
+    assert_eq!(warn_rep.pkggate.unverified_dependencies_count, 1);
+    assert!(warn_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "PKGGATE_METADATA_MISSING" && f.severity == Severity::Medium));
+
+    // Strict/CI policy MUST fail closed (exit code 1)!
+    let strict_rep = run_doctor(
+        dir.path(),
+        &DoctorOptions {
+            strict: true,
+            ..DoctorOptions::default()
+        },
+    )
+    .expect("strict doctor");
+    assert_eq!(strict_rep.grade, DoctorGrade::Fail);
+    assert!(!strict_rep.passed);
+    assert_eq!(strict_rep.exit_code, 1);
 }
 
 #[test]

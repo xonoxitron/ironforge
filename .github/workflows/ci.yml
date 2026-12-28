@@ -18,8 +18,10 @@ jobs:
     name: Format Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -28,11 +30,13 @@ jobs:
     name: Clippy (-D warnings)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -43,25 +47,33 @@ jobs:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify no_std intentseal-verify
         run: |
           cargo check -p intentseal-verify --no-default-features --locked
           cargo test -p intentseal-verify --no-default-features --locked
       - name: Run workspace test suite
         run: cargo test --workspace --locked
-      - name: Smoke-test SARIF 2.1.0, Markdown PR summary, CycloneDX 1.6 SBOM, and bench subcommand
+      - name: Smoke-test v0.5.0 CLI (verify, SARIF 2.1.0, HTML report, init, import-sarif, MCP, SBOM, bench)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo run --locked --bin ironforge -- verify examples/clean_repo --no-cache --sarif ironforge.sarif --markdown-out ironforge.md
+          cargo run --locked --bin ironforge -- verify examples/clean_repo --no-cache --sarif ironforge.sarif --markdown-out ironforge.md --html-out ironforge.html
           python3 -c 'import json; d=json.load(open("ironforge.sarif")); assert d["version"]=="2.1.0" and d["$schema"].endswith("sarif-2.1.0.json")'
           python3 -c 's=open("ironforge.md").read(); assert s.startswith("<!-- ironforge-pr-summary:v1 -->") and "VERIFIED" in s'
-          rm -f ironforge.sarif ironforge.md
+          python3 -c 's=open("ironforge.html").read(); assert "<!DOCTYPE html>" in s and "<svg" in s and "<script" not in s'
+          cargo run --locked --bin ironforge -- import-sarif ironforge.sarif --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["passed"]'
+          rm -f ironforge.sarif ironforge.md ironforge.html
+          cargo run --locked --bin ironforge -- report examples/clean_repo --no-cache --html report.html --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["passed"]'
+          rm -f report.html
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | cargo run --locked --bin ironforge -- mcp --root examples/clean_repo | python3 -c 'import json,sys; rows=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(rows)==2 and len(rows[1]["result"]["tools"])>=6'
           cargo run --locked --bin ironforge -- sbom examples/clean_repo --deterministic --out clean.cdx.json
           cargo run --locked --bin ironforge -- sbom --verify clean.cdx.json --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["verified"] and d["sbom_ref"].startswith("cyclonedx-1.6://blake3:")'
           rm -f clean.cdx.json
+          cargo run --locked --bin ironforge -- demo --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["all_checks_passed"]'
           cargo run --locked --bin ironforge -- bench --suite datalog --facts 500 --iterations 1 --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["schema"]=="ironforge.bench.report/v1" and d["regression_check"]["passed"]'
 
   doc:
@@ -70,7 +82,9 @@ jobs:
     env:
       RUSTDOCFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --workspace --no-deps

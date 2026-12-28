@@ -134,4 +134,8 @@ pub enum ProtocolError {
         /// Offending declassifier identifier.
         declassifier_id: String,
     },
+
+    /// Ingested OASIS SARIF 2.1.0 document failed schema or size validation.
+    #[error("invalid OASIS SARIF 2.1.0 document: {0}")]
+    InvalidSarif(String),
 }

@@ -1,4 +1,4 @@
-//! `ironforge demo` — Self-Contained End-to-End Post-Human Software Factory Live Demo.
+//! `ironforge demo` - Self-Contained End-to-End Post-Human Software Factory Live Demo.
 //!
 //! Exercises ALL 3 IRONFORGE gates + Plane-B DSSE `BuildTrustBundle/v1` + EU CRA 2027 report
 //! live using real cryptography (Ed25519 + RFC 9591 2-of-3 FROST), pure-Rust fixed-point Datalog,
@@ -923,8 +923,11 @@ def require_admin(user, req):
                 tr39_prompt_digest: tr39_digest,
                 pkggate_lock_digest: doctor_report.pkggate.pkggate_lock_digest,
                 allowed_model_digests: vec![DEMO_MODEL_ID.to_string()],
-                plane_b_builder_id: "https://github.com/xonoxitron/ironforge/plane-b-runner@v0.1.0"
-                    .to_string(),
+                plane_b_builder_id: concat!(
+                    "https://github.com/xonoxitron/ironforge/plane-b-runner@v",
+                    env!("CARGO_PKG_VERSION")
+                )
+                .to_string(),
             },
             caplock_handoff: CaplockHandoff {
                 pinned_mcp_manifests: pinned_lock.pinned_mcp_manifests_map(),
@@ -979,6 +982,30 @@ def require_admin(user, req):
     let eu_cra = evaluate_eu_cra_compliance(&verified_bundle.statement)?;
     let eu_cra_passed = eu_cra.checks.iter().filter(|c| c.passed).count();
     let eu_cra_total = eu_cra.checks.len();
+
+    // Live SARIF 2.1.0 bi-directional ingestion check (SHEARWALL CRITICAL + CISA KEV blocked!)
+    let demo_sarif_raw = r#"{
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": { "name": "SHEARWALL", "semanticVersion": "0.2.0", "rules": [{
+                "id": "SW-OCI-001",
+                "shortDescription": { "text": "Patched runc Leaky Vessels (CVE-2024-21626)" },
+                "properties": { "security-severity": "9.6", "kevPriority": true, "tags": ["security", "cisa-kev"] }
+            }] } },
+            "results": [{
+                "ruleId": "SW-OCI-001",
+                "level": "error",
+                "message": { "text": "Unpatched runc container escape (CVE-2024-21626)" },
+                "partialFingerprints": { "shearwallControlFingerprint/v1": "demo-fp-01" }
+            }]
+        }]
+    }"#;
+    let demo_sarif = ironforge_protocol::ingest_sarif_json(demo_sarif_raw)?;
+    let demo_sarif_eval =
+        demo_sarif.evaluate_policy(&ironforge_protocol::SarifIngestPolicy::default());
+    let sarif_kev_blocked = !demo_sarif_eval.passed && demo_sarif.kev_count == 1;
+
     let pb_ms = pb_start.elapsed().as_millis();
     let total_ms = total_start.elapsed().as_millis();
 
@@ -999,6 +1026,7 @@ def require_admin(user, req):
         && overfit_bypasses_of_100 > 0
         && clean_oracle.passed
         && vacuity.passed
+        && sarif_kev_blocked
         && eu_cra.ce_marking_ready;
 
     let report = DemoReportJson {

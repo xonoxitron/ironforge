@@ -1,15 +1,15 @@
-//! `ironforge bench` — Built-in deterministic multi-core performance benchmark suite.
+//! `ironforge bench` - Built-in deterministic multi-core performance benchmark suite.
 //!
 //! Benchmarks all nine critical IRONFORGE hot paths with deterministic synthetic corpora:
-//! 1. `repo_500_polyglot` — 500-file polyglot repo cold extraction, full Gate 2 scan, and Gate 1 doctor
-//! 2. `repo_500_warm_cache` — 500-file BLAKE3-cached warm rescan (0-edit snapshot & 1-file edit)
-//! 3. `datalog_10000_facts` — 10,000-fact Flat-CSR bit-parallel stratified Datalog fixed-point solve
-//! 4. `clones_1000_functions` — 1,000-function borrowed-token MinHash + adaptive LSH clone detection
-//! 5. `tr39_4mib_throughput` — 4 MiB clean ASCII SIMD-BLAKE3 + fused SWAR TR39 scanner throughput
-//! 6. `tr39_1mib_hostile` — 1 MiB hostile mixed-Unicode (141,155 findings) L1-table TR39 throughput
-//! 7. `pkggate_1000_lockfile` — 1,000-package zero-copy npm `package-lock.json` parse + name audit
-//! 8. `mutants_200_subprocess` — 200-variant parallel subprocess & persistent-worker Mutant-PoC oracle
-//! 9. `sbom_1000_cyclonedx` — 1,000-package deterministic CycloneDX 1.6 SBOM + validation + JCS ref
+//! 1. `repo_500_polyglot` - 500-file polyglot repo cold extraction, full Gate 2 scan, and Gate 1 doctor
+//! 2. `repo_500_warm_cache` - 500-file BLAKE3-cached warm rescan (0-edit snapshot & 1-file edit)
+//! 3. `datalog_10000_facts` - 10,000-fact Flat-CSR bit-parallel stratified Datalog fixed-point solve
+//! 4. `clones_1000_functions` - 1,000-function borrowed-token MinHash + adaptive LSH clone detection
+//! 5. `tr39_4mib_throughput` - 4 MiB clean ASCII SIMD-BLAKE3 + fused SWAR TR39 scanner throughput
+//! 6. `tr39_1mib_hostile` - 1 MiB hostile mixed-Unicode (141,155 findings) L1-table TR39 throughput
+//! 7. `pkggate_1000_lockfile` - 1,000-package zero-copy npm `package-lock.json` parse + name audit
+//! 8. `mutants_200_subprocess` - 200-variant parallel subprocess & persistent-worker Mutant-PoC oracle
+//! 9. `sbom_1000_cyclonedx` - 1,000-package deterministic CycloneDX 1.6 SBOM + validation + JCS ref
 //!
 //! Emits `ironforge.bench.report/v1` JSON (`--json`) with `v0.1.0` speedup comparisons and
 //! supports CI regression gating via `--baseline <file.json> --fail-on-regression <pct>`.

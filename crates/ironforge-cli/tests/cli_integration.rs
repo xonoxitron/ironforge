@@ -317,6 +317,7 @@ fn verify_patch_passes_clean_diff_and_rejects_overfit_and_ai_spec() {
     // 1. Clean canonical patch passes Spec Authority + Magic Audit + 100 mutants + 8/8 vacuity!
     let pass = run_cli(&[
         "verify-patch",
+        "--demo",
         "--property-class",
         "path-confinement",
         "--mutations",
@@ -358,7 +359,13 @@ fn verify_patch_passes_clean_diff_and_rejects_overfit_and_ai_spec() {
     assert_eq!(jfo["magic_audit"]["status"], "FAILED");
 
     // 3. AI-authored spec unconditionally blocked by NO_AI_AUTHORED_SPECS!
-    let fail_ai = run_cli(&["verify-patch", "--spec-origin", "ai-authored", "--json"]);
+    let fail_ai = run_cli(&[
+        "verify-patch",
+        "--demo",
+        "--spec-origin",
+        "ai-authored",
+        "--json",
+    ]);
     assert_eq!(fail_ai.status.code(), Some(1));
     let jfa = parse_stdout_json(&fail_ai);
     assert_eq!(jfa["spec_authority_passed"], false);
@@ -379,6 +386,7 @@ fn bundle_create_verify_tamper_rejection_and_cra_report() {
     // Generate verified proof.lock so EU CRA hits 6/6 CE-marking ready!
     let vp = run_cli(&[
         "verify-patch",
+        "--demo",
         "--mutations",
         "80",
         "--sign-key",
@@ -766,6 +774,7 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
 
     let vp_exp = run_cli(&[
         "verify-patch",
+        "--demo",
         "--spec-seal",
         expired_spec_seal.to_str().unwrap(),
         "--spec-pubkey",
@@ -780,7 +789,13 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
     assert_eq!(parse_stdout_json(&vp_exp)["spec_authority_passed"], false);
 
     // `--spec-origin intentseal` without `--spec-seal` must error cleanly.
-    let vp_missing_seal = run_cli(&["verify-patch", "--spec-origin", "intentseal", "--json"]);
+    let vp_missing_seal = run_cli(&[
+        "verify-patch",
+        "--demo",
+        "--spec-origin",
+        "intentseal",
+        "--json",
+    ]);
     assert_ne!(vp_missing_seal.status.code(), Some(0));
 
     // 3. Forged SignedProofLockV1 signature MUST be rejected by `bundle create --proof-lock` (Defect #4b).
@@ -789,6 +804,7 @@ fn cli_security_hardening_expired_seals_forged_prooflock_multisig_and_keyset_per
     assert_eq!(
         run_cli(&[
             "verify-patch",
+            "--demo",
             "--mutations",
             "80",
             "--sign-key",
@@ -1440,6 +1456,7 @@ fn verify_patch_all_property_classes_and_valid_frost_spec_seal() {
     ] {
         let out = run_cli(&[
             "verify-patch",
+            "--demo",
             "--property-class",
             prop,
             "--mutations",
@@ -1501,6 +1518,7 @@ fn verify_patch_all_property_classes_and_valid_frost_spec_seal() {
     );
     let vp_unbound = run_cli(&[
         "verify-patch",
+        "--demo",
         "--spec-seal",
         unbound_seal.to_str().unwrap(),
         "--spec-pubkey",
@@ -1545,6 +1563,7 @@ fn verify_patch_all_property_classes_and_valid_frost_spec_seal() {
     );
     let vp_frost = run_cli(&[
         "verify-patch",
+        "--demo",
         "--spec-seal",
         spec_seal.to_str().unwrap(),
         "--spec-pubkey",
@@ -2019,6 +2038,7 @@ fn sarif_verify_patch_emits_ai_spec_ban_and_magic_literal_findings() {
 
     let out_ai = run_cli(&[
         "verify-patch",
+        "--demo",
         "--spec-origin",
         "ai-authored",
         "--format",
@@ -2334,6 +2354,7 @@ fn ironforge_toml_allowlist_mutations_and_strict_override() {
     // verify-patch with --config picks up default_mutations = 65!
     let vp_cfg = run_cli(&[
         "verify-patch",
+        "--demo",
         "--config",
         repo.join("ironforge.toml").to_str().unwrap(),
         "--json",
@@ -3746,5 +3767,549 @@ fn bench_sbom_suite_reports_cargo_pkg_version() {
     );
     let json = parse_stdout_json(&out);
     assert_eq!(json["ironforge_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json["ironforge_version"], "0.4.0");
+    assert_eq!(json["ironforge_version"], "0.5.0");
+}
+
+// =============================================================================
+// v0.5.0 GALACTIC QUALITY BAR TESTS
+// =============================================================================
+
+#[test]
+fn v050_verify_patch_fails_closed_without_diff_or_demo_and_builder_id_matches_version() {
+    // 1. Missing --diff AND missing --demo MUST fail cleanly (zero silent synthetic fixture pass!).
+    let missing = run_cli(&["verify-patch", "--json"]);
+    assert_ne!(missing.status.code(), Some(0));
+    let jm = parse_stdout_json(&missing);
+    assert!(
+        jm["error"].as_str().unwrap_or("").contains("--diff"),
+        "expected helpful --diff usage error, got: {jm}"
+    );
+
+    // 2. Explicit --demo passes cleanly.
+    let ok = run_cli(&["verify-patch", "--demo", "--mutations", "60", "--json"]);
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&ok)["passed"], true);
+
+    // 3. `ironforge bundle create --help` MUST stamp `@v0.5.0`, NOT stale `@v0.1.0`!
+    let help = run_cli(&["bundle", "create", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_txt.contains("plane-b-runner@v0.5.0"),
+        "expected @v0.5.0 in bundle create --help, got:\n{help_txt}"
+    );
+    assert!(!help_txt.contains("plane-b-runner@v0.1.0"));
+}
+
+#[test]
+fn v050_pkggate_missing_metadata_and_non_utf8_source_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    fs::write(repo.join(".cursorrules"), "# Clean rules\n").unwrap();
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"svc","version":"1.0.0","dependencies":{"express":"4.21.2"}}"#,
+    )
+    .unwrap();
+
+    // 1. Missing .ironforge/pkggate-metadata.json emits PKGGATE_METADATA_MISSING and fails closed on --strict!
+    let warn_out = run_cli(&["doctor", repo.to_str().unwrap(), "--json"]);
+    assert_eq!(warn_out.status.code(), Some(0));
+    let jw = parse_stdout_json(&warn_out);
+    assert_eq!(jw["grade"], "WARN");
+    assert!(jw["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "PKGGATE_METADATA_MISSING"));
+
+    let strict_out = run_cli(&["doctor", repo.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(strict_out.status.code(), Some(1));
+    let js = parse_stdout_json(&strict_out);
+    assert_eq!(js["grade"], "FAIL");
+    assert_eq!(js["passed"], false);
+
+    // 2. Non-UTF-8 source file with smuggled Bidi byte MUST NOT be silently skipped by verify/scan!
+    let mut poisoned = b"# hidden \xFF ".to_vec();
+    poisoned.extend_from_slice("\u{202E}bypass\u{202C}\n".as_bytes());
+    fs::write(repo.join("evil.py"), &poisoned).unwrap();
+
+    let scan_out = run_cli(&["scan", repo.to_str().unwrap(), "--no-cache", "--json"]);
+    assert_eq!(scan_out.status.code(), Some(1));
+    let jsc = parse_stdout_json(&scan_out);
+    assert_eq!(jsc["passed"], false);
+    assert_eq!(jsc["skipped_files_count"], 1);
+    assert_eq!(jsc["skipped_files"][0]["file"], "evil.py");
+    assert_eq!(jsc["skipped_files"][0]["has_bidi_or_tag_bytes"], true);
+}
+
+#[test]
+fn v050_shearwall_wire_schema_and_bidirectional_sarif_210_ingestion() {
+    let root = workspace_root();
+    let clean = root.join("examples/clean_repo");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Frozen SHEARWALL v0.2.0 ironforge.toml (with optional [shearwall] section) parses 100% cleanly!
+    let sw_toml = tmp.path().join("ironforge.toml");
+    fs::write(
+        &sw_toml,
+        r#"schema_version = 1
+
+[repo]
+uri = "git+https://github.com/acme/payments"
+
+[cleanroom]
+strict = true
+require_context_lock = true
+extra_build_control_globs = ["shearwall.toml", "caplock.toml", "bulkhead-hardening.toml"]
+extra_rules_paths = ["AGENTS.md"]
+
+[pkggate]
+per_version_min_age_days = 14
+require_trusted_publisher = true
+alert_on_maintainer_drift = true
+allowlisted_packages = []
+
+[ledger]
+ignore_dirs = ["target"]
+include_test_files = false
+max_file_bytes = 2097152
+max_files = 50000
+include_all_functions_in_clones = false
+
+[ledger.clones]
+shingle_size = 3
+min_tokens = 8
+jaccard_threshold = 0.65
+min_guarded_siblings = 2
+guarded_threshold_pct = 80
+
+[ledger.delta]
+external_entries_only = true
+block_new_unguarded_tier1_flows = false
+block_unreachable_new_tier0_sinks = false
+require_probes_on_barrier_mutation = true
+block_clone_authz_drift = true
+block_new_opaque_escapes = true
+
+[prooflock]
+default_mutations = 120
+prng_seed = 2234469674736648193
+subprocess_timeout_ms = 2000
+
+[sarif]
+include_passing_probes = false
+
+[shearwall]
+kb_corpus_blake3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+snapshot_blake3 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+tier = "T3"
+profile = "l2-hardened"
+min_posture_score_bps = 8000
+block_critical_sarif = true
+block_cisa_kev = true
+rust_forbid_unsafe = true
+c_cxx_flags = ["-fstack-protector-strong", "-D_FORTIFY_SOURCE=3"]
+linker_flags = ["-Wl,-z,relro", "-Wl,-z,now"]
+"#,
+    )
+    .unwrap();
+
+    // 2. Real SHEARWALL + METAMORPH SARIF 2.1.0 with CRITICAL + CISA KEV + CVE + low posture blocks verify!
+    let sarif_path = tmp.path().join("shearwall-audit.sarif.json");
+    fs::write(
+        &sarif_path,
+        r#"{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {
+      "driver": {
+        "name": "SHEARWALL",
+        "semanticVersion": "0.2.0",
+        "rules": [{
+          "id": "SW-OCI-001",
+          "shortDescription": { "text": "runc Leaky Vessels (CVE-2024-21626)" },
+          "properties": {
+            "security-severity": "9.6",
+            "kevPriority": true,
+            "tags": ["security", "cisa-kev"]
+          }
+        }]
+      }
+    },
+    "invocations": [{
+      "executionSuccessful": true,
+      "properties": {
+        "kbCorpusBlake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "snapshotBlake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "postureGrade": "F",
+        "overallScoreBps": 1200
+      }
+    }],
+    "results": [{
+      "ruleId": "SW-OCI-001",
+      "level": "error",
+      "message": { "text": "runc vulnerable to CVE-2024-21626" },
+      "locations": [{
+        "physicalLocation": {
+          "artifactLocation": { "uri": "deploy/node.yaml" },
+          "region": { "startLine": 7 }
+        }
+      }],
+      "partialFingerprints": {
+        "shearwallControlFingerprint/v1": "fp-runc-001"
+      }
+    }]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    // `ironforge import-sarif` fails closed & emits valid external SBM/v1
+    let out_sbm = tmp.path().join("sarif.sbm.json");
+    let imp = run_cli(&[
+        "import-sarif",
+        sarif_path.to_str().unwrap(),
+        "--config",
+        sw_toml.to_str().unwrap(),
+        "--out-sbm",
+        out_sbm.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(imp.status.code(), Some(1));
+    let jimp = parse_stdout_json(&imp);
+    assert_eq!(jimp["passed"], false);
+    assert_eq!(jimp["report"]["kev_count"], 1);
+    assert_eq!(jimp["report"]["unique_cves"][0], "CVE-2024-21626");
+    assert!(out_sbm.is_file());
+
+    // `ironforge verify --config <shearwall-ironforge.toml> --import-sarif <sarif>` fails closed
+    // AND folds the CRITICAL KEV finding directly into Gate 2 Datalog!
+    let html_out = tmp.path().join("verify-dossier.html");
+    let ver = run_cli(&[
+        "verify",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--config",
+        sw_toml.to_str().unwrap(),
+        "--import-sarif",
+        sarif_path.to_str().unwrap(),
+        "--html-out",
+        html_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ver.status.code(), Some(1));
+    let jver = parse_stdout_json(&ver);
+    assert_eq!(jver["passed"], false);
+    assert_eq!(jver["sarif_ingest_passed"], false);
+    assert!(jver["gate2_unguarded_tier0"].as_u64().unwrap() >= 1);
+    let html_content = fs::read_to_string(&html_out).expect("read html");
+    assert!(html_content.contains("CVE-2024-21626"));
+    assert!(html_content.contains("[CISA-KEV]"));
+    assert!(html_content.contains("<svg"));
+    assert!(!html_content.contains("<script"));
+}
+
+#[test]
+fn v050_init_presets_report_html_and_stdio_mcp_server() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Test all 5 `ironforge init --preset` targets generate valid deny_unknown_fields policies + SHA-pinned CI!
+    for preset in ["rust", "node", "python", "c", "mcu"] {
+        let dir = tmp.path().join(format!("proj-{preset}"));
+        let init = run_cli(&["init", dir.to_str().unwrap(), "--preset", preset, "--json"]);
+        assert_eq!(
+            init.status.code(),
+            Some(0),
+            "init --preset {preset} failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let toml_text = fs::read_to_string(dir.join("ironforge.toml")).unwrap();
+        let cfg: ironforge_protocol::IronforgeConfig =
+            toml::from_str(&toml_text).expect("valid toml");
+        cfg.validate().expect("valid config");
+
+        let wf = fs::read_to_string(dir.join(".github/workflows/ironforge-gate.yml")).unwrap();
+        assert!(wf.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"));
+        assert!(wf.contains("persist-credentials: false"));
+    }
+
+    // 2. `ironforge report --html` generates zero-JS Dark/Light HTML+SVG on clean_repo!
+    let root = workspace_root();
+    let clean = root.join("examples/clean_repo");
+    let report_html = tmp.path().join("build-trust-report.html");
+    let rep = run_cli(&[
+        "report",
+        clean.to_str().unwrap(),
+        "--no-cache",
+        "--html",
+        report_html.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rep.status.code(), Some(0));
+    let jrep = parse_stdout_json(&rep);
+    assert_eq!(jrep["passed"], true);
+    let body = fs::read_to_string(&report_html).unwrap();
+    assert!(body.contains("<!DOCTYPE html>"));
+    assert!(body.contains("prefers-color-scheme: light"));
+    assert!(body.contains("<svg"));
+    assert!(!body.contains("<script"));
+
+    // 3. Live stdio JSON-RPC 2.0 `ironforge mcp` server test (initialize, tools/list, resources/list,
+    //    scan_context, check_pkggate, init_policy, AND path traversal rejection!).
+    let mut child = Command::new(ironforge_bin())
+        .args(["mcp", "--root", clean.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ironforge mcp");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"ironforge://policy/schema"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"scan_context","arguments":{"path":"."}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check_pkggate","arguments":{"path":".","strict":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"scan_context","arguments":{"path":"../../etc/passwd"}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"init_policy","arguments":{"preset":"mcu","write":false}}}"#,
+        ];
+        for req in requests {
+            writeln!(stdin, "{req}").expect("write mcp req");
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait mcp");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc response"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        8,
+        "expected 8 responses (notification gets none)"
+    );
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "0.5.0");
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    for required in [
+        "scan_context",
+        "verify_prooflock",
+        "check_pkggate",
+        "import_sarif",
+        "verify_trust_bundle",
+        "init_policy",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == required),
+            "missing MCP tool `{required}`"
+        );
+    }
+    assert_eq!(lines[2]["result"]["resources"].as_array().unwrap().len(), 3);
+    assert!(lines[3]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("deny_unknown_fields"));
+    assert_eq!(lines[4]["result"]["isError"], false);
+    assert_eq!(lines[4]["result"]["structuredContent"]["passed"], true);
+    assert_eq!(lines[5]["result"]["isError"], false);
+    assert_eq!(lines[5]["result"]["structuredContent"]["passed"], true);
+    // Path traversal ../../etc/passwd MUST be rejected!
+    assert_eq!(lines[6]["result"]["isError"], true);
+    assert!(lines[6]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("path traversal"));
+    assert_eq!(lines[7]["result"]["isError"], false);
+    assert_eq!(lines[7]["result"]["structuredContent"]["preset"], "mcu");
+}
+
+#[test]
+fn v050_mcp_all_tools_and_bundle_sarif_fail_closed_and_html_xss_escape() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join(".cursorrules"), "# clean\n").unwrap();
+    fs::write(
+        repo_dir.join("package.json"),
+        r#"{"name":"xss-test","version":"1.0.0","dependencies":{"express":"4.21.2"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(repo_dir.join(".ironforge")).unwrap();
+    fs::write(
+        repo_dir.join(".ironforge/pkggate-metadata.json"),
+        r#"[{"ecosystem":"npm","name":"express","version":"4.21.2","published_at":"2024-06-01T00:00:00Z","trusted_publisher":true,"maintainers":["bot"],"previous_maintainers":["bot"]}]"#,
+    )
+    .unwrap();
+
+    // Create a signed proof.lock and signed DSSE bundle inside the confined workspace root.
+    let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+    let pk_hex = "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce";
+    let pl_path = root.join("proof.lock.json");
+    let bundle_path = root.join("bundle.dsse.json");
+    assert_eq!(
+        run_cli(&[
+            "verify-patch",
+            "--demo",
+            "--mutations",
+            "60",
+            "--sign-key",
+            sk_hex,
+            "--out-prooflock",
+            pl_path.to_str().unwrap(),
+            "--json",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Malicious SARIF containing XSS payload in message + CRITICAL CISA KEV!
+    let xss_sarif = root.join("xss-kev.sarif.json");
+    fs::write(
+        &xss_sarif,
+        r#"{
+  "version": "2.1.0",
+  "runs": [{
+    "tool": { "driver": { "name": "METAMORPH", "semanticVersion": "3.3.0", "rules": [] } },
+    "results": [{
+      "ruleId": "MM-XSS-001",
+      "level": "error",
+      "message": { "text": "<script>alert('xss')</script> CVE-2025-30066" },
+      "properties": { "cvss_v4_score": 9.8, "kev": true }
+    }]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    // 1. `bundle create --import-sarif` MUST fail closed on CRITICAL/KEV SARIF!
+    let blocked_bundle = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        repo_dir.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/xss-test:v0.5.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        sk_hex,
+        "--import-sarif",
+        xss_sarif.to_str().unwrap(),
+        "--out",
+        bundle_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(blocked_bundle.status.code(), Some(0));
+
+    // 2. Create clean DSSE bundle without blocked SARIF.
+    let ok_bundle = run_cli(&[
+        "bundle",
+        "create",
+        "--repo",
+        repo_dir.to_str().unwrap(),
+        "--subject",
+        "oci://registry.acme/xss-test:v0.5.0",
+        "--subject-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "--sign-key",
+        sk_hex,
+        "--proof-lock",
+        pl_path.to_str().unwrap(),
+        "--out",
+        bundle_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ok_bundle.status.code(), Some(0));
+
+    // 3. HTML report MUST escape `<script>` strictly (zero XSS!)
+    let xss_html = root.join("xss-report.html");
+    let rep = run_cli(&[
+        "report",
+        repo_dir.to_str().unwrap(),
+        "--no-cache",
+        "--import-sarif",
+        xss_sarif.to_str().unwrap(),
+        "--bundle",
+        bundle_path.to_str().unwrap(),
+        "--pubkey",
+        pk_hex,
+        "--html",
+        xss_html.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rep.status.code(), Some(1));
+    let html_body = fs::read_to_string(&xss_html).unwrap();
+    assert!(!html_body.contains("<script>"));
+    assert!(html_body.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+    assert!(html_body.contains("CVE-2025-30066"));
+
+    // 4. Exercise remaining MCP tools (`verify_prooflock`, `import_sarif`, `verify_trust_bundle`,
+    //    `verify_repo`, `generate_sbom`) over live stdio!
+    let mut child = Command::new(ironforge_bin())
+        .args(["mcp", "--root", root.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let calls = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"verify_prooflock","arguments":{{"proof_lock_path":"proof.lock.json","pubkey":"{pk_hex}"}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"import_sarif","arguments":{"sarif_path":"xss-kev.sarif.json"}}}"#.to_string(),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"verify_trust_bundle","arguments":{{"bundle_path":"bundle.dsse.json","pubkey":"{pk_hex}"}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_repo","arguments":{"path":"repo"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"generate_sbom","arguments":{"path":"repo"}}}"#.to_string(),
+        ];
+        for c in calls {
+            writeln!(stdin, "{c}").unwrap();
+        }
+    }
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let resps: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 5);
+    assert_eq!(resps[0]["result"]["structuredContent"]["verified"], true);
+    assert_eq!(resps[1]["result"]["structuredContent"]["passed"], false);
+    assert_eq!(
+        resps[1]["result"]["structuredContent"]["report"]["kev_count"],
+        1
+    );
+    assert_eq!(resps[2]["result"]["structuredContent"]["verified"], true);
+    assert_eq!(
+        resps[2]["result"]["structuredContent"]["eu_cra_ce_marking_ready"],
+        true
+    );
+    assert_eq!(resps[3]["result"]["structuredContent"]["passed"], true);
+    assert_eq!(
+        resps[4]["result"]["structuredContent"]["component_count"],
+        1
+    );
 }

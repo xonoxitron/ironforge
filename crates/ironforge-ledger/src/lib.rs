@@ -64,10 +64,11 @@ pub use crate::delta::{
 };
 pub use crate::error::LedgerError;
 pub use crate::extractor::{
-    compute_barrier_ast_digest, compute_barrier_policy_digest, extract_from_memory,
-    extract_repository, CallEdge, EntryBinding, ExtractOptions, ExtractedBarrierDetail,
-    ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, FileImport, SinkCategory,
-    SinkSensitivityTier, SourceLanguage, TRUST_ZONE_EXTERNAL_OR_MCP, TRUST_ZONE_INTERNAL_MESH,
+    compute_barrier_ast_digest, compute_barrier_policy_digest, contains_hostile_unicode_bytes,
+    extract_from_memory, extract_repository, CallEdge, EntryBinding, ExtractOptions,
+    ExtractedBarrierDetail, ExtractedFunction, ExtractedGraph, ExtractedSinkDetail, FileImport,
+    SinkCategory, SinkSensitivityTier, SkippedFileKind, SkippedFileRecord, SourceLanguage,
+    TRUST_ZONE_EXTERNAL_OR_MCP, TRUST_ZONE_INTERNAL_MESH,
 };
 pub use crate::git_window::{
     extract_git_tree_files, parse_git_window_spec, resolve_git_anchor_days, scan_git_window,
@@ -1105,7 +1106,7 @@ def refund_order(req):
         ]);
 
         // Candidate commit: ZERO new call-graph edges! Exact same routes, handlers, sinks, and
-        // barrier IDs — ONLY changes `and` to `or` inside `verify_tenant_admin`!
+        // barrier IDs - ONLY changes `and` to `or` inside `verify_tenant_admin`!
         let weakened_files = map_files(&[
             (
                 "auth.py",

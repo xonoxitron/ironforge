@@ -1284,7 +1284,7 @@ literal 16
 --- a/src/i18n.rs
 +++ b/src/i18n.rs
 @@ -1 +1,5 @@
-+let msg = \"日本語🦀パス検証エラー: é\u{0301} — 安全\";
++let msg = \"日本語🦀パス検証エラー: é\u{0301} - 安全\";
 +let fw = \"．／検証\";
 +let re = Regex::new(\"^[\\p{L}0-9_🦀]+$\").unwrap();
 +if let Some(v) = map.get(\"🦀🔥\") { return Ok(v); }

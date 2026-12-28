@@ -1,4 +1,4 @@
-//! `ironforge verify` — Unified Gate 1 Cleanroom + Gate 2 Security-Boundary verification.
+//! `ironforge verify` - Unified Gate 1 Cleanroom + Gate 2 Security-Boundary verification.
 //!
 //! Supports full repository verification, diff-aware incremental CI (`--diff-base <GIT_REF>`),
 //! incremental BLAKE3 extraction caching (`--cache-dir` / `--no-cache`), deterministic CycloneDX
@@ -21,13 +21,18 @@ use ironforge_cleanroom::{
 use ironforge_ledger::{
     probe_all_extracted_barriers, reevaluate_with_compromised_barriers, scan_git_window,
     scan_git_window_with_waiver, scan_repository_cached, BarrierProbeReport, CacheStats,
-    CommitBlameAttribution, CumulativeDeltaReport, GitWindowOptions, WaiverVerifyOptions,
+    CommitBlameAttribution, CumulativeDeltaReport, GitWindowOptions, SkippedFileKind,
+    SkippedFileRecord, WaiverVerifyOptions,
 };
-use ironforge_protocol::DEFAULT_BUILD_CONTROL_GLOBS;
+use ironforge_protocol::{
+    IngestedSarifReport, SarifIngestPolicy, SarifPolicyEvaluation, DEFAULT_BUILD_CONTROL_GLOBS,
+};
 use serde::Serialize;
 
+use crate::cmd::import_sarif::load_and_merge_sarif_files;
 use crate::cmd::sbom::{build_repo_cyclonedx_sbom, write_sbom_file};
 use crate::config::load_ironforge_config;
+use crate::html::{render_build_trust_html, write_html_file, HtmlReportContext};
 use crate::keys;
 use crate::markdown::{render_pr_markdown, write_markdown_file, PrMarkdownContext};
 use crate::sarif::{verify_to_sarif, write_sarif_file, OutputFormat};
@@ -91,6 +96,11 @@ pub struct VerifyArgs {
     #[arg(long = "extra-sbm")]
     pub extra_sbms: Vec<PathBuf>,
 
+    /// Optional external OASIS SARIF 2.1.0 report(s) (`SHEARWALL`, `METAMORPH`, `BORESIGHT`,
+    /// Semgrep, CodeQL) ingested directly into Gate 2 Datalog & fail-closed build-gate policy.
+    #[arg(long = "import-sarif", alias = "sarif-in", alias = "ingest-sarif")]
+    pub import_sarif: Vec<PathBuf>,
+
     /// Emit a deterministic CycloneDX 1.6 SBOM JSON file alongside verification.
     #[arg(long)]
     pub sbom_out: Option<PathBuf>,
@@ -100,12 +110,16 @@ pub struct VerifyArgs {
     pub format: Option<OutputFormat>,
 
     /// Write OASIS SARIF 2.1.0 JSON report to this file path (in addition to stdout rendering).
-    #[arg(long)]
+    #[arg(long, alias = "sarif-out")]
     pub sarif: Option<PathBuf>,
 
     /// Write deterministic GitHub-Flavored Markdown PR summary to this file path.
     #[arg(long)]
     pub markdown_out: Option<PathBuf>,
+
+    /// Write self-contained zero-JS Dark/Light HTML+SVG Build-Trust & SBM Report to this file path.
+    #[arg(long)]
+    pub html_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,19 +141,35 @@ struct VerifySummaryJson {
     gate2_unguarded_tier0: usize,
     gate2_clone_drift: usize,
     gate2_failed_barrier_probes: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate2_skipped_files: usize,
     gate2_manifest_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sarif_ingest_passed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_sarif: Option<IngestedSarifReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_sarif_eval: Option<SarifPolicyEvaluation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sbom_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sbom_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html_out: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_stats: Option<CacheStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cumulative_delta: Option<CumulativeDeltaReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     commit_attributions: Vec<CommitBlameAttribution>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_files: Vec<SkippedFileRecord>,
     barrier_probes: Vec<BarrierProbeReport>,
     elapsed_ms: u128,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Runs Gate 1 (`run_doctor`, plus diff-aware build-control mutation enforcement when `--diff-base`
@@ -179,7 +209,26 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
     let g1 = run_doctor(&args.path, &doc_opts)
         .with_context(|| format!("Gate 1 verification failed on `{}`", args.path.display()))?;
 
-    let extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
+    let imported_sarif = load_and_merge_sarif_files(&args.import_sarif)?;
+    let sarif_policy = SarifIngestPolicy {
+        block_critical: cfg.shearwall.block_critical_sarif,
+        block_high: false,
+        block_medium: false,
+        block_cisa_kev: cfg.shearwall.block_cisa_kev,
+        min_posture_score_bps: cfg.shearwall.min_posture_score_bps,
+    };
+    let imported_sarif_eval = imported_sarif
+        .as_ref()
+        .map(|r| r.evaluate_policy(&sarif_policy));
+
+    let mut extra_sbms = keys::load_extra_sbm_manifests(&args.extra_sbms)?;
+    if let Some(ref sarif_rep) = imported_sarif {
+        let head_sha = keys::resolve_commit_sha(&args.path, None);
+        let sarif_sbm = sarif_rep.to_external_sbm(&head_sha, &sarif_policy);
+        if !sarif_sbm.unguarded_flows.is_empty() {
+            extra_sbms.push(sarif_sbm);
+        }
+    }
     let mut scan_opts = loaded_cfg.to_ledger_scan_options(Vec::new());
     scan_opts.extra_sbms = extra_sbms;
     if !args.no_cache {
@@ -353,19 +402,31 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
             .count()
     };
     let failed_probes = probe_reports.iter().filter(|p| !p.passed).count();
+    let blocking_skipped_files = g2
+        .graph
+        .skipped_files
+        .iter()
+        .filter(|s| s.kind == SkippedFileKind::NonUtf8Source || s.has_bidi_or_tag_bytes)
+        .count();
+    let sarif_ingest_passed = imported_sarif_eval.as_ref().map(|e| e.passed);
     let gate1_passed = g1.passed && unsealed_build_mutations.is_empty();
     let gate2_passed = if let Some(ref delta) = cumulative_delta {
-        delta.passed() && failed_probes == 0
+        delta.passed() && failed_probes == 0 && blocking_skipped_files == 0
     } else {
         unguarded_t0 == 0
             && g2.clone_analysis.drift_findings.is_empty()
             && g2.manifest.opaque_escapes.is_empty()
             && failed_probes == 0
+            && blocking_skipped_files == 0
     };
-    let passed = gate1_passed && gate2_passed;
+    let passed = gate1_passed && gate2_passed && sarif_ingest_passed.unwrap_or(true);
     let elapsed_ms = start.elapsed().as_millis();
 
     let sarif_log = if out_fmt == OutputFormat::Sarif || args.sarif.is_some() {
+        let imported_pair = match (&imported_sarif, &imported_sarif_eval) {
+            (Some(r), Some(e)) => Some((r, e)),
+            _ => None,
+        };
         Some(verify_to_sarif(
             &g1,
             &unsealed_build_mutations,
@@ -374,7 +435,9 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
             &g2.graph.barriers,
             &g2.clone_analysis.drift_findings,
             &probe_reports,
+            &g2.graph.skipped_files,
             cumulative_delta.as_ref(),
+            imported_pair,
             cfg.sarif.include_passing_probes,
         ))
     } else {
@@ -382,6 +445,31 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
     };
     if let (Some(ref path), Some(ref log)) = (&args.sarif, &sarif_log) {
         write_sarif_file(path, log)?;
+    }
+
+    if let Some(ref html_path) = args.html_out {
+        let repo_str = args.path.display().to_string();
+        let html_ctx = HtmlReportContext {
+            repo_path: &repo_str,
+            commit_sha: &sha,
+            passed,
+            gate1: Some(&g1),
+            unsealed_build_mutations: &unsealed_build_mutations,
+            gate2_passed,
+            manifest_digest: &g2.manifest_digest,
+            manifest: &g2.manifest,
+            clone_drift: &g2.clone_analysis.drift_findings,
+            barrier_probes: &probe_reports,
+            skipped_files: &g2.graph.skipped_files,
+            cumulative_delta: cumulative_delta.as_ref(),
+            imported_sarif: imported_sarif.as_ref(),
+            imported_sarif_eval: imported_sarif_eval.as_ref(),
+            eu_cra: None,
+            sbom_ref: sbom_ref.as_deref(),
+            elapsed_ms,
+        };
+        let html_body = render_build_trust_html(&html_ctx);
+        write_html_file(html_path, &html_body)?;
     }
 
     let markdown_body = if out_fmt == OutputFormat::Markdown || args.markdown_out.is_some() {
@@ -426,12 +514,18 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
         gate2_unguarded_tier0: unguarded_t0,
         gate2_clone_drift: g2.clone_analysis.drift_findings.len(),
         gate2_failed_barrier_probes: failed_probes,
+        gate2_skipped_files: g2.graph.skipped_files.len(),
         gate2_manifest_digest: g2.manifest_digest,
+        sarif_ingest_passed,
+        imported_sarif,
+        imported_sarif_eval,
         sbom_ref,
         sbom_digest,
+        html_out: args.html_out.as_ref().map(|p| p.display().to_string()),
         cache_stats,
         cumulative_delta,
         commit_attributions,
+        skipped_files: g2.graph.skipped_files,
         barrier_probes: probe_reports,
         elapsed_ms,
     };

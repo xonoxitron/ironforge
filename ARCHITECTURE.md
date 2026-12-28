@@ -4,7 +4,7 @@
 
 IRONFORGE is a **build-and-merge security control plane** engineered for high-velocity autonomous software factories (100k+ LOC/day AI-assisted development). Its architecture obeys four non-negotiable engineering invariants:
 
-1. **Zero Runtime LLMs in the Trusted Computing Base (TCB):** Every accept/reject decision—cleanroom integrity, cumulative $N$-PR boundary expansion, sibling clone drift, barrier probe verification, mutant-PoC execution, and `BuildTrustBundle/v1` issuance—is 100% deterministic. Coding LLMs operate exclusively upstream in untrusted sandboxes.
+1. **Zero Runtime LLMs in the Trusted Computing Base (TCB):** Every accept/reject decision - cleanroom integrity, cumulative $N$-PR boundary expansion, sibling clone drift, barrier probe verification, mutant-PoC execution, and `BuildTrustBundle/v1` issuance - is 100% deterministic. Coding LLMs operate exclusively upstream in untrusted sandboxes.
 2. **100% Safe, Pure-Rust Core (`#![forbid(unsafe_code)]`):** The entire workspace compiles natively with standard `cargo` on Linux/macOS/Windows without requiring external C compilers (`clang`) or proprietary kernel modules.
 3. **Pure-Rust Deterministic Fixed-Point Datalog + `.dl` Soufflé Export:** Cumulative $N$-PR trust-boundary reasoning executes inside an embedded semi-naive/fixed-point pure-Rust Datalog solver in `ironforge-ledger`, ensuring deterministic, zero-external-dependency execution in CI and local developer environments while supporting lossless `.dl` export for external Soufflé audits and fleet-scale analysis.
 4. **Strict Plane-A / Plane-B Privilege Separation:** Untrusted AI coding sessions run in Plane A with zero production secrets, zero signing credentials, and zero shared writeable CI caches. Only a pure typed unified diff may cross the Plane-A exit membrane into Plane B, where deterministic gates execute before hermetic rebuild and cryptographic signing.
@@ -73,7 +73,7 @@ flowchart TD
 | `ironforge-cleanroom` | Gate 1: Hermetic Context & Build Cleanroom | Fused SWAR + SIMD BLAKE3 TR39 Unicode sanitizer (`2.65 GB/s` clean, `58.6 MB/s` hostile, 1.6 KiB L1 O(1) confusable page tables), single-walk parallel `CleanroomRepoIndex`, MCP `tools/list` Merkle pinning, build-control glob lock (`Makefile`, `build.rs`, workflows, `package.json`, `ironforge.toml`, `specs/security/**`), zero-copy `PkgGate` (npm, PyPI, Cargo, `go.mod` + SRI/SHA-256 hashes), Plane-A/B diff membrane & *Clinejection* CI analyzer. |
 | `ironforge-ledger` | Gate 2: Cumulative $N$-PR Boundary Ledger | Modular multi-core `SBM/v1` extractor (Python, TS/JS, Go, Rust, Java/Kotlin Spring & JAX-RS, C/C++, Terraform/K8s/IAM, OpenAPI/MCP) with cross-file import/alias symbol resolver (`imports.rs`), external `CAISSON` `SBM/v1` ingestion (`DatalogEngine::ingest_external_sbm`), two-level BLAKE3 incremental cache (`cache.rs`, `3.60 ms` warm), borrowed-token MinHash + adaptive LSH clones, Flat-CSR active-subgraph node-major bit-parallel + sink-pull Datalog (`6.64 ms`) + Soufflé `.dl` export, `--git-window`, barrier watcher & 6-principal probes, `BULKHEAD` `ObservedEdge` ingestion. |
 | `ironforge-prooflock` | Gate 3: Adversarial Proof-Gate & Offline `proof.lock` Verifier | Spec Authority Gate (**hard ban on AI-authored specs**; supports signed `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` `SignedCtiPack`), shared `diff_util` spec/magic diff auditors, reusable pipe-drainer subprocess & opt-in `PersistentSubprocessPatchTarget` NDJSON worker pool (`4.15 ms` worker / `27.62 ms` spawn across 200 mutants), parallel `8/8` Spec-Mutant Vacuity Killer, and offline Tier-2/3 `proof.lock` certificate verification (`alethe-carcara-v1`, `autoverus-v1`, `vert-wasm-bmc-v1`, `lean4-export-v1`, `caisson-dual-lineage-v1`). |
-| `ironforge-cli` | Operator & CI UX | Single static `ironforge` binary supporting `doctor`, `lock`, `scan`, `verify-patch`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` with deterministic exit codes, `--json`, OASIS SARIF 2.1.0, GFM Markdown PR summaries (`--format markdown` / `--markdown-out`), `--diff-base`, `--extra-sbm`, `--caisson-declassifier`, `--caisson-manifest`, `--sbom-out`, `--cache-dir`, `--git-window`, and `ironforge.toml`. |
+| `ironforge-cli` | Operator & CI UX | Single static `ironforge` binary supporting `init`, `doctor`, `lock`, `scan`, `verify-patch`, `import-sarif`, `report`, `mcp`, `bundle`, `seal`, `cra-report`, `sbom`, `verify`, `demo`, and `bench` with deterministic exit codes, `--json`, bi-directional OASIS SARIF 2.1.0, zero-JS Dark/Light HTML+SVG reports (`--html` / `--html-out`), GFM Markdown PR summaries, `--diff-base`, `--extra-sbm`, `--import-sarif`, `--caisson-declassifier`, `--caisson-manifest`, `--sbom-out`, `--cache-dir`, `--git-window`, and `ironforge.toml`. |
 
 ---
 
@@ -98,9 +98,9 @@ The embedded fixed-point Datalog engine evaluates the exact canonical relations 
 - `anchor_unguarded(e, s)` and `anchor_barrier(id, ast_digest, policy_digest)`
 
 Derived blocking invariants:
-1. **`boundary_expansion(e, s, tier)`** — New unguarded path from `EXTERNAL_OR_MCP` to `TIER0_IAM`, `TIER0_SECRET`, `TIER0_EXEC`, or `TIER0_BILLING` accumulated across $N$ commits since $C_{\text{anchor}}$.
-2. **`clone_authz_drift(fn_missing, family_hash)`** — Unguarded function belonging to a clone family where $\ge 2$ and $\ge 80\%$ of siblings enforce an authorization barrier.
-3. **`barrier_mutated(b, old_digest, new_digest)`** — Content-addressed digest mutation on a registered `Barrier`, triggering mandatory Differential Behavioral Boundary Probes to catch zero-new-edge auth weakening.
+1. **`boundary_expansion(e, s, tier)`** - New unguarded path from `EXTERNAL_OR_MCP` to `TIER0_IAM`, `TIER0_SECRET`, `TIER0_EXEC`, or `TIER0_BILLING` accumulated across $N$ commits since $C_{\text{anchor}}$.
+2. **`clone_authz_drift(fn_missing, family_hash)`** - Unguarded function belonging to a clone family where $\ge 2$ and $\ge 80\%$ of siblings enforce an authorization barrier.
+3. **`barrier_mutated(b, old_digest, new_digest)`** - Content-addressed digest mutation on a registered `Barrier`, triggering mandatory Differential Behavioral Boundary Probes to catch zero-new-edge auth weakening.
 
 ### 4.3 `proof.lock` (`ironforge.proof.lock/v1`)
 Records verifiable proof entries under `spec_authority_policy: "NO_AI_AUTHORED_SPECS"`, binding each target's `target_ast_digest` to its externally anchored `spec_origin` (including human FROST `IntentSeal/v1`, operator-signed `BORESIGHT` `xonoxitron.ironforge.cti-pack.v1` `SignedCtiPack`, `BULKHEAD` sanitized reproducers, or deterministic reference oracles), vacuity kill ratio, magic-literal audit status, Tier-1 mutant-PoC bypass count (`0` required), and optional Tier-2/3 offline certificate digest (`alethe-carcara-v1`, `autoverus-v1`, `vert-wasm-bmc-v1`, `lean4-export-v1`, or `caisson-dual-lineage-v1`).
@@ -126,7 +126,7 @@ flowchart TB
     end
 
     subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["🔥 IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1 & ProofLock Foundry"]
+        IF["🔥 IRONFORGE (v0.5.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1, SARIF Ingest & ProofLock Foundry"]
         CS["🏗️ CAISSON (v0.1.1, Apache-2.0) - Watertight LangSec Parser & Wasm Sandbox Foundry (.bee & C7 WASI)"]
     end
 

@@ -309,6 +309,13 @@ pub const IRONFORGE_SARIF_RULES: &[SarifRuleSpec] = &[
         default_severity: SarifSeverity::Medium,
         tags: &["security", "ironforge-gate1", "pkggate"],
     },
+    SarifRuleSpec {
+        id: "PKGGATE_METADATA_MISSING",
+        short_description: "Offline PkgGate registry metadata absent for dependency quarantine checks",
+        full_description: "PkgGate release-age quarantine, Trusted Publisher OIDC verification, and maintainer ownership-drift checks could not run because .ironforge/pkggate-metadata.json is missing or incomplete. Fails closed under strict/CI policy.",
+        default_severity: SarifSeverity::Medium,
+        tags: &["security", "ironforge-gate1", "pkggate", "supply-chain"],
+    },
     // =========================================================================
     // Gate 2: ironforge-ledger (Cumulative N-PR Security-Boundary Ledger)
     // =========================================================================
@@ -367,6 +374,37 @@ pub const IRONFORGE_SARIF_RULES: &[SarifRuleSpec] = &[
         full_description: "Dynamic code evaluation or reflection (eval, exec, dynamic import, Reflection) defeats static reachability unless audited or waived via IntentSeal/v1.",
         default_severity: SarifSeverity::High,
         tags: &["security", "ironforge-gate2", "opaque-escape"],
+    },
+    SarifRuleSpec {
+        id: "LEDGER_UNREADABLE_OR_NON_UTF8_SOURCE",
+        short_description: "Unreadable or non-UTF-8 source file could not be parsed by Gate 2 extractor",
+        full_description: "A supported source file contained invalid UTF-8 bytes or could not be safely read. Embedding invalid UTF-8 bytes inside source files can attempt to blind static boundary extraction or smuggle Trojan Source Bidi/Tag byte sequences.",
+        default_severity: SarifSeverity::High,
+        tags: &["security", "ironforge-gate2", "evasion", "non-utf8"],
+    },
+    // =========================================================================
+    // External SARIF 2.1.0 Ingestion (SHEARWALL, METAMORPH, BORESIGHT, Semgrep, CodeQL)
+    // =========================================================================
+    SarifRuleSpec {
+        id: "SARIF_INGEST_CRITICAL_FINDING",
+        short_description: "Ingested external SARIF 2.1.0 CRITICAL security finding",
+        full_description: "An ingested OASIS SARIF 2.1.0 report from an upstream scanner (SHEARWALL, METAMORPH, BORESIGHT, Semgrep, or CodeQL) reported a CRITICAL security finding blocking build promotion.",
+        default_severity: SarifSeverity::Critical,
+        tags: &["security", "ironforge-sarif-ingest", "critical"],
+    },
+    SarifRuleSpec {
+        id: "SARIF_INGEST_CISA_KEV_FINDING",
+        short_description: "Ingested external SARIF 2.1.0 CISA KEV actively exploited vulnerability",
+        full_description: "An ingested OASIS SARIF 2.1.0 report flagged a CISA Known Exploited Vulnerability (KEV) blocking build promotion.",
+        default_severity: SarifSeverity::Critical,
+        tags: &["security", "ironforge-sarif-ingest", "cisa-kev"],
+    },
+    SarifRuleSpec {
+        id: "SARIF_INGEST_SHEARWALL_POSTURE_BELOW_THRESHOLD",
+        short_description: "Ingested SHEARWALL posture score is below configured ironforge.toml minimum",
+        full_description: "The overall posture score reported by SHEARWALL SARIF 2.1.0 fell below shearwall.min_posture_score_bps in ironforge.toml.",
+        default_severity: SarifSeverity::High,
+        tags: &["security", "ironforge-sarif-ingest", "shearwall"],
     },
     // =========================================================================
     // Gate 3: ironforge-prooflock (Spec Authority, Magic Audit, Mutant-PoC)

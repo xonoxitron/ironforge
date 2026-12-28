@@ -92,9 +92,12 @@ fn find_snapshot_file(cache_dir: &Path) -> PathBuf {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("scan-v3-") && n.ends_with(".bin"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(&format!(
+                    "scan-v{}-",
+                    ironforge_ledger::EXTRACTOR_CACHE_SCHEMA_VER
+                )) && n.ends_with(".bin")
+            })
         })
         .collect();
     entries.sort();

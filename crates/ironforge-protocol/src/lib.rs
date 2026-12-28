@@ -5,17 +5,17 @@
 //! IRONFORGE gates.
 //!
 //! ## Canonical Schemas Owned Here
-//! - **`BuildTrustBundle/v1`** (`https://ironforge.dev/BuildTrustBundle/v1`) — `in-toto` Statement
+//! - **`BuildTrustBundle/v1`** (`https://ironforge.dev/BuildTrustBundle/v1`) - `in-toto` Statement
 //!   v1 + DSSE v1.0 envelope carrying Cognitive-SLSA, `CAPLOCK` handoff, `BULKHEAD` handoff,
 //!   `proof.lock`, and the **EU CRA 2027** dossier
-//! - **`ContextLockV1`** (`ironforge.context.lock/v1`) — Hermetic rules, MCP `tools/list`,
+//! - **`ContextLockV1`** (`ironforge.context.lock/v1`) - Hermetic rules, MCP `tools/list`,
 //!   build-control locks, coding model pins, and `PkgGate` policy
-//! - **`ProofLockV1`** (`ironforge.proof.lock/v1`) — Externally anchored adversarial proof manifest
+//! - **`ProofLockV1`** (`ironforge.proof.lock/v1`) - Externally anchored adversarial proof manifest
 //!   enforcing `NO_AI_AUTHORED_SPECS`
 //! - **`SbmManifestV1` & `ObservedEdge`/`ObservedEdgeV1`** (`ironforge.sbm/v1` and
-//!   `ocsf.bulkhead.observed_edge/v1`) — Polyglot Security-Boundary Manifest and `BULKHEAD` runtime
+//!   `ocsf.bulkhead.observed_edge/v1`) - Polyglot Security-Boundary Manifest and `BULKHEAD` runtime
 //!   edge telemetry
-//! - **EU CRA 2027 Builders** — CycloneDX 1.6 SBOM, SPDX 3.0 AI-BOM, and Annex I compliance report
+//! - **EU CRA 2027 Builders** - CycloneDX 1.6 SBOM, SPDX 3.0 AI-BOM, and Annex I compliance report
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +27,7 @@ pub mod error;
 pub mod eu_cra;
 pub mod proof_lock;
 pub mod sarif;
+pub mod sarif_ingest;
 pub mod sbm;
 
 pub use intentseal_verify::{
@@ -46,9 +47,10 @@ pub use crate::bundle::{
 pub use crate::config::{
     CleanroomConfigSection, IronforgeConfig, LedgerClonesConfigSection, LedgerConfigSection,
     LedgerDeltaConfigSection, PkgGateConfigSection, ProofLockConfigSection, RepoConfigSection,
-    SarifConfigSection, CONFIG_DEFAULT_MAX_FILES, CONFIG_DEFAULT_MAX_FILE_BYTES,
-    CONFIG_DEFAULT_MUTATIONS, CONFIG_DEFAULT_PRNG_SEED, CONFIG_DEFAULT_SUBPROCESS_TIMEOUT_MS,
-    CONFIG_MAX_MUTATIONS, CONFIG_MIN_MUTATIONS, IRONFORGE_CONFIG_SCHEMA_VERSION,
+    SarifConfigSection, ShearwallConfigSection, CONFIG_DEFAULT_MAX_FILES,
+    CONFIG_DEFAULT_MAX_FILE_BYTES, CONFIG_DEFAULT_MUTATIONS, CONFIG_DEFAULT_PRNG_SEED,
+    CONFIG_DEFAULT_SUBPROCESS_TIMEOUT_MS, CONFIG_MAX_MUTATIONS, CONFIG_MIN_MUTATIONS,
+    IRONFORGE_CONFIG_SCHEMA_VERSION,
 };
 pub use crate::context_lock::{
     BuildControlFilesLock, CodingModelPin, ContextLockV1, McpServerPin, PkgGatePolicy,
@@ -81,6 +83,11 @@ pub use crate::sarif::{
     SarifReportingDescriptor, SarifResult, SarifRuleProperties, SarifRuleSpec, SarifRun,
     SarifRunBuilder, SarifSeverity, SarifTool, IRONFORGE_INFORMATION_URI, IRONFORGE_SARIF_RULES,
     SARIF_SCHEMA_URI_V2_1_0, SARIF_SRCROOT_BASE_ID, SARIF_VERSION_2_1_0,
+};
+pub use crate::sarif_ingest::{
+    extract_cves_into, ingest_sarif_json, merge_ingested_sarif_reports, IngestedSarifFinding,
+    IngestedSarifReport, IngestedSarifSeverity, SarifIngestPolicy, SarifPolicyEvaluation,
+    ShearwallPostureMeta, MAX_SARIF_INGEST_BYTES, MAX_SARIF_INGEST_RESULTS, SARIF_INGEST_SCHEMA_V1,
 };
 pub use crate::sbm::{
     encode_observed_edges_ndjson, parse_observed_edges, FlowSourceKind, ObservedEdge,

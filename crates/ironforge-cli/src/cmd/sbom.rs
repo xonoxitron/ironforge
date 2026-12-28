@@ -1,4 +1,4 @@
-//! `ironforge sbom` — Deterministic CycloneDX 1.6 SBOM generator & schema/digest verifier.
+//! `ironforge sbom` - Deterministic CycloneDX 1.6 SBOM generator & schema/digest verifier.
 //!
 //! Scans `Cargo.lock`, `Cargo.toml`, `package-lock.json`, `package.json`, `requirements*.txt`,
 //! `pyproject.toml`, and `go.mod`, deduplicates dependencies preferring pinned lockfile versions

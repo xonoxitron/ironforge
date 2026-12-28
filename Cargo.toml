@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -22,11 +22,11 @@ categories = ["development-tools", "cryptography", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal workspace crates
-intentseal-verify = { path = "crates/intentseal-verify", version = "0.4.0", default-features = false }
-ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.4.0" }
-ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.4.0" }
-ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.4.0" }
-ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.4.0" }
+intentseal-verify = { path = "crates/intentseal-verify", version = "0.5.0", default-features = false }
+ironforge-protocol = { path = "crates/ironforge-protocol", version = "0.5.0" }
+ironforge-cleanroom = { path = "crates/ironforge-cleanroom", version = "0.5.0" }
+ironforge-ledger = { path = "crates/ironforge-ledger", version = "0.5.0" }
+ironforge-prooflock = { path = "crates/ironforge-prooflock", version = "0.5.0" }
 
 # Core Serialization & RFC 8785 JCS (no_std + alloc compatible by default)
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
@@ -35,7 +35,7 @@ ryu-js = "1.0"
 serde_yaml_ng = "0.10"
 toml = "0.8"
 
-# Cryptography & Hashing (ALIGNED on rand_core 0.6 / digest 0.10 — DO NOT MIX v2/v3)
+# Cryptography & Hashing (ALIGNED on rand_core 0.6 / digest 0.10 - DO NOT MIX v2/v3)
 blake3 = { version = "1.8", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "fast", "zeroize"] }

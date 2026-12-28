@@ -256,6 +256,92 @@ pub struct ExtractedFunction {
     pub async_consumes: Vec<String>,
 }
 
+/// Reason why a supported repository file could not be parsed as UTF-8 source during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SkippedFileKind {
+    /// Supported source file contained invalid UTF-8 bytes (potential static-scanner blinding).
+    NonUtf8Source,
+    /// Supported source file exceeded configured `max_file_bytes` ceiling.
+    ExceedsMaxBytes,
+    /// Supported source file was a symlink refused for repository containment.
+    SymlinkRefused,
+    /// Supported source path was not a regular file (FIFO, socket, device).
+    NonRegularFile,
+    /// Underlying filesystem read or metadata error.
+    IoError,
+}
+
+impl SkippedFileKind {
+    /// Returns a concise uppercase code string for diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonUtf8Source => "NON_UTF8_SOURCE",
+            Self::ExceedsMaxBytes => "EXCEEDS_MAX_BYTES",
+            Self::SymlinkRefused => "SYMLINK_REFUSED",
+            Self::NonRegularFile => "NON_REGULAR_FILE",
+            Self::IoError => "IO_ERROR",
+        }
+    }
+}
+
+/// Deterministic diagnostic record emitted whenever a supported repository file is skipped
+/// instead of silently dropped during Gate 2 extraction.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SkippedFileRecord {
+    /// Repository-relative POSIX path of the skipped file.
+    pub file: String,
+    /// Classification of why the file was not parsed as UTF-8 source.
+    pub kind: SkippedFileKind,
+    /// Human-readable reason / byte-level finding summary.
+    pub detail: String,
+    /// Observed file size in bytes when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    /// `true` iff raw-byte inspection detected Trojan Source Bidi controls or Unicode Tag bytes.
+    #[serde(default)]
+    pub has_bidi_or_tag_bytes: bool,
+}
+
+/// Scans raw (possibly non-UTF-8) file bytes for UTF-8 encodings of hostile TR39 Trojan Source
+/// Bidirectional controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`)
+/// or Unicode Tag smuggling characters (`U+E0000..=U+E007F`).
+#[must_use]
+pub fn contains_hostile_unicode_bytes(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b0 = bytes[i];
+        if b0 == 0xD8 && i + 1 < len && bytes[i + 1] == 0x9C {
+            // U+061C ARABIC LETTER MARK
+            return true;
+        }
+        if b0 == 0xE2 && i + 2 < len {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            // U+200E..U+200F (LRM/RLM) or U+202A..U+202E (LRE/RLE/PDF/LRO/RLO)
+            if b1 == 0x80 && (matches!(b2, 0x8E | 0x8F) || (0xAA..=0xAE).contains(&b2)) {
+                return true;
+            }
+            // U+2066..U+2069 (LRI/RLI/FSI/PDI)
+            if b1 == 0x81 && (0xA6..=0xA9).contains(&b2) {
+                return true;
+            }
+        }
+        if b0 == 0xF3 && i + 3 < len && bytes[i + 1] == 0xA0 {
+            let b2 = bytes[i + 2];
+            let b3 = bytes[i + 3];
+            // U+E0000..=U+E007F Unicode Tag block
+            if matches!(b2, 0x80 | 0x81) && (0x80..=0xBF).contains(&b3) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Complete extracted static security-boundary IR feeding Datalog evaluation and clone detection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedGraph {
@@ -279,6 +365,10 @@ pub struct ExtractedGraph {
     pub node_escapes: Vec<(String, String)>,
     /// Count of source/IaC/spec files scanned.
     pub files_scanned: usize,
+    /// Deterministically sorted records of supported files that could not be parsed as UTF-8
+    /// (non-UTF-8 source, oversized files, symlinks, or I/O errors) - zero silent skips!
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<SkippedFileRecord>,
 }
 
 impl ExtractedGraph {
@@ -495,6 +585,11 @@ pub fn extract_repository(
     extract_repository_cold(repo_root, commit_sha, options)
 }
 
+pub(crate) enum ReadFileOutcome {
+    Utf8(String),
+    Skipped(SkippedFileRecord),
+}
+
 pub(crate) fn extract_repository_cold(
     repo_root: &Path,
     commit_sha: String,
@@ -504,46 +599,157 @@ pub(crate) fn extract_repository_cold(
     let max_bytes_u64 = options.max_file_bytes as u64;
 
     // Extract files in parallel; `rayon::IndexedParallelIterator::collect()` preserves exact input order.
-    let outputs: Vec<Option<FileExtractOutput>> = paths
+    let outputs: Vec<Result<FileExtractOutput, SkippedFileRecord>> = paths
         .par_iter()
-        .map(|(rel, abs, ext_lower)| {
-            let content = read_regular_file_bounded(abs, max_bytes_u64)?;
-            Some(extract_single_file(rel, ext_lower, &content))
-        })
+        .map(
+            |(rel, abs, ext_lower)| match read_regular_file_checked(rel, abs, max_bytes_u64) {
+                ReadFileOutcome::Utf8(content) => Ok(extract_single_file(rel, ext_lower, &content)),
+                ReadFileOutcome::Skipped(record) => Err(record),
+            },
+        )
         .collect();
 
     let mut ctx = ExtractorState::new(commit_sha);
-    for out in outputs.into_iter().flatten() {
-        ctx.merge_file_output(out);
+    for item in outputs {
+        match item {
+            Ok(out) => ctx.merge_file_output(out),
+            Err(skipped) => ctx.record_skipped_file(skipped),
+        }
     }
 
     Ok(ctx.finalize())
 }
 
-pub(crate) fn read_regular_file_bytes_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > max_bytes {
-        return None;
+pub(crate) fn read_regular_file_checked(
+    rel_path: &str,
+    path: &Path,
+    max_bytes: u64,
+) -> ReadFileOutcome {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            return ReadFileOutcome::Skipped(SkippedFileRecord {
+                file: rel_path.to_string(),
+                kind: SkippedFileKind::IoError,
+                detail: format!("failed to stat source file: {err}"),
+                byte_len: None,
+                has_bidi_or_tag_bytes: false,
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::SymlinkRefused,
+            detail: "refused symlink source file".to_string(),
+            byte_len: None,
+            has_bidi_or_tag_bytes: false,
+        });
     }
-    let file = File::open(path).ok()?;
+    if !meta.file_type().is_file() {
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::NonRegularFile,
+            detail: "refused non-regular source file".to_string(),
+            byte_len: None,
+            has_bidi_or_tag_bytes: false,
+        });
+    }
+    if meta.len() > max_bytes {
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::ExceedsMaxBytes,
+            detail: format!(
+                "source file size ({} bytes) exceeds max_file_bytes ({max_bytes})",
+                meta.len()
+            ),
+            byte_len: Some(meta.len()),
+            has_bidi_or_tag_bytes: false,
+        });
+    }
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return ReadFileOutcome::Skipped(SkippedFileRecord {
+                file: rel_path.to_string(),
+                kind: SkippedFileKind::IoError,
+                detail: format!("failed to open source file: {err}"),
+                byte_len: Some(meta.len()),
+                has_bidi_or_tag_bytes: false,
+            });
+        }
+    };
     // Re-verify opened fd is a regular file (defends against FIFO/device swap).
-    let fd_meta = file.metadata().ok()?;
+    let fd_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            return ReadFileOutcome::Skipped(SkippedFileRecord {
+                file: rel_path.to_string(),
+                kind: SkippedFileKind::IoError,
+                detail: format!("failed to fstat opened source file: {err}"),
+                byte_len: Some(meta.len()),
+                has_bidi_or_tag_bytes: false,
+            });
+        }
+    };
     if !fd_meta.is_file() {
-        return None;
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::NonRegularFile,
+            detail: "opened descriptor is not a regular file".to_string(),
+            byte_len: None,
+            has_bidi_or_tag_bytes: false,
+        });
     }
+
     let cap = fd_meta.len().min(max_bytes) as usize;
     let mut bytes = Vec::with_capacity(cap);
     let limit = max_bytes.saturating_add(1);
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    if (bytes.len() as u64) > max_bytes {
-        return None;
+    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::IoError,
+            detail: format!("failed to read source file bytes: {err}"),
+            byte_len: Some(fd_meta.len()),
+            has_bidi_or_tag_bytes: false,
+        });
     }
-    Some(bytes)
-}
+    if (bytes.len() as u64) > max_bytes {
+        return ReadFileOutcome::Skipped(SkippedFileRecord {
+            file: rel_path.to_string(),
+            kind: SkippedFileKind::ExceedsMaxBytes,
+            detail: format!("source file read exceeded max_file_bytes ({max_bytes} bytes)"),
+            byte_len: Some(bytes.len() as u64),
+            has_bidi_or_tag_bytes: false,
+        });
+    }
 
-pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
-    let bytes = read_regular_file_bytes_bounded(path, max_bytes)?;
-    String::from_utf8(bytes).ok()
+    let byte_len = bytes.len() as u64;
+    match String::from_utf8(bytes) {
+        Ok(content) => ReadFileOutcome::Utf8(content),
+        Err(err) => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let raw_bytes = err.into_bytes();
+            let has_bidi_or_tag = contains_hostile_unicode_bytes(&raw_bytes);
+            let detail = if has_bidi_or_tag {
+                format!(
+                    "non-UTF-8 source file ({byte_len} bytes, invalid UTF-8 at byte {valid_up_to}) ALSO contains hostile Bidi/Unicode-Tag byte sequences"
+                )
+            } else {
+                format!(
+                    "non-UTF-8 source file ({byte_len} bytes, invalid UTF-8 at byte {valid_up_to}); cannot be parsed as UTF-8 source"
+                )
+            };
+            ReadFileOutcome::Skipped(SkippedFileRecord {
+                file: rel_path.to_string(),
+                kind: SkippedFileKind::NonUtf8Source,
+                detail,
+                byte_len: Some(byte_len),
+                has_bidi_or_tag_bytes: has_bidi_or_tag,
+            })
+        }
+    }
 }
 
 /// Extracts an [`ExtractedGraph`] directly from an in-memory map of `(repo_relative_path -> content)`.
@@ -840,6 +1046,7 @@ pub(crate) struct ExtractorState {
     node_escapes: Vec<(String, String)>,
     file_imports: Vec<(String, Vec<FileImport>)>,
     scanned_files: Vec<String>,
+    skipped_files: Vec<SkippedFileRecord>,
     files_scanned: usize,
     seen_sink_ids: HashSet<String, FxBuildHasher>,
     seen_barrier_ids: HashSet<String, FxBuildHasher>,
@@ -859,11 +1066,16 @@ impl ExtractorState {
             node_escapes: Vec::new(),
             file_imports: Vec::new(),
             scanned_files: Vec::new(),
+            skipped_files: Vec::new(),
             files_scanned: 0,
             seen_sink_ids: HashSet::with_hasher(FxBuildHasher),
             seen_barrier_ids: HashSet::with_hasher(FxBuildHasher),
             seen_escape_ids: HashSet::with_hasher(FxBuildHasher),
         }
+    }
+
+    pub(crate) fn record_skipped_file(&mut self, record: SkippedFileRecord) {
+        self.skipped_files.push(record);
     }
 
     pub(crate) fn merge_file_output(&mut self, out: FileExtractOutput) {
@@ -1311,6 +1523,8 @@ impl ExtractorState {
         self.opaque_escapes.sort_by(|a, b| a.id.cmp(&b.id));
         self.node_escapes.sort();
         self.node_escapes.dedup();
+        self.skipped_files.sort();
+        self.skipped_files.dedup();
 
         call_edges_vec.sort_unstable();
         call_edges_vec.dedup();
@@ -1326,6 +1540,7 @@ impl ExtractorState {
             opaque_escapes: self.opaque_escapes,
             node_escapes: self.node_escapes,
             files_scanned: self.files_scanned,
+            skipped_files: self.skipped_files,
         }
     }
 }

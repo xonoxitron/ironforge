@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "intentseal-verify"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "blake3",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-cleanroom"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-ledger"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-prooflock"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "blake3",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "ironforge-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "blake3",

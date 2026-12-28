@@ -1,4 +1,4 @@
-//! `ironforge lock` — BLAKE3 Merkle `context.lock` generator & drift verifier.
+//! `ironforge lock` - BLAKE3 Merkle `context.lock` generator & drift verifier.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

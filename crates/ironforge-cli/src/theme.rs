@@ -8,19 +8,19 @@ use std::env;
 use ironforge_cleanroom::Severity;
 use owo_colors::{OwoColorize as _, Rgb};
 
-/// Molten Ember Orange (`#FF6B35`) — primary IRONFORGE forge accent.
+/// Molten Ember Orange (`#FF6B35`) - primary IRONFORGE forge accent.
 pub const MOLTEN: Rgb = Rgb(255, 107, 53);
-/// Forge Gold / Amber (`#FFB84D`) — warnings, key highlights, timings.
+/// Forge Gold / Amber (`#FFB84D`) - warnings, key highlights, timings.
 pub const AMBER: Rgb = Rgb(255, 184, 77);
-/// Forged Steel Slate (`#94A3B8`) — borders, labels, secondary metadata.
+/// Forged Steel Slate (`#94A3B8`) - borders, labels, secondary metadata.
 pub const STEEL: Rgb = Rgb(148, 163, 184);
-/// Tempered Steel Blue (`#6495ED`) — cryptographic digests, URIs, schemas.
+/// Tempered Steel Blue (`#6495ED`) - cryptographic digests, URIs, schemas.
 pub const STEEL_BLUE: Rgb = Rgb(100, 149, 237);
-/// Verified Emerald (`#2ECC71`) — PASS / VERIFIED / KILLED / SEALED.
+/// Verified Emerald (`#2ECC71`) - PASS / VERIFIED / KILLED / SEALED.
 pub const EMERALD: Rgb = Rgb(46, 204, 113);
-/// Molten Crimson (`#EF4444`) — FAIL / BLOCKED / CRITICAL.
+/// Molten Crimson (`#EF4444`) - FAIL / BLOCKED / CRITICAL.
 pub const CRIMSON: Rgb = Rgb(239, 68, 68);
-/// Bright White (`#F8FAFC`) — crisp primary headings and values.
+/// Bright White (`#F8FAFC`) - crisp primary headings and values.
 pub const WHITE: Rgb = Rgb(248, 250, 252);
 
 /// Returns `true` when ANSI color output should be emitted.

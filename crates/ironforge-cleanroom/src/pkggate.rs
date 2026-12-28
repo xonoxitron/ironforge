@@ -183,6 +183,9 @@ pub enum PkgGateFindingKind {
     DangerousLifecycleHook,
     /// Non-empty install lifecycle script requiring zero-network WASI sandboxing.
     LifecycleHookRequiresSandbox,
+    /// Offline registry provenance metadata (`.ironforge/pkggate-metadata.json`) is absent or
+    /// incomplete for declared dependencies while quarantine/provenance policy checks are enabled.
+    MetadataMissing,
 }
 
 impl PkgGateFindingKind {
@@ -197,6 +200,7 @@ impl PkgGateFindingKind {
             Self::SlopsquatSuspected => "PKGGATE_SLOPSQUAT",
             Self::DangerousLifecycleHook => "PKGGATE_DANGEROUS_HOOK",
             Self::LifecycleHookRequiresSandbox => "PKGGATE_HOOK_SANDBOX",
+            Self::MetadataMissing => "PKGGATE_METADATA_MISSING",
         }
     }
 }
@@ -260,13 +264,19 @@ impl Default for PkgGateOptions {
 /// Aggregated output of [`audit_repo_packages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkgGateReport {
-    /// All parsed dependencies across npm, Python, and Cargo manifests/lockfiles.
+    /// All parsed dependencies across npm, Python, Cargo, and Go manifests/lockfiles.
     pub dependencies: Vec<ParsedDependency>,
-    /// All policy violations, typosquat/slopsquat alerts, and lifecycle-hook findings.
+    /// All policy violations, typosquat/slopsquat alerts, missing-metadata diagnostics, and lifecycle-hook findings.
     pub findings: Vec<PkgGateFinding>,
     /// Deterministic `"blake3:<64-hex>"` Merkle root over all parsed `(ecosystem, name, version)` tuples.
     pub pkggate_lock_digest: String,
-    /// `true` iff zero `High` or `Critical` findings exist (and zero findings overall if strict).
+    /// `true` iff at least one offline registry metadata record was loaded (`.ironforge/pkggate-metadata.json` or options).
+    #[serde(default)]
+    pub metadata_present: bool,
+    /// Count of unique non-allowlisted dependencies lacking offline registry provenance metadata.
+    #[serde(default)]
+    pub unverified_dependencies_count: usize,
+    /// `true` iff zero `PkgGate` findings exist.
     pub clean: bool,
 }
 
@@ -1987,7 +1997,7 @@ pub fn inspect_package_json(
                         file: file.to_string(),
                         line,
                         message: format!(
-                            "Dangerous npm `{hook}` lifecycle hook executes shell/network/credential command (`{trimmed}`) — s1ngularity/Nx vector"
+                            "Dangerous npm `{hook}` lifecycle hook executes shell/network/credential command (`{trimmed}`) - s1ngularity/Nx vector"
                         ),
                         remediation:
                             "Block unverified install scripts (`npm ci --ignore-scripts`) and quarantine inside `wasi-zero-net-no-home`"
@@ -3660,7 +3670,10 @@ pub fn audit_repo_packages_with_index(
     let mut meta_by_name: BTreeMap<(PackageEcosystem, String), PackageReleaseMetadata> =
         BTreeMap::new();
 
-    for meta in load_repo_metadata_file(repo_root)?
+    let loaded_repo_meta = load_repo_metadata_file(repo_root)?;
+    let metadata_present = !loaded_repo_meta.is_empty() || !options.registry_metadata.is_empty();
+
+    for meta in loaded_repo_meta
         .into_iter()
         .chain(options.registry_metadata.iter().cloned())
     {
@@ -3674,14 +3687,17 @@ pub fn audit_repo_packages_with_index(
     const PARALLEL_NAME_CHECK_THRESHOLD: usize = 256;
     let mut checked_names: BTreeSet<(PackageEcosystem, String, String)> = BTreeSet::new();
     let mut checked_meta: BTreeSet<(PackageEcosystem, String, String)> = BTreeSet::new();
+    let mut unverified_deps: BTreeSet<(PackageEcosystem, String)> = BTreeSet::new();
+    let mut first_unverified_eco: Option<PackageEcosystem> = None;
     let mut name_check_targets: Vec<&ParsedDependency> = Vec::new();
 
     for dep in &dependencies {
         let norm = normalize_pkg_name(dep.ecosystem, &dep.name);
         let clean_ver = strip_version_prefix(&dep.version).to_string();
+        let is_allowlisted = options.allowlisted_packages.contains(&dep.name)
+            || options.allowlisted_packages.contains(&norm);
 
-        if !options.allowlisted_packages.contains(&dep.name)
-            && !options.allowlisted_packages.contains(&norm)
+        if !is_allowlisted
             && checked_names.insert((dep.ecosystem, norm.clone(), dep.source_file.clone()))
         {
             name_check_targets.push(dep);
@@ -3700,7 +3716,70 @@ pub fn audit_repo_packages_with_index(
                     options.now,
                 ));
             }
+        } else if !is_allowlisted {
+            if first_unverified_eco.is_none() {
+                first_unverified_eco = Some(dep.ecosystem);
+            }
+            unverified_deps.insert((dep.ecosystem, norm));
         }
+    }
+
+    // Fail-closed transparency: never silently pass PkgGate quarantine/OIDC/drift checks when
+    // offline metadata (`.ironforge/pkggate-metadata.json`) is missing or omits dependencies!
+    let policy_requires_metadata = options.policy.per_version_min_age_days > 0
+        || options.policy.require_trusted_publisher
+        || options.policy.alert_on_maintainer_drift;
+    let unverified_dependencies_count = unverified_deps.len();
+    if policy_requires_metadata && unverified_dependencies_count > 0 {
+        let mut unchecked_checks = Vec::new();
+        if options.policy.per_version_min_age_days > 0 {
+            unchecked_checks.push(format!(
+                "{}d release-age quarantine",
+                options.policy.per_version_min_age_days
+            ));
+        }
+        if options.policy.require_trusted_publisher {
+            unchecked_checks.push("Trusted Publisher OIDC".to_string());
+        }
+        if options.policy.alert_on_maintainer_drift {
+            unchecked_checks.push("maintainer ownership drift".to_string());
+        }
+        let sample_names: Vec<String> = unverified_deps
+            .iter()
+            .take(5)
+            .map(|(eco, name)| format!("{}:{}", eco.as_str(), name))
+            .collect();
+        let more_suffix = if unverified_dependencies_count > 5 {
+            format!(" (+{} more)", unverified_dependencies_count - 5)
+        } else {
+            String::new()
+        };
+        let status_prefix = if metadata_present {
+            format!(
+                "Incomplete PkgGate offline metadata ({DEFAULT_PKGGATE_METADATA_PATH}): {unverified_dependencies_count} dependency(ies) unverified"
+            )
+        } else {
+            format!(
+                "Missing PkgGate offline metadata ({DEFAULT_PKGGATE_METADATA_PATH} absent): {unverified_dependencies_count} dependency(ies) could not be checked"
+            )
+        };
+        findings.push(PkgGateFinding {
+            kind: PkgGateFindingKind::MetadataMissing,
+            severity: Severity::Medium,
+            ecosystem: first_unverified_eco.unwrap_or(PackageEcosystem::Npm),
+            package: DEFAULT_PKGGATE_METADATA_PATH.to_string(),
+            version: String::new(),
+            file: DEFAULT_PKGGATE_METADATA_PATH.to_string(),
+            line: 1,
+            message: format!(
+                "{status_prefix} for [{}] ({}{more_suffix})",
+                unchecked_checks.join(", "),
+                sample_names.join(", ")
+            ),
+            remediation: format!(
+                "Populate `{DEFAULT_PKGGATE_METADATA_PATH}` (or configure `pkggate.metadata_path` in `ironforge.toml`) with registry provenance metadata; fails closed under `--strict` / CI policy"
+            ),
+        });
     }
 
     if name_check_targets.len() >= PARALLEL_NAME_CHECK_THRESHOLD {
@@ -3749,6 +3828,8 @@ pub fn audit_repo_packages_with_index(
         clean: findings.is_empty(),
         findings,
         pkggate_lock_digest,
+        metadata_present,
+        unverified_dependencies_count,
     })
 }
 
