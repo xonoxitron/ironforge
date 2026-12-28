@@ -186,17 +186,18 @@ docker compose run --rm plane-b-verifier
 
 ---
 
-## 6. Composing the Unified 5-Tool `xonoxitron` Sovereign Cyberdefense Suite
+## 6. Composing the Unified 9-Pillar `xonoxitron` Cybersecurity Suite
 
-IRONFORGE runs **100% standalone** on Day 1, and composes natively with all four sibling repositories (`BORESIGHT`, `CAISSON`, `CAPLOCK`, and `BULKHEAD`) over open wire contracts with zero runtime LLMs in any blocking path:
+**`🔥 IRONFORGE`** runs **100% standalone** on Day 1, and composes natively with all sibling repositories across the 9-pillar suite (`⚡ ASMIE`, `🎯 BORESIGHT`, `💀 METAMORPH`, `🛡️ BOUNTY-REPORT-STUDIO`, `🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`) over open wire contracts with zero runtime LLMs in any blocking path (see the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 complete recipes):
 
-- **`BORESIGHT` (Pillar 0 — Offline Threat Intelligence & Enrichment):**
-  - Enrich IRONFORGE SARIF 2.1.0 or deterministic CycloneDX 1.6 SBOM artifacts offline against CISA KEV, 6.3K+ CVEs, and 15.3K+ HackerOne precedents in one command:
+- **`🎯 BORESIGHT` (Pillar 0B - Offline Threat Intelligence & Enrichment) & `🛡️ BOUNTY-REPORT-STUDIO` (Pillar 0D - Disclosure Workbench):**
+  - Enrich IRONFORGE SARIF 2.1.0 or deterministic CycloneDX 1.6 SBOM artifacts offline against CISA KEV, 6.3K+ CVEs, and 15.3K+ HackerOne precedents, or import SARIF directly into redacted disclosure dossiers:
     ```bash
     ironforge verify . --sarif /tmp/if.sarif && boresight enrich /tmp/if.sarif --fail-on kev
+    bounty-studio import-sarif /tmp/if.sarif --program hackerone -o /tmp/draft.json
     ```
   - Operator-signed `BORESIGHT` CTI property packs (`xonoxitron.ironforge.cti-pack.v1`) feed directly into IRONFORGE Gate 3 (`SignedCtiPack`) while strictly preserving `NO_AI_AUTHORED_SPECS`.
-- **`CAISSON` (Pillar 2 — Dual-Lineage LangSec Guard & C7 Declassifier Foundry):**
+- **`🏗️ CAISSON` (Pillar 2 - Watertight LangSec Parser & Wasm Sandbox Foundry):**
   - Fold `CAISSON` AST-extracted C/C++ `SBM/v1` manifests (`CAISSON_LANGSEC_GUARD` / `CAISSON_C7_DECLASSIFIER`) directly into IRONFORGE Gate 2 Datalog evaluation:
     ```bash
     ironforge scan . --extra-sbm dist/caisson-c7.sbm.json --json
@@ -213,5 +214,6 @@ IRONFORGE runs **100% standalone** on Day 1, and composes natively with all four
     ```
   - Verify `CAISSON` offline dual-lineage formal certificates (`certificate_format: "caisson-dual-lineage-v1"`) natively in Gate 3 `proof.lock`.
 - **`IntentSeal/v1`** (`crates/intentseal-verify`): Supply out-of-band FIDO2/FROST quorum seals when intentionally editing locked build/CI files, ratifying a new Tier-0 boundary anchor $C_{\text{anchor}}$, or anchoring security specifications.
-- **`CAPLOCK` (Pillar 3 — Cross-OS L7 Capability & IFC Mesh):** Consume `predicate.caplock_handoff` from `BuildTrustBundle/v1` to pin live MCP `tools/list` BLAKE3 roots, `caisson://declassifier/<id>` C7 declassifier digests, and default-deny Tier-0 `EBDP/v1` sinks.
-- **`BULKHEAD` (Pillar 4 — Linux eBPF Host Containment Plane):** Consume `predicate.bulkhead_handoff` to pre-seed expected service edges, multi-tenant `shared_daemon_profile` immutability weights, and RAM-KEV symbol maps; stream `OCSF ObservedEdgeV1` records back into `ironforge-ledger` to close async-bus and dynamic-reflection edges.
+- **`🔐 CAPLOCK` (Pillar 3 - Cross-OS L7 Capability & IFC Mesh):** Consume `predicate.caplock_handoff` from `BuildTrustBundle/v1` to pin live MCP `tools/list` BLAKE3 roots, `caisson://declassifier/<id>` C7 declassifier digests, and default-deny Tier-0 `EBDP/v1` sinks.
+- **`⚓ BULKHEAD` (Pillar 4 - Linux eBPF Host Containment Plane):** Consume `predicate.bulkhead_handoff` to pre-seed expected service edges, multi-tenant `shared_daemon_profile` immutability weights, and RAM-KEV symbol maps; stream `OCSF ObservedEdgeV1` records back into `ironforge-ledger` to close async-bus and dynamic-reflection edges.
+- **`🧱 SHEARWALL` (Pillar 5 - Silicon-to-Supercluster Dynamic Hardening Engine):** Synthesize conflict-free `ironforge.toml` policies from live target snapshots (`shearwall export --format suite`) and verify 55-regulation coverage offline with `shearwall-bridge`.
