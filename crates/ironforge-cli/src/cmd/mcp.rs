@@ -322,6 +322,7 @@ fn handle_tools_list() -> Value {
                     "properties": {
                         "sarif_path": { "type": "string", "description": "Workspace-relative path to SARIF 2.1.0 JSON file." },
                         "block_high": { "type": "boolean", "description": "Also block on HIGH findings in addition to CRITICAL/KEV." },
+                        "fail_on_review": { "type": "boolean", "description": "Also evaluate SARIF kind=review (ManualVerify) entries against blocking policy (default: false)." },
                         "min_posture_score_bps": { "type": "integer", "description": "Optional minimum SHEARWALL posture score (0..=10000 bps)." }
                     }
                 }
@@ -667,6 +668,10 @@ fn tool_import_sarif(root: &Path, args: &Value) -> Result<Value> {
             .unwrap_or(false),
         block_medium: false,
         block_cisa_kev: true,
+        fail_on_review: args
+            .get("fail_on_review")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         min_posture_score_bps: args
             .get("min_posture_score_bps")
             .and_then(Value::as_u64)

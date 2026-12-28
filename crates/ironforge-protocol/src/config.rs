@@ -325,6 +325,10 @@ pub struct ShearwallConfigSection {
     /// Fail closed when ingested SARIF 2.1.0 contains any CISA KEV finding (default: `true`).
     #[serde(default = "default_true")]
     pub block_cisa_kev: bool,
+    /// Include SARIF `kind == "review"` (`ManualVerify`) entries in build-gate blocking
+    /// (default: `false`, treating `review` entries as advisory/informational).
+    #[serde(default)]
+    pub fail_on_review: bool,
     /// Optional compiler hardening directive: enforce `#![forbid(unsafe_code)]` for Rust targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_forbid_unsafe: Option<bool>,
@@ -346,6 +350,7 @@ impl Default for ShearwallConfigSection {
             min_posture_score_bps: None,
             block_critical_sarif: true,
             block_cisa_kev: true,
+            fail_on_review: false,
             rust_forbid_unsafe: None,
             c_cxx_flags: Vec::new(),
             linker_flags: Vec::new(),

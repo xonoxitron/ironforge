@@ -131,6 +131,15 @@ pub struct IngestedSarifFinding {
     pub finding_digest: String,
 }
 
+impl IngestedSarifFinding {
+    /// Returns `true` when this finding is a SARIF `kind == "review"` entry
+    /// (for example, `SHEARWALL` `ManualVerify` missing-fact controls).
+    #[must_use]
+    pub fn is_review(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("review")
+    }
+}
+
 /// Complete structured report produced by [`ingest_sarif_json`] or [`merge_ingested_sarif_reports`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestedSarifReport {
@@ -159,6 +168,9 @@ pub struct IngestedSarifReport {
     pub info_count: usize,
     /// Count of findings flagged as CISA KEV.
     pub kev_count: usize,
+    /// Count of advisory SARIF `kind == "review"` (`ManualVerify`) findings.
+    #[serde(default)]
+    pub review_count: usize,
     /// Sorted unique CVEs across all ingested findings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unique_cves: Vec<String>,
@@ -177,6 +189,10 @@ pub struct SarifIngestPolicy {
     pub block_medium: bool,
     /// Block build if any CISA KEV finding is present regardless of numeric score (default: `true`).
     pub block_cisa_kev: bool,
+    /// Evaluate SARIF `kind == "review"` (`ManualVerify`) entries against blocking policy
+    /// (default: `false`, treating `review` entries as advisory/informational unless opted in).
+    #[serde(default)]
+    pub fail_on_review: bool,
     /// Optional minimum `SHEARWALL` overall posture score in basis points (`0..=10000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_posture_score_bps: Option<u32>,
@@ -189,6 +205,7 @@ impl Default for SarifIngestPolicy {
             block_high: false,
             block_medium: false,
             block_cisa_kev: true,
+            fail_on_review: false,
             min_posture_score_bps: None,
         }
     }
@@ -201,6 +218,9 @@ pub struct SarifPolicyEvaluation {
     pub passed: bool,
     /// Findings that violated the active fail-closed policy.
     pub blocking_findings: Vec<IngestedSarifFinding>,
+    /// Advisory SARIF `kind == "review"` (`ManualVerify`) findings excluded from blocking by default.
+    #[serde(default)]
+    pub advisory_review_count: usize,
     /// Human-readable blocking reason summaries.
     pub blocking_reasons: Vec<String>,
 }
@@ -522,13 +542,22 @@ pub fn merge_ingested_sarif_reports(reports: &[IngestedSarifReport]) -> Ingested
 
 impl IngestedSarifReport {
     /// Evaluates fail-closed policy thresholds (`CRITICAL`, `CISA KEV`, optional `HIGH`/`MEDIUM`,
-    /// and optional `SHEARWALL` `min_posture_score_bps`) against this ingested SARIF report.
+    /// optional `fail_on_review`, and optional `SHEARWALL` `min_posture_score_bps`) against this
+    /// ingested SARIF report.
+    ///
+    /// By default (`policy.fail_on_review == false`), SARIF `kind == "review"` (`ManualVerify`)
+    /// entries are treated as advisory/informational and do not block CI or enter `SBM/v1`.
     #[must_use]
     pub fn evaluate_policy(&self, policy: &SarifIngestPolicy) -> SarifPolicyEvaluation {
         let mut blocking_findings = Vec::new();
         let mut blocking_reasons = Vec::new();
+        let mut advisory_review_count = 0usize;
 
         for f in &self.findings {
+            if f.is_review() && !policy.fail_on_review {
+                advisory_review_count += 1;
+                continue;
+            }
             let mut blocked = false;
             if policy.block_cisa_kev && f.cisa_kev {
                 blocked = true;
@@ -578,6 +607,7 @@ impl IngestedSarifReport {
         SarifPolicyEvaluation {
             passed: blocking_findings.is_empty() && blocking_reasons.is_empty(),
             blocking_findings,
+            advisory_review_count,
             blocking_reasons,
         }
     }
@@ -690,6 +720,7 @@ fn finalize_ingested_report(
     let mut low_count = 0usize;
     let mut info_count = 0usize;
     let mut kev_count = 0usize;
+    let mut review_count = 0usize;
     let mut unique_cves = BTreeSet::new();
 
     for f in &findings {
@@ -702,6 +733,9 @@ fn finalize_ingested_report(
         }
         if f.cisa_kev {
             kev_count += 1;
+        }
+        if f.is_review() {
+            review_count += 1;
         }
         for cve in &f.cves {
             unique_cves.insert(cve.clone());
@@ -721,6 +755,7 @@ fn finalize_ingested_report(
         low_count,
         info_count,
         kev_count,
+        review_count,
         unique_cves: unique_cves.into_iter().collect(),
         findings,
     }
@@ -1264,5 +1299,187 @@ mod tests {
     fn rejects_wrong_sarif_version() {
         let err = ingest_sarif_json(r#"{"version":"1.0.0","runs":[]}"#).unwrap_err();
         assert!(err.to_string().contains("unsupported SARIF version"));
+    }
+
+    #[test]
+    fn shearwall_review_entries_are_advisory_by_default_while_fail_critical_and_high_block() {
+        // 1. Review-only SHEARWALL SARIF (ManualVerify missing-fact controls with high/critical
+        //    rule severity and kevPriority) MUST NOT block CI or project SBM sinks by default.
+        let review_only_raw = r#"{
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "SHEARWALL",
+                        "semanticVersion": "0.2.0",
+                        "rules": [
+                            {
+                                "id": "SW-NET-008",
+                                "shortDescription": { "text": "IMDSv2 hop-limit enforcement" },
+                                "defaultConfiguration": { "level": "error" },
+                                "properties": {
+                                    "security-severity": "9.5",
+                                    "kevPriority": true,
+                                    "tags": ["security", "cisa-kev", "network"]
+                                }
+                            },
+                            {
+                                "id": "SW-OCI-003",
+                                "shortDescription": { "text": "Rootless container runtime" },
+                                "defaultConfiguration": { "level": "error" },
+                                "properties": {
+                                    "security-severity": "7.8",
+                                    "kevPriority": false,
+                                    "tags": ["security", "containers"]
+                                }
+                            }
+                        ]
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "SW-NET-008",
+                        "ruleIndex": 0,
+                        "level": "note",
+                        "kind": "review",
+                        "message": { "text": "[SW-NET-008] Observed: Missing fact cloud.imds_v2 | ManualVerify" }
+                    },
+                    {
+                        "ruleId": "SW-OCI-003",
+                        "ruleIndex": 1,
+                        "level": "note",
+                        "kind": "review",
+                        "message": { "text": "[SW-OCI-003] Observed: Missing fact oci.rootless | ManualVerify" }
+                    }
+                ]
+            }]
+        }"#;
+
+        let review_report = ingest_sarif_json(review_only_raw).expect("ingest review-only sarif");
+        assert_eq!(review_report.total_findings, 2);
+        assert_eq!(review_report.review_count, 2);
+
+        let default_policy = SarifIngestPolicy::default();
+        let default_eval = review_report.evaluate_policy(&default_policy);
+        assert!(
+            default_eval.passed,
+            "kind=review ManualVerify controls must not fail CI by default"
+        );
+        assert!(default_eval.blocking_findings.is_empty());
+        assert_eq!(default_eval.advisory_review_count, 2);
+
+        let default_sbm = review_report
+            .to_external_sbm("2222222222222222222222222222222222222222", &default_policy);
+        default_sbm.validate().expect("empty external sbm valid");
+        assert!(
+            default_sbm.unguarded_flows.is_empty(),
+            "kind=review entries must not project into SBM/v1 by default"
+        );
+
+        // Explicit opt-in (`fail_on_review: true`) blocks CRITICAL/KEV review entries.
+        let strict_review_policy = SarifIngestPolicy {
+            fail_on_review: true,
+            ..SarifIngestPolicy::default()
+        };
+        let strict_eval = review_report.evaluate_policy(&strict_review_policy);
+        assert!(!strict_eval.passed);
+        assert_eq!(strict_eval.advisory_review_count, 0);
+        assert_eq!(strict_eval.blocking_findings.len(), 1);
+        assert_eq!(strict_eval.blocking_findings[0].rule_id, "SW-NET-008");
+        let strict_sbm = review_report.to_external_sbm(
+            "2222222222222222222222222222222222222222",
+            &strict_review_policy,
+        );
+        assert_eq!(strict_sbm.unguarded_flows.len(), 1);
+
+        // 2. Mixed SHEARWALL SARIF: real `kind: "fail"` CRITICAL & HIGH still fail closed while
+        //    `kind: "review"` ManualVerify entries stay advisory and excluded from SBM/v1.
+        let mixed_raw = r#"{
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "SHEARWALL",
+                        "semanticVersion": "0.2.0",
+                        "rules": [
+                            {
+                                "id": "SW-AIH-001",
+                                "shortDescription": { "text": "Unauthenticated MCP server exposed" },
+                                "defaultConfiguration": { "level": "error" },
+                                "properties": { "security-severity": "9.6", "kevPriority": false }
+                            },
+                            {
+                                "id": "SW-AIH-004",
+                                "shortDescription": { "text": "MCP stdio lacks seccomp confinement" },
+                                "defaultConfiguration": { "level": "error" },
+                                "properties": { "security-severity": "7.5", "kevPriority": false }
+                            },
+                            {
+                                "id": "SW-NET-008",
+                                "shortDescription": { "text": "IMDSv2 hop-limit (missing offline fact)" },
+                                "defaultConfiguration": { "level": "error" },
+                                "properties": { "security-severity": "9.5", "kevPriority": true }
+                            }
+                        ]
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "SW-AIH-001",
+                        "level": "error",
+                        "kind": "fail",
+                        "message": { "text": "Confirmed unauthenticated MCP listener on 0.0.0.0" }
+                    },
+                    {
+                        "ruleId": "SW-AIH-004",
+                        "level": "error",
+                        "kind": "fail",
+                        "message": { "text": "Confirmed missing seccomp profile on MCP host" }
+                    },
+                    {
+                        "ruleId": "SW-NET-008",
+                        "level": "note",
+                        "kind": "review",
+                        "message": { "text": "Missing offline fact; ManualVerify required" }
+                    }
+                ]
+            }]
+        }"#;
+
+        let mixed_report = ingest_sarif_json(mixed_raw).expect("ingest mixed sarif");
+        assert_eq!(mixed_report.total_findings, 3);
+        assert_eq!(mixed_report.review_count, 1);
+
+        // Default CRITICAL gate: blocks ONLY confirmed fail CRITICAL (SW-AIH-001), NOT SW-NET-008 review.
+        let crit_eval = mixed_report.evaluate_policy(&SarifIngestPolicy::default());
+        assert!(!crit_eval.passed);
+        assert_eq!(crit_eval.advisory_review_count, 1);
+        assert_eq!(crit_eval.blocking_findings.len(), 1);
+        assert_eq!(crit_eval.blocking_findings[0].rule_id, "SW-AIH-001");
+
+        // HIGH gate (`block_high: true`, default `fail_on_review: false`): blocks BOTH confirmed
+        // fail CRITICAL and confirmed fail HIGH, while keeping kind=review advisory.
+        let high_policy = SarifIngestPolicy {
+            block_high: true,
+            ..SarifIngestPolicy::default()
+        };
+        let high_eval = mixed_report.evaluate_policy(&high_policy);
+        assert!(!high_eval.passed);
+        assert_eq!(high_eval.advisory_review_count, 1);
+        assert_eq!(high_eval.blocking_findings.len(), 2);
+        let blocked_ids: Vec<&str> = high_eval
+            .blocking_findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert!(blocked_ids.contains(&"SW-AIH-001"));
+        assert!(blocked_ids.contains(&"SW-AIH-004"));
+        assert!(!blocked_ids.contains(&"SW-NET-008"));
+
+        let high_sbm =
+            mixed_report.to_external_sbm("3333333333333333333333333333333333333333", &high_policy);
+        assert_eq!(high_sbm.unguarded_flows.len(), 2);
     }
 }

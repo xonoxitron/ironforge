@@ -48,6 +48,11 @@ pub struct ImportSarifArgs {
     #[arg(long, value_enum, default_value_t = SarifFailOn::Critical)]
     pub fail_on: SarifFailOn,
 
+    /// Also fail closed on SARIF `kind == "review"` (`ManualVerify`) entries matching `--fail-on`
+    /// (by default, `review` entries are advisory/informational and do not block CI or SBM).
+    #[arg(long, alias = "include-review", default_value_t = false)]
+    pub fail_on_review: bool,
+
     /// Optional minimum `SHEARWALL` posture score in basis points (`0..=10000`).
     #[arg(long)]
     pub min_posture_score_bps: Option<u32>,
@@ -184,12 +189,14 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
         bail!("at least one SARIF 2.1.0 file path is required");
     };
 
+    let fail_on_review = args.fail_on_review || sw_cfg.fail_on_review;
     let policy = match args.fail_on {
         SarifFailOn::Critical => SarifIngestPolicy {
             block_critical: sw_cfg.block_critical_sarif,
             block_high: false,
             block_medium: false,
             block_cisa_kev: sw_cfg.block_cisa_kev,
+            fail_on_review,
             min_posture_score_bps: args.min_posture_score_bps.or(sw_cfg.min_posture_score_bps),
         },
         SarifFailOn::High => SarifIngestPolicy {
@@ -197,6 +204,7 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
             block_high: true,
             block_medium: false,
             block_cisa_kev: true,
+            fail_on_review,
             min_posture_score_bps: args.min_posture_score_bps.or(sw_cfg.min_posture_score_bps),
         },
         SarifFailOn::Medium => SarifIngestPolicy {
@@ -204,6 +212,7 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
             block_high: true,
             block_medium: true,
             block_cisa_kev: true,
+            fail_on_review,
             min_posture_score_bps: args.min_posture_score_bps.or(sw_cfg.min_posture_score_bps),
         },
         SarifFailOn::Kev => SarifIngestPolicy {
@@ -211,6 +220,7 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
             block_high: false,
             block_medium: false,
             block_cisa_kev: true,
+            fail_on_review,
             min_posture_score_bps: args.min_posture_score_bps.or(sw_cfg.min_posture_score_bps),
         },
         SarifFailOn::None => SarifIngestPolicy {
@@ -218,6 +228,7 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
             block_high: false,
             block_medium: false,
             block_cisa_kev: false,
+            fail_on_review: false,
             min_posture_score_bps: args.min_posture_score_bps,
         },
     };
@@ -278,11 +289,12 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
                 crate::markdown::escape_markdown_cell(&out.report.source_tools.join(", "))
             );
             println!(
-                "- **Findings:** {} ({} CRITICAL, {} HIGH, {} CISA KEV, {} unique CVEs)",
+                "- **Findings:** {} ({} CRITICAL, {} HIGH, {} CISA KEV, {} advisory review, {} unique CVEs)",
                 out.report.total_findings,
                 out.report.critical_count,
                 out.report.high_count,
                 out.report.kev_count,
+                out.policy_evaluation.advisory_review_count,
                 out.report.unique_cves.len()
             );
         }
@@ -313,12 +325,13 @@ pub fn run(args: &ImportSarifArgs, json_mode: bool) -> Result<i32> {
             theme::print_kv(
                 "Summary",
                 &theme::steel(&format!(
-                    "total: {} | critical: {} | high: {} | medium: {} | kev: {} | cves: {} ({} ms)",
+                    "total: {} | critical: {} | high: {} | medium: {} | kev: {} | review(advisory): {} | cves: {} ({} ms)",
                     out.report.total_findings,
                     out.report.critical_count,
                     out.report.high_count,
                     out.report.medium_count,
                     out.report.kev_count,
+                    out.policy_evaluation.advisory_review_count,
                     out.report.unique_cves.len(),
                     out.elapsed_ms
                 )),

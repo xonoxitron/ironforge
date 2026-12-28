@@ -215,6 +215,7 @@ pub fn run(args: &VerifyArgs, json_mode: bool) -> Result<i32> {
         block_high: false,
         block_medium: false,
         block_cisa_kev: cfg.shearwall.block_cisa_kev,
+        fail_on_review: cfg.shearwall.fail_on_review,
         min_posture_score_bps: cfg.shearwall.min_posture_score_bps,
     };
     let imported_sarif_eval = imported_sarif

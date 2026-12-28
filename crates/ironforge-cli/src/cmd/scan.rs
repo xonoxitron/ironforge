@@ -247,6 +247,7 @@ pub fn run(args: &ScanArgs, json_mode: bool) -> Result<i32> {
         block_high: false,
         block_medium: false,
         block_cisa_kev: sw_cfg.block_cisa_kev,
+        fail_on_review: sw_cfg.fail_on_review,
         min_posture_score_bps: sw_cfg.min_posture_score_bps,
     };
     let imported_sarif_eval = imported_sarif

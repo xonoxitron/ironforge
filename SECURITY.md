@@ -4,7 +4,8 @@
 
 | Version | Supported | Notes |
 |---|---|---|
-| `0.1.x` (main) | Yes | Active MVP & pre-release security maintenance |
+| `0.5.x` (`main`) | Yes | Active production release security maintenance (`v0.5.0`) |
+| `< 0.5.0` | No | Upgrade to `v0.5.0` |
 
 ## Scope of the IRONFORGE Trusted Computing Base (TCB)
 

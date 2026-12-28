@@ -4313,3 +4313,164 @@ fn v050_mcp_all_tools_and_bundle_sarif_fail_closed_and_html_xss_escape() {
         1
     );
 }
+
+#[test]
+fn v050_import_sarif_kind_review_is_advisory_unless_fail_on_review_set() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Realistic SHEARWALL SARIF with ONLY kind="review" ManualVerify missing-fact controls
+    // carrying high/critical rule security-severity and kevPriority=true.
+    let review_only_path = tmp.path().join("shearwall-review-only.sarif.json");
+    fs::write(
+        &review_only_path,
+        r#"{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {
+      "driver": {
+        "name": "SHEARWALL",
+        "semanticVersion": "0.2.0",
+        "rules": [{
+          "id": "SW-NET-008",
+          "shortDescription": { "text": "IMDSv2 hop-limit enforcement" },
+          "defaultConfiguration": { "level": "error" },
+          "properties": {
+            "security-severity": "9.5",
+            "kevPriority": true,
+            "tags": ["security", "cisa-kev"]
+          }
+        }]
+      }
+    },
+    "results": [{
+      "ruleId": "SW-NET-008",
+      "level": "note",
+      "kind": "review",
+      "message": { "text": "[SW-NET-008] Observed: Missing offline fact | ManualVerify" }
+    }]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    // 1. Default `ironforge import-sarif` MUST pass (RC=0) and emit 0 SBM unguarded flows.
+    let out_sbm_default = tmp.path().join("review-default.sbm.json");
+    let res_default = run_cli(&[
+        "import-sarif",
+        review_only_path.to_str().unwrap(),
+        "--out-sbm",
+        out_sbm_default.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        res_default.status.code(),
+        Some(0),
+        "review-only SHEARWALL SARIF must not fail CI by default: {}",
+        String::from_utf8_lossy(&res_default.stderr)
+    );
+    let jdef = parse_stdout_json(&res_default);
+    assert_eq!(jdef["passed"], true);
+    assert_eq!(jdef["report"]["review_count"], 1);
+    assert_eq!(jdef["policy_evaluation"]["advisory_review_count"], 1);
+    assert_eq!(
+        jdef["policy_evaluation"]["blocking_findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let sbm_def: Value =
+        serde_json::from_str(&fs::read_to_string(&out_sbm_default).unwrap()).unwrap();
+    assert_eq!(sbm_def["unguarded_flows"].as_array().unwrap().len(), 0);
+
+    // 2. Explicit `--fail-on-review` MUST fail closed (RC=1) and project into SBM/v1.
+    let out_sbm_strict = tmp.path().join("review-strict.sbm.json");
+    let res_strict = run_cli(&[
+        "import-sarif",
+        review_only_path.to_str().unwrap(),
+        "--fail-on-review",
+        "--out-sbm",
+        out_sbm_strict.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(res_strict.status.code(), Some(1));
+    let jstrict = parse_stdout_json(&res_strict);
+    assert_eq!(jstrict["passed"], false);
+    assert_eq!(jstrict["policy_evaluation"]["advisory_review_count"], 0);
+    assert_eq!(
+        jstrict["policy_evaluation"]["blocking_findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let sbm_strict: Value =
+        serde_json::from_str(&fs::read_to_string(&out_sbm_strict).unwrap()).unwrap();
+    assert_eq!(sbm_strict["unguarded_flows"].as_array().unwrap().len(), 1);
+
+    // 3. Mixed SHEARWALL SARIF: real `kind="fail"` HIGH fails closed under `--fail-on high`,
+    //    while `kind="review"` CRITICAL stays advisory and excluded from blocking_findings/SBM.
+    let mixed_path = tmp.path().join("shearwall-mixed.sarif.json");
+    fs::write(
+        &mixed_path,
+        r#"{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {
+      "driver": {
+        "name": "SHEARWALL",
+        "semanticVersion": "0.2.0",
+        "rules": [
+          {
+            "id": "SW-AIH-004",
+            "shortDescription": { "text": "MCP host missing seccomp" },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "security-severity": "7.5" }
+          },
+          {
+            "id": "SW-NET-008",
+            "shortDescription": { "text": "IMDSv2 hop-limit (missing fact)" },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "security-severity": "9.5", "kevPriority": true }
+          }
+        ]
+      }
+    },
+    "results": [
+      {
+        "ruleId": "SW-AIH-004",
+        "level": "error",
+        "kind": "fail",
+        "message": { "text": "Confirmed missing seccomp profile" }
+      },
+      {
+        "ruleId": "SW-NET-008",
+        "level": "note",
+        "kind": "review",
+        "message": { "text": "Missing offline fact | ManualVerify" }
+      }
+    ]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    let res_mixed = run_cli(&[
+        "import-sarif",
+        mixed_path.to_str().unwrap(),
+        "--fail-on",
+        "high",
+        "--json",
+    ]);
+    assert_eq!(res_mixed.status.code(), Some(1));
+    let jmix = parse_stdout_json(&res_mixed);
+    assert_eq!(jmix["passed"], false);
+    assert_eq!(jmix["policy_evaluation"]["advisory_review_count"], 1);
+    let blocked = jmix["policy_evaluation"]["blocking_findings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["rule_id"], "SW-AIH-004");
+}
